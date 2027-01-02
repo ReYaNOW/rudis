@@ -1295,39 +1295,60 @@ class LiveKitBridge(
         }
     }
 
-    private suspend fun pollRtcStatsOnce(callSessionId: Long, room: Room) {
-        val track: Track = room.localParticipant
-            .getTrackPublication(Track.Source.MICROPHONE)?.track
-            ?: room.remoteParticipants.values
-                .asSequence()
-                .flatMap { it.audioTrackPublications.asSequence() }
-                .mapNotNull { it.second as? RemoteAudioTrack }
-                .firstOrNull()
-            ?: return
-
+    private suspend fun fetchRtcStatsMap(track: Track): Map<String, Pair<String, Map<String, Any>>>? {
         val report: RTCStatsReport = try {
-            track.getRTCStats() ?: return
+            track.getRTCStats() ?: return null
         } catch (e: Exception) {
             Log.w(TAG, "Track.getRTCStats failed: $e")
-            return
+            return null
         }
-        if (activeSessionId.get() != callSessionId) return
-
         val rawMap = HashMap<String, Pair<String, Map<String, Any>>>(report.statsMap.size)
         for ((id, stats) in report.statsMap) {
             rawMap[id] = stats.type to stats.members
         }
+        return rawMap
+    }
+
+    private suspend fun pollRtcStatsOnce(callSessionId: Long, room: Room) {
+        var remoteVideoTrack: Track? = null
+        var remoteAudioTrack: Track? = null
+        for (participant in room.remoteParticipants.values) {
+            for (pub in participant.trackPublications.values) {
+                when (val track = pub.track) {
+                    is RemoteVideoTrack -> if (remoteVideoTrack == null) remoteVideoTrack = track
+                    is RemoteAudioTrack -> if (remoteAudioTrack == null) remoteAudioTrack = track
+                    else -> Unit
+                }
+            }
+            if (remoteVideoTrack != null) break
+        }
+        val subscriberTrack: Track? = remoteVideoTrack ?: remoteAudioTrack
+        val publisherTrack: Track? = room.localParticipant
+            .getTrackPublication(Track.Source.MICROPHONE)?.track
+        if (subscriberTrack == null && publisherTrack == null) return
+
+        val subscriberStats = subscriberTrack?.let { fetchRtcStatsMap(it) }
+        val publisherStats = publisherTrack?.let { fetchRtcStatsMap(it) }
+        if (activeSessionId.get() != callSessionId) return
+        if (subscriberStats == null && publisherStats == null) return
+
         val nowMs = SystemClock.elapsedRealtime()
         val prevBytes = lastStatsBytesReceived
         val prevTimeMs = lastStatsElapsedMs
         val elapsedMs = if (prevTimeMs != null && nowMs > prevTimeMs) nowMs - prevTimeMs else null
         val quality = extractRtcQualityFromStatsMap(
-            statsById = rawMap,
-            previousBytesReceived = prevBytes,
-            elapsedMs = elapsedMs,
+            statsById = subscriberStats ?: emptyMap(),
+            previousBytesReceived = if (subscriberStats != null) prevBytes else null,
+            elapsedMs = if (subscriberStats != null) elapsedMs else null,
+            publisherStatsById = publisherStats,
         ) ?: return
-        lastStatsBytesReceived = quality.totalBytesReceived
-        lastStatsElapsedMs = nowMs
+        if (subscriberStats != null) {
+            lastStatsBytesReceived = quality.totalBytesReceived
+            lastStatsElapsedMs = nowMs
+        } else {
+            lastStatsBytesReceived = null
+            lastStatsElapsedMs = null
+        }
         val eventJson = JSONObject()
             .put("kind", "connection_quality_changed")
             .put("rtt_ms", quality.rttMs)

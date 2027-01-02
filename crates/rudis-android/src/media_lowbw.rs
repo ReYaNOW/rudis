@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rudis_core::{
-    MediaEngineError, MediaEvent, RemoteVideoQuality, TileScreenSubscription, VideoSlot,
+    MediaEngineError, MediaEvent, RemoteTrackKind, RemoteVideoQuality, TileScreenSubscription,
+    VideoSlot,
 };
 use rudis_denoise::denoise::DenoiseFrameOutcome;
 use rudis_denoise::{FE_SLOT, FRAME_SAMPLES_10MS, FeProcessOutcome, TARGET_SAMPLE_RATE};
@@ -137,8 +138,17 @@ enum IncomingDataAction {
     AcceptedNoop,
 }
 
+fn video_slot_for_track_kind(user_id: Uuid, kind: RemoteTrackKind) -> Option<VideoSlot> {
+    match kind {
+        RemoteTrackKind::Camera => Some(VideoSlot::Remote(user_id)),
+        RemoteTrackKind::ScreenShare => Some(VideoSlot::RemoteScreen(user_id)),
+        RemoteTrackKind::Microphone | RemoteTrackKind::ScreenShareAudio => None,
+    }
+}
+
 pub(super) struct LowBwDataState {
     rate_limits: HashMap<(Uuid, &'static str), SenderRateWindow>,
+    published_tracks: HashMap<(Uuid, String), RemoteTrackKind>,
     active_tile_sub: Option<TileScreenSubscription>,
     tile_decoder: TileDecoder,
     last_warn_at: Option<Instant>,
@@ -148,6 +158,7 @@ impl LowBwDataState {
     pub(super) fn new() -> Self {
         Self {
             rate_limits: HashMap::new(),
+            published_tracks: HashMap::new(),
             active_tile_sub: None,
             tile_decoder: TileDecoder::new(),
             last_warn_at: None,
@@ -156,24 +167,58 @@ impl LowBwDataState {
 
     pub(super) fn reset(&mut self) {
         self.rate_limits.clear();
+        self.published_tracks.clear();
         self.active_tile_sub = None;
         self.tile_decoder.reset();
     }
 
-    pub(super) fn set_tile_subscription(&mut self, sub: Option<TileScreenSubscription>) {
-        let sharer_changed = match (&self.active_tile_sub, &sub) {
-            (Some(prev), Some(next)) => prev.sharer_id != next.sharer_id,
-            (None, None) => false,
-            _ => true,
+    pub(super) fn record_published_track(
+        &mut self,
+        user_id: Uuid,
+        track_sid: String,
+        kind: RemoteTrackKind,
+    ) {
+        self.published_tracks.insert((user_id, track_sid), kind);
+    }
+
+    pub(super) fn remove_published_track(
+        &mut self,
+        user_id: Uuid,
+        track_sid: &str,
+    ) -> Option<RemoteTrackKind> {
+        self.published_tracks
+            .remove(&(user_id, track_sid.to_string()))
+    }
+
+    pub(super) fn published_track_kind(
+        &self,
+        user_id: Uuid,
+        track_sid: &str,
+    ) -> Option<RemoteTrackKind> {
+        self.published_tracks
+            .get(&(user_id, track_sid.to_string()))
+            .copied()
+    }
+
+    pub(super) fn set_tile_subscription(
+        &mut self,
+        sub: Option<TileScreenSubscription>,
+    ) -> Option<Uuid> {
+        let cleared_sharer = match (&self.active_tile_sub, &sub) {
+            (Some(prev), Some(next)) if prev.sharer_id != next.sharer_id => Some(prev.sharer_id),
+            (Some(prev), None) => Some(prev.sharer_id),
+            _ => None,
         };
-        if sharer_changed {
+        if cleared_sharer.is_some() || (self.active_tile_sub.is_none() && sub.is_some()) {
             self.tile_decoder.reset();
         }
         self.active_tile_sub = sub;
+        cleared_sharer
     }
 
     pub(super) fn clear_participant(&mut self, user_id: Uuid) {
         self.rate_limits.retain(|(uid, _), _| *uid != user_id);
+        self.published_tracks.retain(|(uid, _), _| *uid != user_id);
         if self
             .active_tile_sub
             .as_ref()
@@ -598,6 +643,13 @@ impl AndroidMediaEngine {
                 fps,
             } => {
                 if let Ok(user_id) = parse_participant_uuid(&identity) {
+                    {
+                        let mut lowbw = self.lowbw.lock().unwrap_or_else(|e| e.into_inner());
+                        if !self.is_active_session(call_session_id) {
+                            return false;
+                        }
+                        lowbw.record_published_track(user_id, track_sid.clone(), source);
+                    }
                     return self.emit_event_for_session(
                         call_session_id,
                         MediaEvent::RemoteTrackPublished {
@@ -617,6 +669,18 @@ impl AndroidMediaEngine {
                 track_sid,
             } => {
                 if let Ok(user_id) = parse_participant_uuid(&identity) {
+                    let removed_kind = {
+                        let mut lowbw = self.lowbw.lock().unwrap_or_else(|e| e.into_inner());
+                        if !self.is_active_session(call_session_id) {
+                            return false;
+                        }
+                        lowbw.remove_published_track(user_id, &track_sid)
+                    };
+                    if let Some(slot) =
+                        video_slot_for_track_kind(user_id, removed_kind.unwrap_or(source))
+                    {
+                        self.clear_video_slot(slot);
+                    }
                     return self.emit_event_for_session(
                         call_session_id,
                         MediaEvent::RemoteTrackUnpublished {
@@ -631,13 +695,21 @@ impl AndroidMediaEngine {
                 if let Ok(user_id) = parse_participant_uuid(&identity) {
                     {
                         let mut lowbw = self.lowbw.lock().unwrap_or_else(|e| e.into_inner());
+                        if !self.is_active_session(call_session_id) {
+                            return false;
+                        }
                         lowbw.clear_participant(user_id);
                         self.set_tile_sub_active(lowbw.active_tile_sub.is_some());
                     }
-                    self.video_slots
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&VideoSlot::RemoteScreen(user_id));
+                    let removed = {
+                        let mut slots = self.video_slots.lock().unwrap_or_else(|e| e.into_inner());
+                        let removed_cam = slots.remove(&VideoSlot::Remote(user_id)).is_some();
+                        let removed_scr = slots.remove(&VideoSlot::RemoteScreen(user_id)).is_some();
+                        removed_cam || removed_scr
+                    };
+                    if removed {
+                        self.waker.wake();
+                    }
                     return self.emit_event_for_session(
                         call_session_id,
                         MediaEvent::ParticipantDisconnected { user_id },
@@ -665,6 +737,18 @@ impl AndroidMediaEngine {
         Ok(())
     }
 
+    fn clear_video_slot(&self, slot: VideoSlot) {
+        let removed = self
+            .video_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&slot)
+            .is_some();
+        if removed {
+            self.waker.wake();
+        }
+    }
+
     pub(super) fn set_remote_track_subscription_impl(
         &self,
         user_id: Uuid,
@@ -684,6 +768,15 @@ impl AndroidMediaEngine {
                 disable_fec,
             )?;
         }
+        if !subscribed {
+            let kind = {
+                let lowbw = self.lowbw.lock().unwrap_or_else(|e| e.into_inner());
+                lowbw.published_track_kind(user_id, track_sid)
+            };
+            if let Some(slot) = kind.and_then(|k| video_slot_for_track_kind(user_id, k)) {
+                self.clear_video_slot(slot);
+            }
+        }
         Ok(())
     }
 
@@ -692,9 +785,15 @@ impl AndroidMediaEngine {
         sub: Option<TileScreenSubscription>,
     ) -> Result<(), MediaEngineError> {
         let active = sub.is_some();
-        let mut lowbw = self.lowbw.lock().unwrap_or_else(|e| e.into_inner());
-        lowbw.set_tile_subscription(sub);
-        self.set_tile_sub_active(active);
+        let cleared_sharer = {
+            let mut lowbw = self.lowbw.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = lowbw.set_tile_subscription(sub);
+            self.set_tile_sub_active(active);
+            prev
+        };
+        if let Some(sharer_id) = cleared_sharer {
+            self.clear_video_slot(VideoSlot::RemoteScreen(sharer_id));
+        }
         Ok(())
     }
 
@@ -711,5 +810,306 @@ impl AndroidMediaEngine {
         }
         self.bridge
             .publish_data(sid, topic, &payload, reliable, &destination_identities)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use rudis_core::{CountingUiWaker, MediaDevice};
+
+    use super::*;
+    use crate::media::{AudioPipelineState, CallMediaBridge, JoinRoomCommand, PlayoutVolumes};
+
+    struct NoopBridge;
+
+    impl CallMediaBridge for NoopBridge {
+        fn join_room(&self, _cmd: JoinRoomCommand) -> Result<(), MediaEngineError> {
+            Ok(())
+        }
+        fn refresh_token(
+            &self,
+            _call_session_id: u64,
+            _url: &str,
+            _token: &str,
+            _state: RoomConnectionState,
+        ) -> Result<(), MediaEngineError> {
+            Ok(())
+        }
+        fn leave_room(&self, _call_session_id: u64) -> Result<(), MediaEngineError> {
+            Ok(())
+        }
+        fn set_camera_enabled(&self, _: u64, _: bool, _: &str) -> Result<(), MediaEngineError> {
+            Ok(())
+        }
+        fn switch_camera(&self, _: u64, _: &str) -> Result<(), MediaEngineError> {
+            Ok(())
+        }
+        fn set_audio_output(&self, _: Option<&str>) -> Result<(), MediaEngineError> {
+            Ok(())
+        }
+        fn set_playout_volumes(&self, _: u64, _: &PlayoutVolumes) -> Result<(), MediaEngineError> {
+            Ok(())
+        }
+        fn list_audio_outputs(&self) -> Result<Vec<MediaDevice>, MediaEngineError> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn make_engine(sid: u64) -> AndroidMediaEngine {
+        let engine = AndroidMediaEngine::new(
+            Arc::new(NoopBridge),
+            Arc::new(CountingUiWaker::new()),
+            Arc::new(AudioPipelineState::new()),
+        );
+        engine.set_call_session_id_for_test(sid);
+        engine
+    }
+
+    fn push_test_frame(engine: &AndroidMediaEngine, sid: u64, slot: VideoSlot) {
+        let rgba = [255u8; 16]; // 2x2 RGBA
+        let meta = VideoFrameMeta {
+            slot,
+            width: 2,
+            height: 2,
+            rotation_deg: 0,
+            mirror: false,
+        };
+        assert!(engine.on_video_frame_rgba(sid, meta, &rgba).unwrap());
+    }
+
+    fn has_video_slot(engine: &AndroidMediaEngine, slot: VideoSlot) -> bool {
+        engine.video_slots.lock().unwrap().contains_key(&slot)
+    }
+
+    #[test]
+    fn unsubscribe_remote_camera_and_screen_clears_matching_video_slots() {
+        let sid = 7;
+        let engine = make_engine(sid);
+        let peer_a = Uuid::from_u128(0xAA);
+        let peer_b = Uuid::from_u128(0xBB);
+
+        assert!(engine.on_room_event(
+            sid,
+            AndroidRoomEvent::RemoteTrackPublished {
+                identity: peer_a.to_string(),
+                source: RemoteTrackKind::Camera,
+                track_sid: "TR_CAM_A".into(),
+                width: 640,
+                height: 360,
+                fps: 30,
+            },
+        ));
+        assert!(engine.on_room_event(
+            sid,
+            AndroidRoomEvent::RemoteTrackPublished {
+                identity: peer_a.to_string(),
+                source: RemoteTrackKind::ScreenShare,
+                track_sid: "TR_SCR_A".into(),
+                width: 1280,
+                height: 720,
+                fps: 15,
+            },
+        ));
+        push_test_frame(&engine, sid, VideoSlot::Remote(peer_a));
+        push_test_frame(&engine, sid, VideoSlot::RemoteScreen(peer_a));
+        push_test_frame(&engine, sid, VideoSlot::Remote(peer_b));
+
+        // Subscribing does not clear the slot.
+        engine
+            .set_remote_track_subscription_impl(
+                peer_a,
+                "TR_CAM_A",
+                true,
+                Some(RemoteVideoQuality::Medium),
+                false,
+            )
+            .unwrap();
+        assert!(has_video_slot(&engine, VideoSlot::Remote(peer_a)));
+
+        // Unsubscribing from camera clears only Remote(peer_a).
+        engine
+            .set_remote_track_subscription_impl(peer_a, "TR_CAM_A", false, None, false)
+            .unwrap();
+        assert!(!has_video_slot(&engine, VideoSlot::Remote(peer_a)));
+        assert!(has_video_slot(&engine, VideoSlot::RemoteScreen(peer_a)));
+        assert!(has_video_slot(&engine, VideoSlot::Remote(peer_b)));
+
+        // Unsubscribing from screen share clears RemoteScreen(peer_a).
+        engine
+            .set_remote_track_subscription_impl(peer_a, "TR_SCR_A", false, None, false)
+            .unwrap();
+        assert!(!has_video_slot(&engine, VideoSlot::RemoteScreen(peer_a)));
+        assert!(has_video_slot(&engine, VideoSlot::Remote(peer_b)));
+    }
+
+    #[test]
+    fn remote_track_unpublished_clears_slot_and_published_track_entry() {
+        let sid = 9;
+        let engine = make_engine(sid);
+        let peer = Uuid::from_u128(0xCC);
+
+        assert!(engine.on_room_event(
+            sid,
+            AndroidRoomEvent::RemoteTrackPublished {
+                identity: peer.to_string(),
+                source: RemoteTrackKind::Camera,
+                track_sid: "TR_CAM".into(),
+                width: 640,
+                height: 360,
+                fps: 30,
+            },
+        ));
+        assert!(engine.on_room_event(
+            sid,
+            AndroidRoomEvent::RemoteTrackPublished {
+                identity: peer.to_string(),
+                source: RemoteTrackKind::ScreenShare,
+                track_sid: "TR_SCR".into(),
+                width: 1280,
+                height: 720,
+                fps: 15,
+            },
+        ));
+        push_test_frame(&engine, sid, VideoSlot::Remote(peer));
+        push_test_frame(&engine, sid, VideoSlot::RemoteScreen(peer));
+
+        assert!(engine.on_room_event(
+            sid,
+            AndroidRoomEvent::RemoteTrackUnpublished {
+                identity: peer.to_string(),
+                source: RemoteTrackKind::Camera,
+                track_sid: "TR_CAM".into(),
+            },
+        ));
+        assert!(!has_video_slot(&engine, VideoSlot::Remote(peer)));
+        assert!(has_video_slot(&engine, VideoSlot::RemoteScreen(peer)));
+        assert!(
+            engine
+                .lowbw
+                .lock()
+                .unwrap()
+                .published_track_kind(peer, "TR_CAM")
+                .is_none()
+        );
+
+        assert!(engine.on_room_event(
+            sid,
+            AndroidRoomEvent::RemoteTrackUnpublished {
+                identity: peer.to_string(),
+                source: RemoteTrackKind::ScreenShare,
+                track_sid: "TR_SCR".into(),
+            },
+        ));
+        assert!(!has_video_slot(&engine, VideoSlot::RemoteScreen(peer)));
+        assert!(
+            engine
+                .lowbw
+                .lock()
+                .unwrap()
+                .published_track_kind(peer, "TR_SCR")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn participant_disconnected_clears_both_remote_video_slots_and_published_tracks() {
+        let sid = 11;
+        let engine = make_engine(sid);
+        let peer = Uuid::from_u128(0xDD);
+        let other = Uuid::from_u128(0xEE);
+
+        assert!(engine.on_room_event(
+            sid,
+            AndroidRoomEvent::RemoteTrackPublished {
+                identity: peer.to_string(),
+                source: RemoteTrackKind::Camera,
+                track_sid: "TR_CAM".into(),
+                width: 640,
+                height: 360,
+                fps: 30,
+            },
+        ));
+        push_test_frame(&engine, sid, VideoSlot::Remote(peer));
+        push_test_frame(&engine, sid, VideoSlot::RemoteScreen(peer));
+        push_test_frame(&engine, sid, VideoSlot::Remote(other));
+
+        assert!(engine.on_room_event(
+            sid,
+            AndroidRoomEvent::ParticipantDisconnected {
+                identity: peer.to_string(),
+            },
+        ));
+        assert!(!has_video_slot(&engine, VideoSlot::Remote(peer)));
+        assert!(!has_video_slot(&engine, VideoSlot::RemoteScreen(peer)));
+        assert!(has_video_slot(&engine, VideoSlot::Remote(other)));
+        assert!(
+            engine
+                .lowbw
+                .lock()
+                .unwrap()
+                .published_track_kind(peer, "TR_CAM")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn tile_screen_subscription_change_and_clear_evicts_previous_sharer_slot() {
+        let sid = 13;
+        let engine = make_engine(sid);
+        let sharer_a = Uuid::from_u128(0xA1);
+        let sharer_b = Uuid::from_u128(0xB2);
+
+        engine
+            .set_tile_screen_subscription_impl(Some(TileScreenSubscription {
+                sharer_id: sharer_a,
+                max_w: 1280,
+                max_h: 720,
+                budget_kbps: 200,
+            }))
+            .unwrap();
+        push_test_frame(&engine, sid, VideoSlot::RemoteScreen(sharer_a));
+        assert!(has_video_slot(&engine, VideoSlot::RemoteScreen(sharer_a)));
+
+        // Re-subscribing to the same sharer keeps the rendered frame.
+        engine
+            .set_tile_screen_subscription_impl(Some(TileScreenSubscription {
+                sharer_id: sharer_a,
+                max_w: 1280,
+                max_h: 720,
+                budget_kbps: 150,
+            }))
+            .unwrap();
+        assert!(has_video_slot(&engine, VideoSlot::RemoteScreen(sharer_a)));
+
+        // Switching to sharer_b clears sharer_a's screen slot.
+        engine
+            .set_tile_screen_subscription_impl(Some(TileScreenSubscription {
+                sharer_id: sharer_b,
+                max_w: 1280,
+                max_h: 720,
+                budget_kbps: 150,
+            }))
+            .unwrap();
+        assert!(!has_video_slot(&engine, VideoSlot::RemoteScreen(sharer_a)));
+
+        // Clearing tile subscription clears sharer_b's screen slot.
+        push_test_frame(&engine, sid, VideoSlot::RemoteScreen(sharer_b));
+        engine.set_tile_screen_subscription_impl(None).unwrap();
+        assert!(!has_video_slot(&engine, VideoSlot::RemoteScreen(sharer_b)));
+    }
+
+    #[test]
+    fn lowbw_reset_clears_published_tracks() {
+        let mut state = LowBwDataState::new();
+        let peer = Uuid::from_u128(0xFF);
+        state.record_published_track(peer, "TR_1".into(), RemoteTrackKind::Camera);
+        assert_eq!(
+            state.published_track_kind(peer, "TR_1"),
+            Some(RemoteTrackKind::Camera)
+        );
+        state.reset();
+        assert_eq!(state.published_track_kind(peer, "TR_1"), None);
     }
 }

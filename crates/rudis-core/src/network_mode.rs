@@ -340,6 +340,14 @@ impl NetworkModeController {
                     NetworkModePhase::Normal
                 }
             };
+        } else if self.preference == NetworkModePreference::Auto
+            && self.phase == NetworkModePhase::Survival
+            && matches!(
+                self.transport,
+                NetworkTransportClass::WifiOrEthernet | NetworkTransportClass::Unknown
+            )
+        {
+            self.phase = NetworkModePhase::Normal;
         }
 
         let next_mode = self.effective_mode();
@@ -383,9 +391,52 @@ impl NetworkModeController {
         }
     }
 
-    /// Resets the consecutive WebSocket `PingTimeout` streak upon healthy WS traffic.
-    pub fn on_ws_healthy(&mut self) {
+    /// Resets the consecutive WebSocket `PingTimeout` streak upon healthy WS traffic
+    /// and recovers from idle `Survival` in `Auto` mode.
+    pub fn on_ws_healthy(&mut self, in_call: bool, now: Instant) -> NetworkModeTransition {
+        let prev_mode = self.effective_mode();
+        let prev_probe = self.probe_pending();
         self.ping_timeout_streak = 0;
+
+        let mut start_probe = None;
+        let mut cancel_probe = false;
+        if self.preference == NetworkModePreference::Auto
+            && !in_call
+            && self.phase == NetworkModePhase::Survival
+        {
+            match self.transport {
+                NetworkTransportClass::WifiOrEthernet | NetworkTransportClass::Unknown => {
+                    cancel_probe = self.reprobe_in_flight;
+                    self.phase = NetworkModePhase::Normal;
+                    self.degradation_since = None;
+                    self.stable_since = None;
+                    self.reprobe_in_flight = false;
+                    self.reprobe_backoff_step = 0;
+                    self.next_reprobe_earliest = None;
+                }
+                NetworkTransportClass::Cellular => {
+                    let backoff_ready = self
+                        .next_reprobe_earliest
+                        .is_none_or(|earliest| now >= earliest);
+                    if !self.reprobe_in_flight && backoff_ready {
+                        self.reprobe_in_flight = true;
+                        start_probe = Some(ProbeReason::RecoveryReprobe);
+                    }
+                }
+                NetworkTransportClass::Offline => {}
+            }
+        }
+
+        let next_mode = self.effective_mode();
+        let next_probe = self.probe_pending();
+        NetworkModeTransition {
+            previous_mode: prev_mode,
+            effective_mode: next_mode,
+            probe_pending: next_probe,
+            start_probe,
+            cancel_probe,
+            profile_changed: prev_mode != next_mode || prev_probe != next_probe,
+        }
     }
 
     /// Feeds periodic RTC connection quality stats into the dynamic degradation/recovery FSM.
@@ -618,5 +669,186 @@ impl NetworkModeController {
         }
         self.phase = NetworkModePhase::Probe;
         Some(ProbeReason::CellularCallStart)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn trigger_in_call_degradation(ctrl: &mut NetworkModeController, start: Instant) {
+        let _ = ctrl.on_rtc_quality(
+            DEGRADATION_MIN_RTT_MS + 50,
+            DEGRADATION_MIN_LOSS_PCT + 2.0,
+            Some(100),
+            true,
+            false,
+            start,
+        );
+        let tr = ctrl.on_rtc_quality(
+            DEGRADATION_MIN_RTT_MS + 50,
+            DEGRADATION_MIN_LOSS_PCT + 2.0,
+            Some(100),
+            true,
+            false,
+            start + DEGRADATION_HOLD_DURATION,
+        );
+        assert_eq!(tr.effective_mode, EffectiveNetworkMode::Survival);
+        assert_eq!(ctrl.phase(), NetworkModePhase::Survival);
+    }
+
+    #[test]
+    fn on_call_ended_recovers_survival_to_normal_on_wifi_and_unknown() {
+        let now = Instant::now();
+
+        for transport in [
+            NetworkTransportClass::WifiOrEthernet,
+            NetworkTransportClass::Unknown,
+        ] {
+            let mut ctrl = NetworkModeController::new(NetworkModePreference::Auto, transport);
+            let _ = ctrl.on_call_starting(now);
+            trigger_in_call_degradation(&mut ctrl, now);
+
+            let tr = ctrl.on_call_ended(now + Duration::from_secs(10));
+            assert_eq!(tr.previous_mode, EffectiveNetworkMode::Survival);
+            assert_eq!(tr.effective_mode, EffectiveNetworkMode::Normal);
+            assert_eq!(ctrl.phase(), NetworkModePhase::Normal);
+            assert!(tr.profile_changed);
+            assert_eq!(tr.start_probe, None);
+        }
+
+        // Cellular stays in Survival on call end (must re-probe rather than blindly promote).
+        let mut cell = NetworkModeController::new(
+            NetworkModePreference::Auto,
+            NetworkTransportClass::Cellular,
+        );
+        let _ = cell.on_call_starting(now);
+        let _ = cell.on_probe_result(ProbeReason::CellularCallStart, Err(()), now);
+        assert_eq!(cell.phase(), NetworkModePhase::Survival);
+        let tr_cell = cell.on_call_ended(now + Duration::from_secs(5));
+        assert_eq!(tr_cell.effective_mode, EffectiveNetworkMode::Survival);
+        assert!(!tr_cell.profile_changed);
+
+        // Explicit LowBandwidth preference stays in Survival on Wi-Fi.
+        let mut manual = NetworkModeController::new(
+            NetworkModePreference::LowBandwidth,
+            NetworkTransportClass::WifiOrEthernet,
+        );
+        let tr_manual = manual.on_call_ended(now);
+        assert_eq!(tr_manual.effective_mode, EffectiveNetworkMode::Survival);
+        assert!(!tr_manual.profile_changed);
+    }
+
+    #[test]
+    fn on_ws_healthy_recovers_after_ping_timeouts_on_wifi_and_unknown() {
+        let now = Instant::now();
+
+        for transport in [
+            NetworkTransportClass::WifiOrEthernet,
+            NetworkTransportClass::Unknown,
+        ] {
+            let mut ctrl = NetworkModeController::new(NetworkModePreference::Auto, transport);
+            let tr1 = ctrl.on_ws_ping_timeout(now);
+            assert_eq!(tr1.effective_mode, EffectiveNetworkMode::Normal);
+            let tr2 = ctrl.on_ws_ping_timeout(now + Duration::from_secs(1));
+            assert_eq!(tr2.effective_mode, EffectiveNetworkMode::Survival);
+            assert!(tr2.profile_changed);
+
+            // While in a call, healthy WS resets the streak only (RTC quality governs recovery).
+            let tr_in_call = ctrl.on_ws_healthy(true, now + Duration::from_secs(2));
+            assert_eq!(tr_in_call.effective_mode, EffectiveNetworkMode::Survival);
+            assert!(!tr_in_call.profile_changed);
+            assert_eq!(tr_in_call.start_probe, None);
+
+            // Outside a call, healthy WS on Wi-Fi/Unknown immediately returns to Normal.
+            let tr_idle = ctrl.on_ws_healthy(false, now + Duration::from_secs(3));
+            assert_eq!(tr_idle.previous_mode, EffectiveNetworkMode::Survival);
+            assert_eq!(tr_idle.effective_mode, EffectiveNetworkMode::Normal);
+            assert_eq!(ctrl.phase(), NetworkModePhase::Normal);
+            assert!(tr_idle.profile_changed);
+            assert_eq!(tr_idle.start_probe, None);
+
+            // Ping timeout streak was reset: a single timeout stays Normal.
+            let tr_next = ctrl.on_ws_ping_timeout(now + Duration::from_secs(4));
+            assert_eq!(tr_next.effective_mode, EffectiveNetworkMode::Normal);
+        }
+    }
+
+    #[test]
+    fn on_ws_healthy_on_cellular_triggers_recovery_reprobe_with_cooldown() {
+        let now = Instant::now();
+        let mut ctrl = NetworkModeController::new(
+            NetworkModePreference::Auto,
+            NetworkTransportClass::Cellular,
+        );
+
+        let _ = ctrl.on_ws_ping_timeout(now);
+        let tr2 = ctrl.on_ws_ping_timeout(now + Duration::from_secs(1));
+        assert_eq!(tr2.effective_mode, EffectiveNetworkMode::Survival);
+
+        // First healthy WS outside a call starts a RecoveryReprobe without jumping to Normal.
+        let t0 = now + Duration::from_secs(2);
+        let tr_probe = ctrl.on_ws_healthy(false, t0);
+        assert_eq!(tr_probe.effective_mode, EffectiveNetworkMode::Survival);
+        assert!(!tr_probe.profile_changed);
+        assert_eq!(tr_probe.start_probe, Some(ProbeReason::RecoveryReprobe));
+
+        // Subsequent healthy WS while probe is in flight does not spawn a duplicate probe.
+        let tr_dup = ctrl.on_ws_healthy(false, t0 + Duration::from_secs(1));
+        assert_eq!(tr_dup.start_probe, None);
+
+        // Failed probe (slow cellular link) keeps Survival and activates backoff cooldown.
+        let t1 = t0 + Duration::from_secs(2);
+        let tr_fail = ctrl.on_probe_result(ProbeReason::RecoveryReprobe, Err(()), t1);
+        assert_eq!(tr_fail.effective_mode, EffectiveNetworkMode::Survival);
+        assert!(!tr_fail.profile_changed);
+
+        // During cooldown window, healthy WS does not re-probe.
+        let tr_cool =
+            ctrl.on_ws_healthy(false, t1 + Duration::from_secs(REPROBE_BACKOFF_SECS[0] - 1));
+        assert_eq!(tr_cool.start_probe, None);
+
+        // Once cooldown elapses, healthy WS triggers a fresh RecoveryReprobe.
+        let t2 = t1 + Duration::from_secs(REPROBE_BACKOFF_SECS[0]);
+        let tr_retry = ctrl.on_ws_healthy(false, t2);
+        assert_eq!(tr_retry.start_probe, Some(ProbeReason::RecoveryReprobe));
+
+        // Passing re-probe promotes back to Normal.
+        let tr_pass = ctrl.on_probe_result(
+            ProbeReason::RecoveryReprobe,
+            Ok(ProbeMeasurement {
+                bytes_received: PROBE_EXPECTED_BYTES,
+                elapsed: Duration::from_millis(500),
+                throughput_kbps: REPROBE_MIN_THROUGHPUT_KBPS + 100.0,
+            }),
+            t2 + Duration::from_millis(500),
+        );
+        assert_eq!(tr_pass.previous_mode, EffectiveNetworkMode::Survival);
+        assert_eq!(tr_pass.effective_mode, EffectiveNetworkMode::Normal);
+        assert_eq!(ctrl.phase(), NetworkModePhase::Normal);
+        assert!(tr_pass.profile_changed);
+    }
+
+    #[test]
+    fn on_ws_healthy_does_not_promote_offline_or_manual_low_bandwidth() {
+        let now = Instant::now();
+
+        let mut offline =
+            NetworkModeController::new(NetworkModePreference::Auto, NetworkTransportClass::Offline);
+        let _ = offline.on_ws_ping_timeout(now);
+        let _ = offline.on_ws_ping_timeout(now + Duration::from_secs(1));
+        let tr_off = offline.on_ws_healthy(false, now + Duration::from_secs(2));
+        assert_eq!(tr_off.effective_mode, EffectiveNetworkMode::Survival);
+        assert!(!tr_off.profile_changed);
+        assert_eq!(tr_off.start_probe, None);
+
+        let mut manual = NetworkModeController::new(
+            NetworkModePreference::LowBandwidth,
+            NetworkTransportClass::WifiOrEthernet,
+        );
+        let tr_man = manual.on_ws_healthy(false, now);
+        assert_eq!(tr_man.effective_mode, EffectiveNetworkMode::Survival);
+        assert!(!tr_man.profile_changed);
+        assert_eq!(tr_man.start_probe, None);
     }
 }

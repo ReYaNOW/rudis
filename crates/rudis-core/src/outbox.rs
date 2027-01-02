@@ -63,6 +63,18 @@ pub fn classify_outbox_error(err: &HttpError) -> (String, bool) {
     }
 }
 
+/// Outcome of an explicit user retry (`CoreCommand::RetryOutbox`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutboxRetryOutcome {
+    /// Entry was not found or is already `Sending`.
+    Noop,
+    /// Entry was reset to `Queued` behind an active `Sending` or earlier `Queued` entry in the
+    /// same chat; state and persistence must be refreshed without dispatching immediately.
+    RequeuedBehindHead,
+    /// Entry was transitioned to `Sending` and must be dispatched immediately.
+    DispatchNow(DiskOutboxEntry),
+}
+
 /// Internal delivery state persisted inside [`DiskOutbox`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -381,13 +393,16 @@ impl DiskOutbox {
     /// Handles an explicit user retry (`CoreCommand::RetryOutbox`), skipping entries that are
     /// already `Sending` and respecting per-chat FIFO if another entry in the same chat is in
     /// flight or an earlier `Queued` entry is ahead of it.
-    pub fn retry_explicit(&mut self, client_msg_id: Uuid) -> Option<DiskOutboxEntry> {
-        let idx = self
+    pub fn retry_explicit(&mut self, client_msg_id: Uuid) -> OutboxRetryOutcome {
+        let Some(idx) = self
             .entries
             .iter()
-            .position(|e| e.client_msg_id == client_msg_id)?;
+            .position(|e| e.client_msg_id == client_msg_id)
+        else {
+            return OutboxRetryOutcome::Noop;
+        };
         if matches!(self.entries[idx].status, DiskOutboxStatus::Sending) {
-            return None;
+            return OutboxRetryOutcome::Noop;
         }
         let chat_id = self.entries[idx].chat_id;
         let has_earlier_queued = self.entries[..idx]
@@ -400,10 +415,10 @@ impl DiskOutbox {
             };
             self.entries[idx].attempts = 0;
             self.entries[idx].last_error = None;
-            return None;
+            return OutboxRetryOutcome::RequeuedBehindHead;
         }
         self.entries[idx].status = DiskOutboxStatus::Sending;
-        Some(self.entries[idx].clone())
+        OutboxRetryOutcome::DispatchNow(self.entries[idx].clone())
     }
 
     /// Records a send failure for `client_msg_id`.
@@ -497,5 +512,123 @@ impl DiskOutbox {
             .iter()
             .map(DiskOutboxEntry::to_store_entry)
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_explicit_returns_three_state_outcome_for_noop_requeued_and_dispatch() {
+        let now = Utc::now();
+        let mut outbox = DiskOutbox::new("https://example.test", Uuid::new_v4());
+        let chat_sending = Uuid::new_v4();
+        let chat_queued = Uuid::new_v4();
+        let chat_free = Uuid::new_v4();
+
+        // Unknown entry -> Noop.
+        assert_eq!(
+            outbox.retry_explicit(Uuid::new_v4()),
+            OutboxRetryOutcome::Noop
+        );
+
+        // Chat 1: head is Sending, second is Failed.
+        let m1 = Uuid::new_v4();
+        let m2 = Uuid::new_v4();
+        outbox.enqueue(DiskOutboxEntry::new_queued(
+            m1,
+            chat_sending,
+            "head-sending".into(),
+            None,
+            vec![],
+        ));
+        let mut m2_entry = DiskOutboxEntry::new_queued(
+            m2,
+            chat_sending,
+            "failed-behind-sending".into(),
+            None,
+            vec![],
+        );
+        m2_entry.status = DiskOutboxStatus::Failed {
+            error: "400".into(),
+            retryable: false,
+        };
+        m2_entry.attempts = 2;
+        m2_entry.last_error = Some("400".into());
+        outbox.enqueue(m2_entry);
+
+        let dispatched = outbox.take_next_ready(now);
+        assert_eq!(dispatched.len(), 1);
+        assert_eq!(dispatched[0].client_msg_id, m1);
+
+        // Retrying an already-Sending entry -> Noop.
+        assert_eq!(outbox.retry_explicit(m1), OutboxRetryOutcome::Noop);
+
+        // Retrying Failed behind Sending -> RequeuedBehindHead, reset to Queued without error.
+        assert_eq!(
+            outbox.retry_explicit(m2),
+            OutboxRetryOutcome::RequeuedBehindHead
+        );
+        let m2_after = outbox
+            .entries()
+            .iter()
+            .find(|e| e.client_msg_id == m2)
+            .expect("m2 present");
+        assert_eq!(
+            m2_after.status,
+            DiskOutboxStatus::Queued {
+                attempts: 0,
+                next_retry_at: None,
+            }
+        );
+        assert_eq!(m2_after.attempts, 0);
+        assert_eq!(m2_after.last_error, None);
+
+        // Chat 2: earlier Queued (in backoff), second is Failed -> RequeuedBehindHead.
+        let q1 = Uuid::new_v4();
+        let f2 = Uuid::new_v4();
+        let mut q1_entry =
+            DiskOutboxEntry::new_queued(q1, chat_queued, "head-backoff".into(), None, vec![]);
+        q1_entry.status = DiskOutboxStatus::Queued {
+            attempts: 1,
+            next_retry_at: Some(now + chrono::Duration::seconds(30)),
+        };
+        outbox.enqueue(q1_entry);
+        let mut f2_entry = DiskOutboxEntry::new_queued(
+            f2,
+            chat_queued,
+            "failed-behind-queued".into(),
+            None,
+            vec![],
+        );
+        f2_entry.status = DiskOutboxStatus::Failed {
+            error: "400".into(),
+            retryable: false,
+        };
+        outbox.enqueue(f2_entry);
+
+        assert_eq!(
+            outbox.retry_explicit(f2),
+            OutboxRetryOutcome::RequeuedBehindHead
+        );
+
+        // Chat 3: standalone Failed -> DispatchNow.
+        let f3 = Uuid::new_v4();
+        let mut f3_entry =
+            DiskOutboxEntry::new_queued(f3, chat_free, "failed-standalone".into(), None, vec![]);
+        f3_entry.status = DiskOutboxStatus::Failed {
+            error: "400".into(),
+            retryable: false,
+        };
+        outbox.enqueue(f3_entry);
+
+        match outbox.retry_explicit(f3) {
+            OutboxRetryOutcome::DispatchNow(entry) => {
+                assert_eq!(entry.client_msg_id, f3);
+                assert_eq!(entry.status, DiskOutboxStatus::Sending);
+            }
+            other => panic!("expected DispatchNow, got {other:?}"),
+        }
     }
 }

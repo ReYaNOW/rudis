@@ -931,4 +931,182 @@ class CallShellLogicTest {
         assertTrue(lowBw.dtx)
         assertTrue(lowBw.red)
     }
+
+    @Test
+    fun rtcStatsParserCombinesSubscriberAndPublisherStatsWithSubscriberPriority() {
+        val subscriberStats = mapOf(
+            "sub-pair" to (
+                "candidate-pair" to mapOf<String, Any>(
+                    "state" to "succeeded",
+                    "nominated" to true,
+                    "currentRoundTripTime" to 0.065,
+                    "availableIncomingBitrate" to 180_000.0,
+                    "localCandidateId" to "sub-cand",
+                )
+            ),
+            "sub-cand" to (
+                "local-candidate" to mapOf<String, Any>(
+                    "candidateType" to "host",
+                    "protocol" to "udp",
+                )
+            ),
+            "in-audio" to (
+                "inbound-rtp" to mapOf<String, Any>(
+                    "jitter" to 0.021,
+                    "packetsLost" to 4L,
+                    "packetsReceived" to 96L,
+                    "bytesReceived" to 22_000L,
+                )
+            ),
+        )
+        val publisherStats = mapOf(
+            "pub-pair" to (
+                "candidate-pair" to mapOf<String, Any>(
+                    "state" to "succeeded",
+                    "nominated" to true,
+                    "currentRoundTripTime" to 0.025,
+                    "availableIncomingBitrate" to 999_000.0,
+                    "localCandidateId" to "pub-cand",
+                )
+            ),
+            "pub-cand" to (
+                "local-candidate" to mapOf<String, Any>(
+                    "candidateType" to "relay",
+                    "protocol" to "tcp",
+                )
+            ),
+        )
+
+        // Subscriber PC wins for RTT, transport, availableIncomingBitrate, jitter, and loss.
+        val combined = extractRtcQualityFromStatsMap(
+            statsById = subscriberStats,
+            publisherStatsById = publisherStats,
+        )
+        assertNotNull(combined)
+        assertEquals(65, combined!!.rttMs)
+        assertEquals("udp", combined.transport)
+        assertEquals(180, combined.availableIncomingBitrateKbps)
+        assertEquals(21, combined.jitterMs)
+        assertEquals(4.0f, combined.lossPct, 0.01f)
+
+        // Subscriber PC lacks RTT -> falls back to publisher PC for RTT/transport while keeping subscriber bitrate & inbound-rtp.
+        val subscriberNoRtt = mapOf(
+            "sub-pair" to (
+                "candidate-pair" to mapOf<String, Any>(
+                    "state" to "succeeded",
+                    "nominated" to true,
+                    "availableIncomingBitrate" to 95_000.0,
+                )
+            ),
+            "in-audio" to (
+                "inbound-rtp" to mapOf<String, Any>(
+                    "jitter" to 0.018,
+                    "packetsLost" to 1L,
+                    "packetsReceived" to 99L,
+                )
+            ),
+        )
+        val fallbackRtt = extractRtcQualityFromStatsMap(
+            statsById = subscriberNoRtt,
+            publisherStatsById = publisherStats,
+        )
+        assertNotNull(fallbackRtt)
+        assertEquals(25, fallbackRtt!!.rttMs)
+        assertEquals("relay", fallbackRtt.transport)
+        assertEquals(95, fallbackRtt.availableIncomingBitrateKbps)
+        assertEquals(18, fallbackRtt.jitterMs)
+        assertEquals(1.0f, fallbackRtt.lossPct, 0.01f)
+
+        // No remote tracks in room (subscriber stats empty) -> publisher PC supplies RTT/transport only,
+        // without reporting publisher STUN/RTCP bytesReceived as incoming media bitrate.
+        val publisherOnly = extractRtcQualityFromStatsMap(
+            statsById = emptyMap(),
+            previousBytesReceived = 0L,
+            elapsedMs = 2_000L,
+            publisherStatsById = mapOf(
+                "pub-pair" to (
+                    "candidate-pair" to mapOf<String, Any>(
+                        "state" to "succeeded",
+                        "nominated" to true,
+                        "currentRoundTripTime" to 0.032,
+                        "bytesReceived" to 400L,
+                        "localCandidateId" to "pub-cand",
+                    )
+                ),
+                "pub-cand" to (
+                    "local-candidate" to mapOf<String, Any>(
+                        "candidateType" to "relay",
+                        "protocol" to "udp",
+                    )
+                ),
+            ),
+        )
+        assertNotNull(publisherOnly)
+        assertEquals(32, publisherOnly!!.rttMs)
+        assertEquals("relay", publisherOnly.transport)
+        assertNull(publisherOnly.availableIncomingBitrateKbps)
+        assertEquals(0L, publisherOnly.totalBytesReceived)
+        assertNull(publisherOnly.bytesReceivedDelta)
+    }
+
+    @Test
+    fun rtcStatsParserUsesCandidatePairBytesReceivedFallbackOnSingleAudioTrack() {
+        // Single RemoteAudioTrack stats: inbound-rtp only sees audio (10 KB) while subscriber
+        // candidate-pair.bytesReceived captures total incoming audio+video (120 KB).
+        val singleAudioWithActiveVideo = mapOf(
+            "pair-1" to (
+                "candidate-pair" to mapOf<String, Any>(
+                    "state" to "succeeded",
+                    "nominated" to true,
+                    "currentRoundTripTime" to 0.050,
+                    "bytesReceived" to 120_000L,
+                )
+            ),
+            "in-audio" to (
+                "inbound-rtp" to mapOf<String, Any>(
+                    "jitter" to 0.010,
+                    "packetsLost" to 0L,
+                    "packetsReceived" to 100L,
+                    "bytesReceived" to 10_000L,
+                )
+            ),
+        )
+        val parsed = extractRtcQualityFromStatsMap(
+            statsById = singleAudioWithActiveVideo,
+            previousBytesReceived = 20_000L,
+            elapsedMs = 2_000L,
+        )
+        assertNotNull(parsed)
+        assertEquals(120_000L, parsed!!.totalBytesReceived)
+        assertEquals(100_000L, parsed.bytesReceivedDelta)
+        // 100_000 bytes * 8 / 2_000 ms = 400 kbps
+        assertEquals(400, parsed.availableIncomingBitrateKbps)
+
+        // When inbound-rtp has no bytesReceived at all, candidate-pair.bytesReceived still drives delta.
+        val pairBytesOnly = mapOf(
+            "pair-1" to (
+                "candidate-pair" to mapOf<String, Any>(
+                    "state" to "succeeded",
+                    "nominated" to true,
+                    "currentRoundTripTime" to 0.045,
+                    "bytesReceived" to 60_000L,
+                )
+            ),
+            "in-audio" to (
+                "inbound-rtp" to mapOf<String, Any>(
+                    "jitter" to 0.005,
+                )
+            ),
+        )
+        val fallback = extractRtcQualityFromStatsMap(
+            statsById = pairBytesOnly,
+            previousBytesReceived = 10_000L,
+            elapsedMs = 2_000L,
+        )
+        assertNotNull(fallback)
+        assertEquals(60_000L, fallback!!.totalBytesReceived)
+        assertEquals(50_000L, fallback.bytesReceivedDelta)
+        // 50_000 bytes * 8 / 2_000 ms = 200 kbps
+        assertEquals(200, fallback.availableIncomingBitrateKbps)
+    }
 }

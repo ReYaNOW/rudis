@@ -692,6 +692,10 @@ pub async fn complete_upload(
     auth: AuthUser,
     AxumPath(upload_id): AxumPath<Uuid>,
 ) -> Result<Response, AppError> {
+    state
+        .rate_limiter
+        .check_user(auth.user_id, UserRateScope::AttachmentUpload)?;
+
     let lock = state.upload_locks.get_or_create(upload_id);
     let _guard = lock.lock().await;
 

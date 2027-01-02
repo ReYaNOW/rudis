@@ -25,9 +25,10 @@ use futures_util::SinkExt;
 use rudis_core::{
     AppStateSnapshot, AttachmentLoadState, AuthPhase, BackoffPolicy, CallFsmConfig, CoreCommand,
     CoreRuntime, CoreRuntimeConfig, CountingUiWaker, DiskOutbox, DiskOutboxEntry, DiskOutboxStatus,
-    IMAGE_PREVIEW_RETRY_DELAYS, InMemorySecretStore, InMemoryStorage, MemoryTrimLevel,
-    MockMediaEngine, NoopNotificationSink, OUTBOX_ATTACHMENT_EXPIRED_MESSAGE, OUTBOX_STORAGE_PATH,
-    OutboxStatus, StateStorage, WsConnectionState, outbox_backoff_delay,
+    IMAGE_PREVIEW_RETRY_DELAYS, InMemorySecretStore, InMemoryStorage, MemoryPartFileStorage,
+    MemoryTrimLevel, MockMediaEngine, NoopNotificationSink, OUTBOX_ATTACHMENT_EXPIRED_MESSAGE,
+    OUTBOX_STORAGE_PATH, OutboxStatus, PartFileStorage, StateStorage, WsConnectionState,
+    outbox_backoff_delay,
 };
 use rudis_proto::{
     ApiError, AttachmentDto, AttachmentKind, AttachmentUploadMode, AuthResponse, AuthTokensDto,
@@ -159,6 +160,13 @@ enum AttachmentBehavior {
         started: Arc<Notify>,
         release: Arc<Notify>,
         bytes: Vec<u8>,
+    },
+    TruncateFirstThenRange {
+        bytes: Vec<u8>,
+        split_at: usize,
+        etag: String,
+        release_drop: Arc<Notify>,
+        seen_ranges: Arc<Mutex<Vec<(Option<String>, Option<String>)>>>,
     },
 }
 
@@ -517,6 +525,7 @@ async fn handle_avatar(
 async fn handle_attachment(
     State(st): State<Arc<MockServerState>>,
     Path(id): Path<Uuid>,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
     *st.attachment_hits.lock().unwrap().entry(id).or_insert(0) += 1;
     let behavior = st.attachments.lock().unwrap().get(&id).cloned();
@@ -546,6 +555,83 @@ async fn handle_attachment(
             started.notify_waiters();
             release.notified().await;
             (StatusCode::OK, bytes.clone()).into_response()
+        }
+        AttachmentBehavior::TruncateFirstThenRange {
+            bytes,
+            split_at,
+            etag,
+            release_drop,
+            seen_ranges,
+        } => {
+            let range_hdr = headers
+                .get(header::RANGE)
+                .and_then(|v| v.to_str().ok())
+                .map(ToString::to_string);
+            let if_range_hdr = headers
+                .get(header::IF_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .map(ToString::to_string);
+            seen_ranges
+                .lock()
+                .unwrap()
+                .push((range_hdr.clone(), if_range_hdr));
+
+            if let Some(range_val) = range_hdr.as_deref()
+                && let Some(start_str) = range_val
+                    .strip_prefix("bytes=")
+                    .and_then(|s| s.strip_suffix('-'))
+                && let Ok(start) = start_str.parse::<usize>()
+                && start < bytes.len()
+            {
+                let tail = bytes[start..].to_vec();
+                let end = bytes.len() - 1;
+                let total = bytes.len();
+                return axum::response::Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::CONTENT_LENGTH, tail.len().to_string())
+                    .header(
+                        header::CONTENT_RANGE,
+                        format!("bytes {start}-{end}/{total}"),
+                    )
+                    .header(header::ETAG, etag.as_str())
+                    .body(axum::body::Body::from(tail))
+                    .unwrap();
+            }
+
+            enum TruncatedPhase {
+                SendFirst(Vec<u8>, Arc<Notify>),
+                WaitDrop(Arc<Notify>),
+                Done,
+            }
+            let first_half = bytes[..(*split_at).min(bytes.len())].to_vec();
+            let stream = futures_util::stream::unfold(
+                TruncatedPhase::SendFirst(first_half, Arc::clone(release_drop)),
+                |phase| async move {
+                    match phase {
+                        TruncatedPhase::SendFirst(chunk, release) => Some((
+                            Ok::<Bytes, std::io::Error>(Bytes::from(chunk)),
+                            TruncatedPhase::WaitDrop(release),
+                        )),
+                        TruncatedPhase::WaitDrop(release) => {
+                            release.notified().await;
+                            Some((
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::UnexpectedEof,
+                                    "simulated mid-stream disconnect",
+                                )),
+                                TruncatedPhase::Done,
+                            ))
+                        }
+                        TruncatedPhase::Done => None,
+                    }
+                },
+            );
+            axum::response::Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_LENGTH, bytes.len().to_string())
+                .header(header::ETAG, etag.as_str())
+                .body(axum::body::Body::from_stream(stream))
+                .unwrap()
         }
     }
 }
@@ -877,7 +963,10 @@ fn outbox_enforces_head_of_line_per_chat_fifo_during_backoff_and_explicit_retry(
     assert!(ob.on_ack(m_other_chat));
 
     // Explicit retry on M2 must NOT bypass earlier Queued M1.
-    assert!(ob.retry_explicit(m2).is_none());
+    assert!(matches!(
+        ob.retry_explicit(m2),
+        rudis_core::outbox::OutboxRetryOutcome::RequeuedBehindHead
+    ));
     assert!(!ob.is_sending(m2));
 
     // next_retry_at() must return M1's timer (ignoring the blocked earlier timer behind M1).
@@ -934,9 +1023,11 @@ fn outbox_enforces_head_of_line_per_chat_fifo_during_backoff_and_explicit_retry(
         Some(m1_due + chrono::Duration::seconds(1))
     );
     let f2_explicit = ob.retry_explicit(f2);
-    assert_eq!(
-        f2_explicit.as_ref().map(|e| e.client_msg_id),
-        Some(f2),
+    assert!(
+        matches!(
+            f2_explicit,
+            rudis_core::outbox::OutboxRetryOutcome::DispatchNow(ref e) if e.client_msg_id == f2
+        ),
         "permanently Failed F1 must not block explicit retry of F2"
     );
 }
@@ -1563,4 +1654,119 @@ async fn survival_pauses_auto_image_preview_until_user_initiated_true_and_10_gif
 
     // Release stalled_gif cleanly before exit.
     stalled_release.notify_waiters();
+}
+
+// ---------------------------------------------------------------------------
+// 9. Resumable attachment download via CoreRuntime with progress_pct & .part resume
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn core_runtime_download_attachment_resumes_from_part_storage_and_reports_progress_pct() {
+    let st = MockServerState::new();
+    let att_id = Uuid::new_v4();
+    let payload: Vec<u8> = (0..(64 * 1024))
+        .map(|i: usize| ((i.wrapping_mul(31).wrapping_add(7)) & 0xFF) as u8)
+        .collect();
+    let split_at = payload.len() / 2;
+    let etag = "\"resumable-att-etag-1\"".to_string();
+    let release_drop = Arc::new(Notify::new());
+    let seen_ranges = Arc::new(Mutex::new(Vec::new()));
+
+    st.attachments.lock().unwrap().insert(
+        att_id,
+        Arc::new(AttachmentBehavior::TruncateFirstThenRange {
+            bytes: payload.clone(),
+            split_at,
+            etag: etag.clone(),
+            release_drop: Arc::clone(&release_drop),
+            seen_ranges: Arc::clone(&seen_ranges),
+        }),
+    );
+
+    let server_url = spawn_mock_server(Arc::clone(&st)).await;
+    let storage = Arc::new(InMemoryStorage::new());
+    let part_storage = Arc::new(MemoryPartFileStorage::new());
+    let cfg = CoreRuntimeConfig::default()
+        .with_part_storage(Arc::clone(&part_storage) as Arc<dyn PartFileStorage>);
+    let runtime = spawn_runtime(&server_url, Arc::clone(&storage), cfg);
+    login_and_wait_connected(&runtime, &server_url).await;
+
+    let save_path = "downloads/resumed_attachment.bin".to_string();
+    runtime.send_command(CoreCommand::DownloadAttachment {
+        attachment_id: att_id,
+        save_path: Some(save_path.clone()),
+    });
+
+    // Attempt 1 streams half of the file and updates AttachmentLoadState::Loading { progress_pct }.
+    let snap_progress = wait_snapshot(&runtime, Duration::from_secs(4), |s| {
+        matches!(
+            s.attachment_states.get(&att_id),
+            Some(AttachmentLoadState::Loading {
+                progress_pct: Some(pct)
+            }) if (45..=55).contains(pct)
+        )
+    })
+    .await;
+    assert!(matches!(
+        snap_progress.attachment_states.get(&att_id),
+        Some(AttachmentLoadState::Loading {
+            progress_pct: Some(50)
+        })
+    ));
+
+    // Drop the first stream mid-transfer -> Failed, with .part preserved in part_storage.
+    release_drop.notify_waiters();
+    wait_snapshot(&runtime, Duration::from_secs(4), |s| {
+        matches!(
+            s.attachment_states.get(&att_id),
+            Some(AttachmentLoadState::Failed(_))
+        )
+    })
+    .await;
+    assert_eq!(
+        part_storage
+            .file_len(&att_id.to_string())
+            .expect("part file_len after disconnect"),
+        split_at as u64,
+        ".part file must be preserved after mid-stream disconnect for Range resume"
+    );
+
+    // Attempt 2 resumes with Range + If-Range, completes to Ready, and writes full payload.
+    runtime.send_command(CoreCommand::DownloadAttachment {
+        attachment_id: att_id,
+        save_path: Some(save_path.clone()),
+    });
+    wait_snapshot(&runtime, Duration::from_secs(4), |s| {
+        matches!(
+            s.attachment_states.get(&att_id),
+            Some(AttachmentLoadState::Ready {
+                local_path: Some(path)
+            }) if path == &save_path
+        )
+    })
+    .await;
+
+    assert_eq!(
+        storage
+            .read_file(&save_path)
+            .expect("read saved attachment")
+            .as_deref(),
+        Some(payload.as_slice()),
+        "resumed download must reassemble exact payload"
+    );
+    assert_eq!(
+        part_storage
+            .file_len(&att_id.to_string())
+            .expect("part file_len after commit"),
+        0,
+        ".part file must be committed and removed after completion"
+    );
+    let recorded = seen_ranges.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 2, "expected initial GET + Range resume GET");
+    assert_eq!(recorded[0].0, None);
+    assert_eq!(
+        recorded[1].0.as_deref(),
+        Some(format!("bytes={split_at}-").as_str())
+    );
+    assert_eq!(recorded[1].1.as_deref(), Some(etag.as_str()));
 }

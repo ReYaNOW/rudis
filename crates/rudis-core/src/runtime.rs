@@ -16,12 +16,13 @@ use rudis_proto::{
     AddChatMemberRequest, AppVersion, AttachmentDto, AuthResponse, AuthTokensDto,
     CALL_TELEMETRY_MAX_RTT_MS, ChatDto, ClientWsFrame, CreateDmRequest, CreateGroupRequest,
     DependencyStatus, DiagnosticReportKind, DiagnosticReportRequest, EditMessageRequest,
-    EffectiveNetworkMode, GuestLoginRequest, LinkPreviewDto, LoginRequest, MIC_GAIN_MAX,
-    MIC_GAIN_MIN, MarkReadRequest, MessageDto, MessagesPageResponse, MessagesQuery,
-    MuteChatRequest, RegisterRequest, SearchMessagesQuery, ServerWsFrame, TelemetryBatchRequest,
-    TelemetryEventKind, UpdateAdminUserRequest, UpdateChatRequest, UpdateProfileRequest,
-    UpdateRemoteAudioRequest, UpdateRemoteAudioResponse, UpgradeGuestRequest, VAD_THRESHOLD_MAX_DB,
-    VAD_THRESHOLD_MIN_DB, mic_gain_to_permille, vad_db_to_tenths,
+    EffectiveNetworkMode, GuestLoginRequest, LinkPreviewDto, LoginRequest,
+    MAX_ATTACHMENT_BYTES_SETTING, MIC_GAIN_MAX, MIC_GAIN_MIN, MarkReadRequest, MessageDto,
+    MessagesPageResponse, MessagesQuery, MuteChatRequest, RegisterRequest, SearchMessagesQuery,
+    ServerWsFrame, TelemetryBatchRequest, TelemetryEventKind, UpdateAdminUserRequest,
+    UpdateChatRequest, UpdateProfileRequest, UpdateRemoteAudioRequest, UpdateRemoteAudioResponse,
+    UpgradeGuestRequest, VAD_THRESHOLD_MAX_DB, VAD_THRESHOLD_MIN_DB, mic_gain_to_permille,
+    vad_db_to_tenths,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -48,7 +49,7 @@ use crate::diagnostics::{
     sanitize_diagnostic_summary, sanitize_diagnostic_text, set_active_diagnostic_context,
     set_os_version_override, truncate_utf8_tail,
 };
-use crate::http_client::{HttpClient, HttpError, SessionTokens};
+use crate::http_client::{HttpClient, HttpError, ResumableDownloadSpec, SessionTokens};
 use crate::network_mode::NetworkModeController;
 use crate::outbox::DiskOutbox;
 use crate::store::{
@@ -66,8 +67,8 @@ use crate::telemetry::{
 use crate::traits::{
     AudioAppSourceInfo, FrameSink, GlobalHotkeyBackendStatus, GlobalHotkeysConfig, HotkeyBinding,
     HotkeyKey, MediaDevice, MediaEngine, MediaEvent, ModifierSet, NoopUpdateInstaller,
-    NotificationSink, ScreenSourceInfo, SecretStore, SecretStoreError, StateStorage, StorageError,
-    UiWaker, UpdateInstaller, VoiceMode, parse_legacy_ptt_key,
+    NotificationSink, PartFileStorage, ScreenSourceInfo, SecretStore, SecretStoreError,
+    StateStorage, StorageError, UiWaker, UpdateInstaller, VoiceMode, parse_legacy_ptt_key,
 };
 use crate::ui_contract::{
     AppStateSnapshot, AttachmentLoadState, AuthPhase, ClientSettingsView, ConnectionQuality,
@@ -656,6 +657,11 @@ enum AttachmentOpOutcome {
         session_epoch: u64,
         result: Result<AttachmentDto, HttpError>,
     },
+    DownloadProgress {
+        session_epoch: u64,
+        attachment_id: Uuid,
+        progress_pct: u8,
+    },
     Download {
         session_epoch: u64,
         task_id: u64,
@@ -954,12 +960,21 @@ impl CoreWorker {
             && self.state.incoming_call.is_none()
     }
 
+    pub(crate) fn sync_ws_ping_cadence(&self) {
+        if let Some(ws) = self.ws_handle.as_ref() {
+            let active = (self.window_focused && !self.app_in_background)
+                || self.state.active_call.is_some();
+            ws.set_ping_interval_active(active);
+        }
+    }
+
     fn spawn_ws_sync(&mut self, http: HttpClient) {
         let ws_client = WsSyncClient::new(http).with_backoff(self.config.ws_backoff);
         let (handle, rx) = ws_client.spawn(self.state.chat_cursors.clone());
         handle.set_resync_limit(self.current_resync_limit());
         self.ws_handle = Some(handle);
         self.ws_rx = Some(rx);
+        self.sync_ws_ping_cadence();
     }
 
     fn enter_suspend_if_needed(&mut self) {
@@ -1000,6 +1015,7 @@ impl CoreWorker {
     fn handle_set_app_foreground(&mut self, foreground: bool) {
         if !foreground {
             self.app_in_background = true;
+            self.sync_ws_ping_cadence();
             self.enter_suspend_if_needed();
             return;
         }
@@ -1013,11 +1029,15 @@ impl CoreWorker {
         {
             if self.ws_handle.is_none() {
                 self.spawn_ws_sync(http);
+            } else {
+                self.sync_ws_ping_cadence();
             }
             if !self.telemetry.is_empty() {
                 self.schedule_telemetry_flush();
             }
             self.trigger_outbox_reconnect_drain();
+        } else {
+            self.sync_ws_ping_cadence();
         }
         self.publish_snapshot();
     }
@@ -2151,7 +2171,10 @@ impl CoreWorker {
                 return;
             }
             ev @ WsSyncEvent::HelloAck { .. } => {
-                self.network_mode.on_ws_healthy();
+                let tr = self
+                    .network_mode
+                    .on_ws_healthy(self.state.active_call.is_some(), Instant::now());
+                self.apply_network_mode_transition(tr);
                 let (prev_call_id, last_quality) = self.capture_call_telemetry_state();
                 let (calls_snapshot, removed_chats) = match &ev {
                     WsSyncEvent::HelloAck {
@@ -2188,7 +2211,10 @@ impl CoreWorker {
                 self.trigger_outbox_reconnect_drain();
             }
             WsSyncEvent::Frame(frame) => {
-                self.network_mode.on_ws_healthy();
+                let tr = self
+                    .network_mode
+                    .on_ws_healthy(self.state.active_call.is_some(), Instant::now());
+                self.apply_network_mode_transition(tr);
                 let ws_delivered = match &frame {
                     ServerWsFrame::MessageCreated {
                         chat_id, message, ..
@@ -3024,6 +3050,30 @@ impl CoreWorker {
         });
     }
 
+    fn lookup_attachment_sha256(&self, attachment_id: Uuid) -> Option<String> {
+        if let Some(sha) = self
+            .state
+            .pending_uploads
+            .iter()
+            .find(|att| att.id == attachment_id)
+            .and_then(|att| att.sha256.as_deref())
+            .map(str::trim)
+            .filter(|sha| !sha.is_empty())
+        {
+            return Some(sha.to_string());
+        }
+        self.state
+            .messages_by_chat
+            .values()
+            .flat_map(|msgs| msgs.iter())
+            .flat_map(|msg| msg.attachments.iter())
+            .find(|att| att.id == attachment_id)
+            .and_then(|att| att.sha256.as_deref())
+            .map(str::trim)
+            .filter(|sha| !sha.is_empty())
+            .map(ToString::to_string)
+    }
+
     fn spawn_load_attachment(
         &mut self,
         http: HttpClient,
@@ -3039,23 +3089,29 @@ impl CoreWorker {
         let task_id = self.next_attachment_task_id;
         self.next_attachment_task_id = self.next_attachment_task_id.wrapping_add(1);
         let tx = self.attachment_op_tx.clone();
+        let progress_tx = tx.clone();
         let session_epoch = self.session_epoch;
         let epoch_rx = self.session_epoch_tx.subscribe();
         let session_cancel = Arc::clone(&self.session_cancel);
         let storage = Arc::clone(&self.storage);
+        let part_storage = Arc::clone(&self.config.part_storage);
         let cache = self.state.attachment_cache.clone();
+        let expected_sha256 = self.lookup_attachment_sha256(attachment_id);
 
         let handle = tokio::spawn(async move {
             let Some((result, cache_total_bytes)) =
                 execute_streamed_download(StreamedDownloadRequest {
                     http,
                     storage,
+                    part_storage,
                     cache,
                     attachment_id,
+                    expected_sha256,
                     save_path,
                     session_epoch,
                     epoch_rx,
                     session_cancel,
+                    progress_tx,
                 })
                 .await
             else {
@@ -3098,6 +3154,29 @@ impl CoreWorker {
                         self.handle_http_failure("Failed to upload attachment", err)
                             .await;
                     }
+                }
+            }
+            AttachmentOpOutcome::DownloadProgress {
+                session_epoch,
+                attachment_id,
+                progress_pct,
+            } => {
+                if session_epoch != self.session_epoch {
+                    return;
+                }
+                if matches!(
+                    self.state.attachment_states.get(&attachment_id),
+                    Some(AttachmentLoadState::Loading {
+                        progress_pct: current
+                    }) if *current != Some(progress_pct)
+                ) {
+                    self.state.attachment_states.insert(
+                        attachment_id,
+                        AttachmentLoadState::Loading {
+                            progress_pct: Some(progress_pct),
+                        },
+                    );
+                    self.commit();
                 }
             }
             AttachmentOpOutcome::Download {
@@ -3463,7 +3542,10 @@ impl CoreWorker {
             CoreCommand::Logout => {
                 self.handle_logout().await;
             }
-            CoreCommand::SetWindowFocused(focused) => self.window_focused = focused,
+            CoreCommand::SetWindowFocused(focused) => {
+                self.window_focused = focused;
+                self.sync_ws_ping_cadence();
+            }
             CoreCommand::ClearAroundSeq => {
                 if self.state.around_seq.is_some() {
                     self.state.around_seq = None;
@@ -4911,12 +4993,15 @@ fn sanitize_settings(settings: &mut ClientSettingsView) {
 struct StreamedDownloadRequest {
     http: HttpClient,
     storage: Arc<dyn StateStorage>,
+    part_storage: Arc<dyn PartFileStorage>,
     cache: Option<AttachmentCache>,
     attachment_id: Uuid,
+    expected_sha256: Option<String>,
     save_path: Option<String>,
     session_epoch: u64,
     epoch_rx: watch::Receiver<u64>,
     session_cancel: Arc<AtomicBool>,
+    progress_tx: mpsc::UnboundedSender<AttachmentOpOutcome>,
 }
 
 enum DownloadFailure {
@@ -4928,69 +5013,236 @@ fn fallback_temp_download_path(attachment_id: Uuid) -> PathBuf {
     std::env::temp_dir().join(format!("rudis-dl-{attachment_id}-{}.part", Uuid::new_v4()))
 }
 
-async fn download_attachment_cancellable(
-    http: &HttpClient,
-    attachment_id: Uuid,
-    session_epoch: u64,
-    epoch_rx: &mut watch::Receiver<u64>,
-) -> Result<Vec<u8>, DownloadFailure> {
-    let outcome = tokio::select! {
-        biased;
-        _ = epoch_rx.wait_for(|&e| e != session_epoch) => None,
-        res = http.download_attachment(attachment_id) => Some(res),
+/// Bridges [`PartFileStorage::commit_atomic`] with [`StateStorage`] when the configured
+/// `part_storage` is backed by a separate store (e.g., `MemoryPartFileStorage` in tests)
+/// while remaining zero-copy when both point to the same platform storage instance.
+struct StorageSyncedPartStorage {
+    inner: Arc<dyn PartFileStorage>,
+    storage: Arc<dyn StateStorage>,
+    session_cancel: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for StorageSyncedPartStorage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StorageSyncedPartStorage")
+            .field("inner", &self.inner)
+            .finish()
+    }
+}
+
+impl PartFileStorage for StorageSyncedPartStorage {
+    fn file_len(&self, key: &str) -> Result<u64, StorageError> {
+        self.inner.file_len(key)
+    }
+
+    fn append_chunk(&self, key: &str, chunk: &[u8]) -> Result<u64, StorageError> {
+        self.inner.append_chunk(key, chunk)
+    }
+
+    fn truncate(&self, key: &str, len: u64) -> Result<(), StorageError> {
+        self.inner.truncate(key, len)
+    }
+
+    fn read_chunk(&self, key: &str, offset: u64, buf: &mut [u8]) -> Result<usize, StorageError> {
+        self.inner.read_chunk(key, offset, buf)
+    }
+
+    fn commit_atomic(&self, key: &str, dest_rel_path: &str) -> Result<(), StorageError> {
+        if self.session_cancel.load(Ordering::Acquire) {
+            return Err(StorageError::Io("session cancelled".to_string()));
+        }
+        let same_backing = std::ptr::eq(
+            Arc::as_ptr(&self.inner).cast::<()>(),
+            Arc::as_ptr(&self.storage).cast::<()>(),
+        );
+        if same_backing {
+            return self.inner.commit_atomic(key, dest_rel_path);
+        }
+
+        if let Some(abs_dest) = self.storage.resolve_path(dest_rel_path) {
+            if let Some(parent) = abs_dest.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(|err| {
+                    StorageError::Io(format!("create download destination dir failed: {err}"))
+                })?;
+            }
+            let temp_path = abs_dest.with_extension(format!("sync.{}", Uuid::new_v4()));
+            let copy_res = (|| -> Result<(), StorageError> {
+                use std::io::Write as _;
+                let mut file = std::fs::File::create(&temp_path).map_err(|err| {
+                    StorageError::Io(format!("create sync temp file failed: {err}"))
+                })?;
+                let mut buf = vec![0u8; 64 * 1024];
+                let mut offset = 0u64;
+                loop {
+                    let n = self.inner.read_chunk(key, offset, &mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    file.write_all(&buf[..n]).map_err(|err| {
+                        StorageError::Io(format!("write sync temp file failed: {err}"))
+                    })?;
+                    offset = offset.saturating_add(n as u64);
+                }
+                file.flush()
+                    .map_err(|err| StorageError::Io(format!("flush sync temp file failed: {err}")))
+            })();
+            if let Err(err) = copy_res {
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(err);
+            }
+            if let Err(err) = self.inner.commit_atomic(key, dest_rel_path) {
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(err);
+            }
+            if self.session_cancel.load(Ordering::Acquire) {
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(StorageError::Io("session cancelled".to_string()));
+            }
+            if std::fs::metadata(&abs_dest).is_ok() {
+                let _ = std::fs::remove_file(&temp_path);
+                return Ok(());
+            }
+            if let Err(rename_err) = std::fs::rename(&temp_path, &abs_dest) {
+                let _ = std::fs::remove_file(&abs_dest);
+                if std::fs::rename(&temp_path, &abs_dest).is_err() {
+                    std::fs::copy(&temp_path, &abs_dest).map_err(|copy_err| {
+                        let _ = std::fs::remove_file(&temp_path);
+                        StorageError::Io(format!(
+                            "sync committed file failed (rename: {rename_err}; copy: {copy_err})"
+                        ))
+                    })?;
+                    let _ = std::fs::remove_file(&temp_path);
+                }
+            }
+            return Ok(());
+        }
+
+        let mut bytes = Vec::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut offset = 0u64;
+        loop {
+            let n = self.inner.read_chunk(key, offset, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&buf[..n]);
+            offset = offset.saturating_add(n as u64);
+        }
+        self.inner.commit_atomic(key, dest_rel_path)?;
+        if self.session_cancel.load(Ordering::Acquire) {
+            return Err(StorageError::Io("session cancelled".to_string()));
+        }
+        self.storage.write_file(dest_rel_path, &bytes)
+    }
+
+    fn delete_part(&self, key: &str) -> Result<(), StorageError> {
+        self.inner.delete_part(key)
+    }
+
+    fn read_meta(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        self.inner.read_meta(key)
+    }
+
+    fn write_meta(&self, key: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        self.inner.write_meta(key, bytes)
+    }
+}
+
+async fn download_resumable_cancellable(
+    req: &mut StreamedDownloadRequest,
+    dest_rel_path: &str,
+) -> Result<u64, DownloadFailure> {
+    if *req.epoch_rx.borrow() != req.session_epoch {
+        return Err(DownloadFailure::Cancelled);
+    }
+    let part_key = req.attachment_id.to_string();
+    let spec = ResumableDownloadSpec {
+        attachment_id: req.attachment_id,
+        part_key: &part_key,
+        dest_rel_path,
+        expected_sha256: req.expected_sha256.as_deref(),
+        if_range_etag: None,
+        max_allowed_bytes: u64::try_from(MAX_ATTACHMENT_BYTES_SETTING).unwrap_or(0),
     };
-    match outcome {
+    let part_storage = StorageSyncedPartStorage {
+        inner: Arc::clone(&req.part_storage),
+        storage: Arc::clone(&req.storage),
+        session_cancel: Arc::clone(&req.session_cancel),
+    };
+    let progress_tx = req.progress_tx.clone();
+    let session_epoch = req.session_epoch;
+    let attachment_id = req.attachment_id;
+    let mut last_pct: Option<u8> = None;
+
+    let dl_outcome = tokio::select! {
+        biased;
+        _ = req.epoch_rx.wait_for(|&e| e != session_epoch) => None,
+        res = req.http.download_attachment_resumable(&spec, &part_storage, |written, total| {
+            if let Some(total) = total
+                && total > 0
+            {
+                let pct = ((written.min(total).saturating_mul(100)) / total).min(100) as u8;
+                if last_pct != Some(pct) {
+                    last_pct = Some(pct);
+                    let _ = progress_tx.send(AttachmentOpOutcome::DownloadProgress {
+                        session_epoch,
+                        attachment_id,
+                        progress_pct: pct,
+                    });
+                }
+            }
+        }) => Some(res),
+    };
+    match dl_outcome {
         None => Err(DownloadFailure::Cancelled),
-        Some(Ok(bytes)) => Ok(bytes),
+        Some(Ok(outcome)) => {
+            if *req.epoch_rx.borrow() != session_epoch {
+                return Err(DownloadFailure::Cancelled);
+            }
+            Ok(outcome.total_bytes)
+        }
         Some(Err(err)) => Err(DownloadFailure::Error(err.to_string())),
     }
 }
 
 async fn ensure_attachment_cached(
-    http: &HttpClient,
+    req: &mut StreamedDownloadRequest,
     cache: &AttachmentCache,
-    attachment_id: Uuid,
-    session_epoch: u64,
-    epoch_rx: &mut watch::Receiver<u64>,
 ) -> Result<(String, Option<u64>), DownloadFailure> {
-    if *epoch_rx.borrow() != session_epoch {
+    let attachment_id = req.attachment_id;
+    if *req.epoch_rx.borrow() != req.session_epoch {
         return Err(DownloadFailure::Cancelled);
     }
     let check_cache = cache.clone();
     let hit = tokio::task::spawn_blocking(move || check_cache.has_cached(attachment_id))
         .await
         .unwrap_or(false);
-    if *epoch_rx.borrow() != session_epoch {
+    if *req.epoch_rx.borrow() != req.session_epoch {
         return Err(DownloadFailure::Cancelled);
     }
     if hit {
         return Ok((cache.rel_path_for(attachment_id), None));
     }
 
-    let temp_path = cache
-        .temp_download_path(attachment_id)
-        .unwrap_or_else(|| fallback_temp_download_path(attachment_id));
-    let dl_outcome = tokio::select! {
-        biased;
-        _ = epoch_rx.wait_for(|&e| e != session_epoch) => None,
-        res = http.download_attachment_to_path(attachment_id, &temp_path) => Some(res),
-    };
-    let Some(dl_res) = dl_outcome else {
-        let _ = tokio::fs::remove_file(&temp_path).await;
-        return Err(DownloadFailure::Cancelled);
-    };
-    if let Err(err) = dl_res {
-        let _ = tokio::fs::remove_file(&temp_path).await;
-        return Err(DownloadFailure::Error(err.to_string()));
-    }
-    if *epoch_rx.borrow() != session_epoch {
-        let _ = tokio::fs::remove_file(&temp_path).await;
+    let rel_path = cache.rel_path_for(attachment_id);
+    let total_written = download_resumable_cancellable(req, &rel_path).await?;
+    if *req.epoch_rx.borrow() != req.session_epoch {
         return Err(DownloadFailure::Cancelled);
     }
-    let (rel_path, total_bytes) = cache
-        .commit_streamed_file_background(attachment_id, temp_path)
-        .await
-        .map_err(|err| DownloadFailure::Error(err.to_string()))?;
+    if total_written == 0 {
+        let _ = cache.remove_background(attachment_id).await;
+    }
+    let touch_cache = cache.clone();
+    let total_bytes = tokio::task::spawn_blocking(move || {
+        let _ = touch_cache.has_cached(attachment_id);
+        touch_cache.total_bytes().unwrap_or(0)
+    })
+    .await
+    .map_err(|err| {
+        DownloadFailure::Error(format!("attachment cache finalize task failed: {err}"))
+    })?;
     Ok((rel_path, Some(total_bytes)))
 }
 
@@ -5008,17 +5260,10 @@ async fn read_cached_bytes(
 async fn execute_streamed_download(
     mut req: StreamedDownloadRequest,
 ) -> Option<(Result<DownloadedAttachment, String>, Option<u64>)> {
-    let Some(rel_save_path) = req.save_path else {
-        return match req.cache.as_ref() {
-            Some(cache) => match ensure_attachment_cached(
-                &req.http,
-                cache,
-                req.attachment_id,
-                req.session_epoch,
-                &mut req.epoch_rx,
-            )
-            .await
-            {
+    let cache = req.cache.clone();
+    let Some(rel_save_path) = req.save_path.take() else {
+        return match cache.as_ref() {
+            Some(cache) => match ensure_attachment_cached(&mut req, cache).await {
                 Ok((rel_path, total)) => Some((
                     Ok(DownloadedAttachment {
                         local_path: Some(rel_path),
@@ -5028,31 +5273,19 @@ async fn execute_streamed_download(
                 Err(DownloadFailure::Cancelled) => None,
                 Err(DownloadFailure::Error(err)) => Some((Err(err), None)),
             },
-            None => match download_attachment_cancellable(
-                &req.http,
-                req.attachment_id,
-                req.session_epoch,
-                &mut req.epoch_rx,
-            )
-            .await
-            {
-                Ok(_) => Some((Ok(DownloadedAttachment { local_path: None }), None)),
-                Err(DownloadFailure::Cancelled) => None,
-                Err(DownloadFailure::Error(err)) => Some((Err(err), None)),
-            },
+            None => {
+                let dest = format!("cache/unscoped/{}.bin", req.attachment_id);
+                match download_resumable_cancellable(&mut req, &dest).await {
+                    Ok(_) => Some((Ok(DownloadedAttachment { local_path: None }), None)),
+                    Err(DownloadFailure::Cancelled) => None,
+                    Err(DownloadFailure::Error(err)) => Some((Err(err), None)),
+                }
+            }
         };
     };
 
-    if let Some(cache) = req.cache.as_ref() {
-        let cache_total = match ensure_attachment_cached(
-            &req.http,
-            cache,
-            req.attachment_id,
-            req.session_epoch,
-            &mut req.epoch_rx,
-        )
-        .await
-        {
+    if let Some(cache) = cache.as_ref() {
+        let cache_total = match ensure_attachment_cached(&mut req, cache).await {
             Ok((_, total)) => total,
             Err(DownloadFailure::Cancelled) => return None,
             Err(DownloadFailure::Error(err)) => return Some((Err(err), None)),
@@ -5116,41 +5349,15 @@ async fn execute_streamed_download(
         };
     }
 
-    let bytes = match download_attachment_cancellable(
-        &req.http,
-        req.attachment_id,
-        req.session_epoch,
-        &mut req.epoch_rx,
-    )
-    .await
-    {
-        Ok(bytes) => bytes,
-        Err(DownloadFailure::Cancelled) => return None,
-        Err(DownloadFailure::Error(err)) => return Some((Err(err), None)),
-    };
-    if *req.epoch_rx.borrow() != req.session_epoch {
-        return None;
-    }
-    let storage = Arc::clone(&req.storage);
-    let session_cancel = Arc::clone(&req.session_cancel);
-    let save_rel = rel_save_path.clone();
-    let write_res = tokio::task::spawn_blocking(move || {
-        if session_cancel.load(Ordering::Acquire) {
-            return Err(StorageError::Io("session cancelled".to_string()));
-        }
-        storage.write_file(&save_rel, &bytes)
-    })
-    .await
-    .map_err(|err| format!("save attachment task failed: {err}"))
-    .and_then(|res| res.map_err(|err| err.to_string()));
-    match write_res {
-        Ok(()) => Some((
+    match download_resumable_cancellable(&mut req, &rel_save_path).await {
+        Ok(_) => Some((
             Ok(DownloadedAttachment {
                 local_path: Some(rel_save_path),
             }),
             None,
         )),
-        Err(err) => Some((Err(err), None)),
+        Err(DownloadFailure::Cancelled) => None,
+        Err(DownloadFailure::Error(err)) => Some((Err(err), None)),
     }
 }
 

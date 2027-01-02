@@ -566,6 +566,9 @@ async fn run_worker() {
                             probe_hw_h264_encoder(),
                         )
                         .await;
+                    if !call.screen_share.has_active_share() {
+                        call.lowbw_data.on_screen_share_stopped();
+                    }
                     if !events.is_empty() {
                         call.screen_bitrate_tracker.reset();
                         call.last_screen_stats = ScreenEncoderStats::default();
@@ -1130,6 +1133,7 @@ async fn handle_runtime_command(
         }
         WorkerCommand::StartScreenShare { config } => {
             let _ = call.screen_share.stop_active(call.room.as_deref()).await;
+            call.lowbw_data.on_screen_share_stopped();
             call.screen_bitrate_tracker.reset();
             call.last_screen_stats = ScreenEncoderStats::default();
             if call.disconnected || call.room.is_none() {
@@ -1340,6 +1344,30 @@ fn update_camera_device(
     current.clone()
 }
 
+fn resync_local_track_sid(
+    mic_track_sid: &mut Option<TrackSid>,
+    camera_track_sid: Option<&mut Option<TrackSid>>,
+    source: TrackSource,
+    previous_sid: &TrackSid,
+    new_sid: TrackSid,
+) {
+    match source {
+        TrackSource::Microphone => {
+            if mic_track_sid.as_ref() == Some(previous_sid) {
+                *mic_track_sid = Some(new_sid);
+            }
+        }
+        TrackSource::Camera => {
+            if let Some(cam_sid) = camera_track_sid
+                && cam_sid.as_ref() == Some(previous_sid)
+            {
+                *cam_sid = Some(new_sid);
+            }
+        }
+        _ => {}
+    }
+}
+
 async fn handle_room_event(call: &mut ActiveCall, event: RoomEvent) -> Option<String> {
     match event {
         RoomEvent::Connected { .. } => {
@@ -1372,11 +1400,18 @@ async fn handle_room_event(call: &mut ActiveCall, event: RoomEvent) -> Option<St
             publication,
             ..
         } => {
-            let action = call.screen_share.handle_local_track_republished(
-                publication.source(),
+            let source = publication.source();
+            let new_sid = publication.sid();
+            resync_local_track_sid(
+                &mut call.mic_track_sid,
+                call.camera_handle.as_mut().map(|cam| &mut cam.track_sid),
+                source,
                 &previous_sid,
-                publication.sid(),
+                new_sid.clone(),
             );
+            let action =
+                call.screen_share
+                    .handle_local_track_republished(source, &previous_sid, new_sid);
             if let RepublishAction::UnpublishStale(stale_sid) = action
                 && let Some(room) = call.room.as_ref()
             {
@@ -2363,5 +2398,129 @@ mod tests {
             );
             let _ = std::fs::remove_file(&shm_path);
         });
+    }
+
+    #[test]
+    fn resync_local_track_sid_updates_matching_mic_and_camera_and_ignores_mismatch() {
+        let sid = |s: &str| TrackSid::try_from(s.to_string()).expect("valid TrackSid");
+
+        let mut mic_sid = Some(sid("TR_mic_old"));
+        let mut cam_sid = Some(sid("TR_cam_old"));
+
+        resync_local_track_sid(
+            &mut mic_sid,
+            Some(&mut cam_sid),
+            TrackSource::Microphone,
+            &sid("TR_mic_other"),
+            sid("TR_mic_new"),
+        );
+        assert_eq!(mic_sid, Some(sid("TR_mic_old")));
+
+        resync_local_track_sid(
+            &mut mic_sid,
+            Some(&mut cam_sid),
+            TrackSource::Camera,
+            &sid("TR_cam_other"),
+            sid("TR_cam_new"),
+        );
+        assert_eq!(cam_sid, Some(sid("TR_cam_old")));
+
+        resync_local_track_sid(
+            &mut mic_sid,
+            Some(&mut cam_sid),
+            TrackSource::Screenshare,
+            &sid("TR_mic_old"),
+            sid("TR_screen_new"),
+        );
+        assert_eq!(mic_sid, Some(sid("TR_mic_old")));
+        assert_eq!(cam_sid, Some(sid("TR_cam_old")));
+
+        resync_local_track_sid(
+            &mut mic_sid,
+            Some(&mut cam_sid),
+            TrackSource::Microphone,
+            &sid("TR_mic_old"),
+            sid("TR_mic_new"),
+        );
+        assert_eq!(mic_sid, Some(sid("TR_mic_new")));
+        assert_eq!(cam_sid, Some(sid("TR_cam_old")));
+
+        resync_local_track_sid(
+            &mut mic_sid,
+            Some(&mut cam_sid),
+            TrackSource::Camera,
+            &sid("TR_cam_old"),
+            sid("TR_cam_new"),
+        );
+        assert_eq!(mic_sid, Some(sid("TR_mic_new")));
+        assert_eq!(cam_sid, Some(sid("TR_cam_new")));
+
+        resync_local_track_sid(
+            &mut mic_sid,
+            None,
+            TrackSource::Camera,
+            &sid("TR_cam_new"),
+            sid("TR_cam_newer"),
+        );
+        assert_eq!(mic_sid, Some(sid("TR_mic_new")));
+    }
+
+    #[test]
+    fn on_screen_share_stopped_clears_subscribers_buffers_and_pacing() {
+        let local_user_id = Uuid::new_v4();
+        let viewer_id = Uuid::new_v4();
+        let shm_path = std::env::temp_dir().join(format!("rudis-worker-i2-{}.shm", Uuid::new_v4()));
+        let shm_ring = ShmVideoRing::create(shm_path.clone(), 1, 64).expect("create temp shm ring");
+        let shm_writer = Arc::new(Mutex::new(shm_ring));
+        let mut engine = LowBwDataEngine::new(local_user_id);
+        let now = Instant::now();
+
+        let payload =
+            serde_json::to_vec(&rudis_proto::lowbw::LowBwControlMessage::WantScreenTiles {
+                target_user_id: local_user_id,
+                max_w: 320,
+                max_h: 180,
+                budget_kbps: 100,
+            })
+            .expect("serialize WantScreenTiles");
+        let viewer_str = viewer_id.to_string();
+        let _ = engine.on_data_received(
+            Some(&viewer_str),
+            Some(rudis_proto::lowbw::LOWBW_DATA_TOPIC),
+            &payload,
+            &shm_writer,
+            true,
+            now,
+        );
+
+        let rgba = vec![0x7fu8; 64 * 64 * 4];
+        engine.encoder_hook().push_frame_rgba(&rgba, 64, 64, now);
+        assert!(
+            engine.encoder_hook().has_subscribers(),
+            "precondition: subscriber registered"
+        );
+        assert!(
+            engine.needs_pacing(),
+            "precondition: tile pacing active while subscriber registered"
+        );
+
+        engine.on_screen_share_stopped();
+
+        assert!(
+            !engine.encoder_hook().has_subscribers(),
+            "on_screen_share_stopped must clear TileEncoderHook subscribers"
+        );
+        assert!(
+            !engine.needs_pacing(),
+            "on_screen_share_stopped must stop tile pacing"
+        );
+        assert!(
+            engine
+                .poll_outgoing(false, now + Duration::from_millis(100))
+                .is_empty(),
+            "on_screen_share_stopped must leave no pending tile packets"
+        );
+
+        let _ = std::fs::remove_file(&shm_path);
     }
 }

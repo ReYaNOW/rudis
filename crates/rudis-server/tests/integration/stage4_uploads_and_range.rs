@@ -22,6 +22,7 @@ use rudis_proto::{
     ResumableUploadInitRequest, ResumableUploadInitResponse, ResumableUploadStatus,
     SendMessageRequest,
 };
+use rudis_server::auth::ATTACHMENT_UPLOAD_RPM;
 use rudis_server::config::{NoopEventHub, NoopLiveKitClient, ServerConfig, init_crypto_provider};
 use rudis_server::routes_attachments::{run_orphan_gc_once, sweep_stale_tmp_uploads};
 use rudis_server::routes_uploads::{
@@ -1148,4 +1149,66 @@ async fn resumable_upload_init_concurrent_quota_serializes_and_cleans_unused_par
         created_ids.iter().map(|id| format!("{id}.part")).collect();
     expected_files.sort();
     assert_eq!(part_files, expected_files);
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL"]
+async fn resumable_upload_complete_enforces_attachment_upload_rate_limit_429() {
+    let pool = connect_test_pool().await;
+    let srv = Stage4Server::start(pool, false).await;
+
+    let alice = srv.register_user("rl_cmp").await;
+    let chat = srv
+        .create_group(&alice.tokens.access_token, "Rate Limit Chat", vec![])
+        .await;
+
+    // `init_upload` consumes 1 token from `UserRateScope::AttachmentUpload`.
+    let init_resp = srv
+        .post_json(
+            &alice.tokens.access_token,
+            &format!("/api/v1/chats/{}/uploads/init", chat.id),
+            &ResumableUploadInitRequest {
+                client_upload_id: Uuid::new_v4(),
+                mode: AttachmentUploadMode::File,
+                filename: "rate_limit.bin".to_owned(),
+                mime_type: "application/octet-stream".to_owned(),
+                total_bytes: 64,
+                sha256_expected: None,
+            },
+        )
+        .await;
+    assert_eq!(init_resp.status(), StatusCode::CREATED);
+    let init_body: ResumableUploadInitResponse = init_resp.json().await.expect("init json");
+
+    let complete_url = srv.url(&format!("/api/v1/uploads/{}/complete", init_body.upload_id));
+
+    // Exhaust the remaining `ATTACHMENT_UPLOAD_RPM - 1` tokens with incomplete `complete` calls.
+    // A small extra budget tolerates a single-token refill on a slow runner.
+    let mut hit_rate_limit = false;
+    for i in 0..(ATTACHMENT_UPLOAD_RPM + 2) {
+        let resp = srv
+            .client
+            .post(&complete_url)
+            .bearer_auth(&alice.tokens.access_token)
+            .send()
+            .await
+            .expect("complete request");
+        if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+            assert!(
+                i >= ATTACHMENT_UPLOAD_RPM - 1,
+                "429 triggered too early at iteration {i}"
+            );
+            hit_rate_limit = true;
+            break;
+        }
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 Bad Request before hitting rate limit at iteration {i}"
+        );
+    }
+    assert!(
+        hit_rate_limit,
+        "expected 429 Too Many Requests after exhausting ATTACHMENT_UPLOAD_RPM"
+    );
 }

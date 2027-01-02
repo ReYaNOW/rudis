@@ -981,3 +981,498 @@ async fn i1_call_end_cleanup_on_failed_start_accept_join_and_logout() {
     drop(runtime);
     server_task.abort();
 }
+
+#[tokio::test]
+async fn k_i3_reconcile_outbox_after_resync_drains_next_queued_message() {
+    use axum::extract::Path;
+    use axum::http::StatusCode;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use chrono::Utc;
+    use rudis_core::{
+        AuthPhase, CoreRuntime, CoreRuntimeConfig, CountingUiWaker, InMemorySecretStore,
+        NoopNotificationSink,
+    };
+    use rudis_proto::{
+        AuthResponse, AuthTokensDto, ChatDto, ChatKind, ChatMemberDto, ChatMemberRole, MessageDto,
+        MessagesPageResponse, SendMessageRequest, UserDto, UserKind,
+    };
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::Notify;
+
+    let now = Utc::now();
+    let user = UserDto {
+        id: Uuid::new_v4(),
+        username: Some("alice".to_string()),
+        display_name: "Alice".to_string(),
+        kind: UserKind::Registered,
+        is_admin: false,
+        avatar_hash: None,
+        last_seen_at: None,
+        created_at: now,
+        disabled_at: None,
+    };
+    let chat_id = Uuid::new_v4();
+    let chat = ChatDto {
+        id: chat_id,
+        kind: ChatKind::Group,
+        title: Some("Resync Outbox".to_string()),
+        members: vec![ChatMemberDto {
+            user_id: user.id,
+            username: Some("alice".to_string()),
+            display_name: "Alice".to_string(),
+            kind: UserKind::Registered,
+            role: ChatMemberRole::Owner,
+            avatar_hash: None,
+            online: true,
+            last_seen_at: None,
+            joined_at: now,
+        }],
+        last_msg_seq: 0,
+        last_event_seq: 0,
+        last_read_seq: 0,
+        unread_count: 0,
+        muted_until: None,
+        last_message: None,
+        active_call: None,
+        created_at: now,
+    };
+
+    let m1_arrived = Arc::new(Notify::new());
+    let m1_release = Arc::new(Notify::new());
+    let m1_client_id: Arc<Mutex<Option<Uuid>>> = Arc::new(Mutex::new(None));
+    let m2_sent = Arc::new(Notify::new());
+    let sent_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let user_login = user.clone();
+    let chat_list = chat.clone();
+    let sender_id_for_get = user.id;
+    let m1_client_id_for_get = Arc::clone(&m1_client_id);
+    let sender_id_for_post = user.id;
+    let m1_arrived_post = Arc::clone(&m1_arrived);
+    let m1_release_post = Arc::clone(&m1_release);
+    let m1_client_id_for_post = Arc::clone(&m1_client_id);
+    let m2_sent_post = Arc::clone(&m2_sent);
+    let sent_bodies_post = Arc::clone(&sent_bodies);
+
+    let app = Router::new()
+        .route(
+            "/api/v1/auth/login",
+            post(move || {
+                let u = user_login.clone();
+                async move {
+                    Json(AuthResponse {
+                        user: u,
+                        tokens: AuthTokensDto {
+                            access_token: "access-token".to_string(),
+                            refresh_token: "refresh-token".to_string(),
+                            expires_in_secs: 3600,
+                            session_id: Uuid::new_v4(),
+                        },
+                    })
+                }
+            }),
+        )
+        .route(
+            "/api/v1/users",
+            get(|| async { Json(Vec::<UserDto>::new()) }),
+        )
+        .route(
+            "/api/v1/chats",
+            get(move || {
+                let c = chat_list.clone();
+                async move { Json(vec![c]) }
+            }),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/messages",
+            get(move |Path(cid): Path<Uuid>| {
+                let m1_cid = Arc::clone(&m1_client_id_for_get);
+                async move {
+                    let messages = m1_cid
+                        .lock()
+                        .unwrap()
+                        .map(|client_msg_id| MessageDto {
+                            id: Uuid::new_v4(),
+                            chat_id: cid,
+                            seq: 1,
+                            sender_id: sender_id_for_get,
+                            client_msg_id,
+                            body: "msg-1".to_string(),
+                            reply_to_id: None,
+                            attachments: Vec::new(),
+                            reactions: Vec::new(),
+                            created_at: Utc::now(),
+                            edited_at: None,
+                            deleted_at: None,
+                        })
+                        .into_iter()
+                        .collect();
+                    Json(MessagesPageResponse {
+                        messages,
+                        has_more_before: false,
+                        has_more_after: false,
+                    })
+                }
+            })
+            .post(
+                move |Path(cid): Path<Uuid>, Json(req): Json<SendMessageRequest>| {
+                    let m1_arrived = Arc::clone(&m1_arrived_post);
+                    let m1_release = Arc::clone(&m1_release_post);
+                    let m1_cid = Arc::clone(&m1_client_id_for_post);
+                    let m2_sent = Arc::clone(&m2_sent_post);
+                    let bodies = Arc::clone(&sent_bodies_post);
+                    async move {
+                        if req.body == "msg-1" {
+                            *m1_cid.lock().unwrap() = Some(req.client_msg_id);
+                            m1_arrived.notify_one();
+                            m1_release.notified().await;
+                        } else {
+                            bodies.lock().unwrap().push(req.body.clone());
+                            m2_sent.notify_one();
+                        }
+                        (
+                            StatusCode::CREATED,
+                            Json(MessageDto {
+                                id: Uuid::new_v4(),
+                                chat_id: cid,
+                                seq: if req.body == "msg-1" { 1 } else { 2 },
+                                sender_id: sender_id_for_post,
+                                client_msg_id: req.client_msg_id,
+                                body: req.body,
+                                reply_to_id: req.reply_to_id,
+                                attachments: Vec::new(),
+                                reactions: Vec::new(),
+                                created_at: Utc::now(),
+                                edited_at: None,
+                                deleted_at: None,
+                            }),
+                        )
+                    }
+                },
+            ),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let server_url = format!("http://{}", listener.local_addr().unwrap());
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let media = Arc::new(MockMediaEngine::new());
+    let runtime = CoreRuntime::with_config(
+        Arc::new(InMemoryStorage::new()),
+        Arc::new(InMemorySecretStore::new()),
+        media,
+        Arc::new(NoopNotificationSink),
+        Arc::new(CountingUiWaker::new()),
+        CoreRuntimeConfig::default(),
+    )
+    .expect("spawn CoreRuntime");
+
+    async fn wait_for(
+        runtime: &CoreRuntime,
+        timeout: Duration,
+        mut pred: impl FnMut(&AppStateSnapshot) -> bool,
+    ) -> AppStateSnapshot {
+        let deadline = Instant::now() + timeout;
+        let mut rx = runtime.subscribe_snapshots();
+        loop {
+            let snap = runtime.snapshot();
+            if pred(&snap) {
+                return snap;
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                panic!("timed out waiting for snapshot condition; last={snap:?}");
+            };
+            let _ = tokio::time::timeout(rem, rx.changed()).await;
+        }
+    }
+
+    runtime.send_command(CoreCommand::Login {
+        server_url,
+        username: "alice".to_string(),
+        password: "secret".to_string(),
+    });
+    wait_for(&runtime, Duration::from_secs(3), |s| {
+        s.auth_phase == AuthPhase::Authenticated && !s.chats.is_empty()
+    })
+    .await;
+
+    // Enqueue msg-1 (blocks in-flight) and msg-2 (queued behind msg-1).
+    runtime.send_command(CoreCommand::SendMessage {
+        chat_id,
+        body: "msg-1".to_string(),
+        reply_to_id: None,
+        attachment_ids: Vec::new(),
+    });
+    tokio::time::timeout(Duration::from_secs(3), m1_arrived.notified())
+        .await
+        .expect("msg-1 should reach server");
+
+    runtime.send_command(CoreCommand::SendMessage {
+        chat_id,
+        body: "msg-2".to_string(),
+        reply_to_id: None,
+        attachment_ids: Vec::new(),
+    });
+    wait_for(&runtime, Duration::from_secs(2), |s| s.outbox.len() == 2).await;
+
+    // Trigger REST resync via SelectChat; server returns msg-1 as already delivered.
+    // reconcile_outbox_after_resync must immediately drain msg-2 even while msg-1 HTTP is held.
+    runtime.send_command(CoreCommand::SelectChat {
+        chat_id: Some(chat_id),
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), m2_sent.notified())
+        .await
+        .expect("reconcile_outbox_after_resync must spawn drain for queued msg-2");
+    wait_for(&runtime, Duration::from_secs(3), |s| s.outbox.is_empty()).await;
+    assert_eq!(*sent_bodies.lock().unwrap(), vec!["msg-2".to_string()]);
+
+    m1_release.notify_one();
+    drop(runtime);
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn k_i6_deferred_camera_after_probe_sends_update_call_state() {
+    use axum::extract::Path;
+    use axum::http::StatusCode;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use chrono::Utc;
+    use rudis_core::{
+        AuthPhase, CoreRuntime, CoreRuntimeConfig, CountingUiWaker, InMemorySecretStore,
+        NoopNotificationSink,
+    };
+    use rudis_proto::{
+        AuthResponse, AuthTokensDto, CallDto, CallKind, CallParticipantDto, CallParticipantState,
+        CallStatus, StartCallRequest, StartCallResponse, UpdateCallStateRequest, UserDto, UserKind,
+    };
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::Notify;
+
+    let user = UserDto {
+        id: Uuid::new_v4(),
+        username: Some("alice".to_string()),
+        display_name: "Alice".to_string(),
+        kind: UserKind::Registered,
+        is_admin: false,
+        avatar_hash: None,
+        last_seen_at: None,
+        created_at: Utc::now(),
+        disabled_at: None,
+    };
+    let peer_id = Uuid::new_v4();
+    let call_id = Uuid::new_v4();
+
+    let probe_arrived = Arc::new(Notify::new());
+    let probe_release = Arc::new(Notify::new());
+    let state_updates: Arc<Mutex<Vec<(Uuid, UpdateCallStateRequest)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let state_updated = Arc::new(Notify::new());
+
+    let user_login = user.clone();
+    let me_id = user.id;
+    let probe_arrived_srv = Arc::clone(&probe_arrived);
+    let probe_release_srv = Arc::clone(&probe_release);
+    let state_updates_srv = Arc::clone(&state_updates);
+    let state_updated_srv = Arc::clone(&state_updated);
+
+    let app = Router::new()
+        .route(
+            "/api/v1/auth/login",
+            post(move || {
+                let u = user_login.clone();
+                async move {
+                    Json(AuthResponse {
+                        user: u,
+                        tokens: AuthTokensDto {
+                            access_token: "access-token".to_string(),
+                            refresh_token: "refresh-token".to_string(),
+                            expires_in_secs: 3600,
+                            session_id: Uuid::new_v4(),
+                        },
+                    })
+                }
+            }),
+        )
+        .route(
+            "/api/v1/users",
+            get(|| async { Json(Vec::<UserDto>::new()) }),
+        )
+        .route(
+            "/api/v1/chats",
+            get(|| async { Json(Vec::<serde_json::Value>::new()) }),
+        )
+        .route(
+            "/api/v1/network/probe",
+            get(move || {
+                let arrived = Arc::clone(&probe_arrived_srv);
+                let release = Arc::clone(&probe_release_srv);
+                async move {
+                    arrived.notify_one();
+                    release.notified().await;
+                    (StatusCode::OK, vec![0u8; PROBE_EXPECTED_BYTES])
+                }
+            }),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/calls",
+            post(
+                move |Path(chat_id): Path<Uuid>, Json(req): Json<StartCallRequest>| async move {
+                    let call = CallDto {
+                        id: call_id,
+                        chat_id,
+                        kind: CallKind::Dm,
+                        status: CallStatus::Ringing,
+                        livekit_room: format!("room-{call_id}"),
+                        started_by: me_id,
+                        started_at: Utc::now(),
+                        activated_at: None,
+                        ended_at: None,
+                        end_reason: None,
+                        participants: vec![
+                            CallParticipantDto {
+                                user_id: me_id,
+                                state: CallParticipantState::Joined,
+                                muted: false,
+                                deafened: false,
+                                camera_on: req.with_video,
+                                joined_at: Some(Utc::now()),
+                            },
+                            CallParticipantDto {
+                                user_id: peer_id,
+                                state: CallParticipantState::Ringing,
+                                muted: false,
+                                deafened: false,
+                                camera_on: false,
+                                joined_at: None,
+                            },
+                        ],
+                    };
+                    Json(StartCallResponse {
+                        call,
+                        livekit_url: "wss://livekit.loopback.test".to_string(),
+                        token: format!("lk-token-{call_id}"),
+                        expires_in_secs: 300,
+                    })
+                },
+            ),
+        )
+        .route(
+            "/api/v1/calls/{call_id}/state",
+            post(
+                move |Path(cid): Path<Uuid>, Json(req): Json<UpdateCallStateRequest>| {
+                    let updates = Arc::clone(&state_updates_srv);
+                    let notify = Arc::clone(&state_updated_srv);
+                    async move {
+                        updates.lock().unwrap().push((cid, req));
+                        notify.notify_one();
+                        StatusCode::NO_CONTENT
+                    }
+                },
+            ),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let server_url = format!("http://{}", listener.local_addr().unwrap());
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let media = Arc::new(MockMediaEngine::new());
+    let runtime = CoreRuntime::with_config(
+        Arc::new(InMemoryStorage::new()),
+        Arc::new(InMemorySecretStore::new()),
+        media.clone(),
+        Arc::new(NoopNotificationSink),
+        Arc::new(CountingUiWaker::new()),
+        CoreRuntimeConfig::default(),
+    )
+    .expect("spawn CoreRuntime");
+
+    async fn wait_for(
+        runtime: &CoreRuntime,
+        timeout: Duration,
+        mut pred: impl FnMut(&AppStateSnapshot) -> bool,
+    ) -> AppStateSnapshot {
+        let deadline = Instant::now() + timeout;
+        let mut rx = runtime.subscribe_snapshots();
+        loop {
+            let snap = runtime.snapshot();
+            if pred(&snap) {
+                return snap;
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                panic!("timed out waiting for snapshot condition; last={snap:?}");
+            };
+            let _ = tokio::time::timeout(rem, rx.changed()).await;
+        }
+    }
+
+    runtime.send_command(CoreCommand::Login {
+        server_url,
+        username: "alice".to_string(),
+        password: "secret".to_string(),
+    });
+    wait_for(&runtime, Duration::from_secs(3), |s| {
+        s.auth_phase == AuthPhase::Authenticated
+    })
+    .await;
+
+    // Cellular transport forces Probe on call start.
+    runtime.send_command(CoreCommand::NetworkChanged {
+        transport: NetworkTransportClass::Cellular,
+        force_reconnect: false,
+    });
+
+    runtime.send_command(CoreCommand::StartCall {
+        chat_id: Uuid::new_v4(),
+        with_video: false,
+    });
+    tokio::time::timeout(Duration::from_secs(3), probe_arrived.notified())
+        .await
+        .expect("probe should start");
+    wait_for(&runtime, Duration::from_secs(3), |s| {
+        s.active_call.is_some()
+    })
+    .await;
+
+    // Enable camera while Probe is still pending: deferred locally, no server state update yet.
+    runtime.send_command(CoreCommand::SetCameraEnabled(true));
+    wait_for(&runtime, Duration::from_secs(2), |s| {
+        s.active_call.as_ref().is_some_and(|c| c.camera_on)
+    })
+    .await;
+    assert!(
+        !media.snapshot().camera_enabled,
+        "camera must remain deferred in MediaEngine while Probe is pending"
+    );
+    assert!(
+        state_updates.lock().unwrap().is_empty(),
+        "update_call_state must not be sent while camera is deferred during Probe"
+    );
+
+    // Release Probe -> deferred camera starts and notifies server via update_call_state.
+    probe_release.notify_one();
+    tokio::time::timeout(Duration::from_secs(3), state_updated.notified())
+        .await
+        .expect("deferred camera resolution must send update_call_state(camera_on: Some(true))");
+
+    assert!(media.snapshot().camera_enabled);
+    let recorded = state_updates.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].0, call_id);
+    assert_eq!(recorded[0].1.camera_on, Some(true));
+    assert_eq!(recorded[0].1.muted, None);
+    assert_eq!(recorded[0].1.deafened, None);
+
+    drop(runtime);
+    server_task.abort();
+}

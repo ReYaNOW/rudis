@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use rudis_media::DecodedRgba;
-use rudis_proto::{AttachmentUploadMode, EffectiveNetworkMode, SendMessageRequest};
+use rudis_proto::{
+    AttachmentUploadMode, EffectiveNetworkMode, SendMessageRequest, UpdateCallStateRequest,
+};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -17,7 +19,7 @@ use uuid::Uuid;
 
 use crate::http_client::{HttpClient, HttpError, ProbeMeasurement, ResumableUploadSpec};
 use crate::network_mode::{NetworkModeTransition, ProbeReason};
-use crate::outbox::{DiskOutbox, DiskOutboxEntry, classify_outbox_error};
+use crate::outbox::{DiskOutbox, DiskOutboxEntry, OutboxRetryOutcome, classify_outbox_error};
 use crate::store::AttachmentCache;
 use crate::survival_arbiter::ArbiterAction;
 use crate::traits::MediaEvent;
@@ -352,7 +354,27 @@ impl CoreWorker {
                     && let Some(active) = self.state.active_call.as_mut()
                 {
                     active.camera_on = true;
+                    let call_id = active.call_id;
                     self.state.bump_revision();
+                    if let Some(http) = self.http.clone() {
+                        let session_epoch = self.session_epoch;
+                        let mut epoch_rx = self.session_epoch_tx.subscribe();
+                        let req = UpdateCallStateRequest {
+                            muted: None,
+                            deafened: None,
+                            camera_on: Some(true),
+                        };
+                        tokio::spawn(async move {
+                            if *epoch_rx.borrow() != session_epoch {
+                                return;
+                            }
+                            tokio::select! {
+                                biased;
+                                _ = epoch_rx.wait_for(|&e| e != session_epoch) => {}
+                                _ = http.update_call_state(call_id, &req) => {}
+                            }
+                        });
+                    }
                 }
             }
         } else {
@@ -431,6 +453,7 @@ impl CoreWorker {
         if let Some(reason) = tr.start_probe {
             self.spawn_network_probe(reason);
         }
+        self.sync_ws_ping_cadence();
     }
 
     pub(super) fn on_call_ended_network_mode(&mut self) {
@@ -440,6 +463,7 @@ impl CoreWorker {
         let tr = self.network_mode.on_call_ended(Instant::now());
         self.apply_network_mode_transition(tr);
         self.sync_arbiter_status_to_state();
+        self.sync_ws_ping_cadence();
     }
 
     pub(super) fn handle_media_event_lowbw(&mut self, event: &MediaEvent) {
@@ -623,6 +647,7 @@ impl CoreWorker {
             .is_some_and(|outbox| outbox.retain_not_delivered(chat_id, &delivered));
         if changed {
             self.sync_outbox_to_state(true);
+            self.maybe_spawn_outbox_drain();
         }
     }
 
@@ -657,16 +682,24 @@ impl CoreWorker {
         let Some(http) = self.http.clone() else {
             return;
         };
-        let entry = self
+        let outcome = self
             .disk_outbox
             .as_mut()
-            .and_then(|outbox| outbox.retry_explicit(client_msg_id));
-        if let Some(entry) = entry {
-            self.sync_outbox_to_state(true);
-            self.publish_snapshot();
-            self.spawn_single_outbox_entry(http, entry);
-        } else {
-            self.maybe_spawn_outbox_drain();
+            .map_or(OutboxRetryOutcome::Noop, |outbox| {
+                outbox.retry_explicit(client_msg_id)
+            });
+        match outcome {
+            OutboxRetryOutcome::DispatchNow(entry) => {
+                self.sync_outbox_to_state(true);
+                self.publish_snapshot();
+                self.spawn_single_outbox_entry(http, entry);
+            }
+            OutboxRetryOutcome::RequeuedBehindHead => {
+                self.sync_outbox_to_state(true);
+                self.publish_snapshot();
+                self.maybe_spawn_outbox_drain();
+            }
+            OutboxRetryOutcome::Noop => {}
         }
     }
 

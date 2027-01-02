@@ -841,56 +841,121 @@ internal data class RtcQualitySnapshot(
     val bytesReceivedDelta: Long? = null,
 )
 
+private data class CandidatePairStats(
+    val rttMs: Int? = null,
+    val transport: String? = null,
+    val availableIncomingBitrateKbps: Int? = null,
+    val bytesReceived: Long? = null,
+)
+
+private fun extractCandidatePairStats(
+    statsById: Map<String, Pair<String, Map<String, Any>>>,
+): CandidatePairStats {
+    var selectedMembers: Map<String, Any>? = null
+    var selectedIsNominated = false
+    var selectedHasRtt = false
+
+    for ((_, entry) in statsById) {
+        val (type, members) = entry
+        if (type != "candidate-pair") continue
+        val state = members["state"] as? String
+        val nominated = members["nominated"] as? Boolean ?: false
+        if (!nominated && state != "succeeded") continue
+
+        val rttSec = (members["currentRoundTripTime"] as? Number)?.toDouble()
+        val hasValidRtt = rttSec != null && rttSec.isFinite() && rttSec >= 0.0
+
+        if (nominated) {
+            selectedMembers = members
+            selectedIsNominated = true
+            selectedHasRtt = hasValidRtt
+            if (state == "succeeded") break
+        } else if (!selectedIsNominated && (selectedMembers == null || (!selectedHasRtt && hasValidRtt))) {
+            selectedMembers = members
+            selectedHasRtt = hasValidRtt
+        }
+    }
+
+    val members = selectedMembers ?: return CandidatePairStats()
+
+    val rttSec = (members["currentRoundTripTime"] as? Number)?.toDouble()
+    val rttMs = if (rttSec != null && rttSec.isFinite() && rttSec >= 0.0) {
+        (rttSec * 1000.0).roundToInt().coerceAtLeast(0)
+    } else {
+        null
+    }
+
+    val availBps = (members["availableIncomingBitrate"] as? Number)?.toDouble()
+    val availableIncomingBitrateKbps = if (availBps != null && availBps.isFinite() && availBps >= 0.0) {
+        (availBps / 1000.0).roundToInt().coerceAtLeast(0)
+    } else {
+        null
+    }
+
+    val bytesNum = (members["bytesReceived"] as? Number)?.toDouble()
+    val bytesReceived = if (
+        bytesNum != null &&
+        bytesNum.isFinite() &&
+        bytesNum >= 0.0 &&
+        bytesNum <= Long.MAX_VALUE.toDouble()
+    ) {
+        bytesNum.toLong()
+    } else {
+        null
+    }
+
+    val localId = members["localCandidateId"] as? String
+    val transport = if (localId != null) {
+        val localCand = statsById[localId]?.second
+        val candType = (localCand?.get("candidateType") as? String)?.lowercase()
+        val proto = (localCand?.get("protocol") as? String)?.lowercase()
+        when {
+            candType == "relay" -> "relay"
+            proto == "tcp" -> "tcp"
+            else -> "udp"
+        }
+    } else {
+        null
+    }
+
+    return CandidatePairStats(
+        rttMs = rttMs,
+        transport = transport,
+        availableIncomingBitrateKbps = availableIncomingBitrateKbps,
+        bytesReceived = bytesReceived,
+    )
+}
+
 /**
  * Pure JVM-testable parser for WebRTC `RTCStatsReport` maps into `ConnectionQualityChanged` fields.
+ *
+ * `statsById` is the subscriber PeerConnection stats map (priority for `inbound-rtp`,
+ * `availableIncomingBitrate`, and `candidate-pair.bytesReceived`). `publisherStatsById` is an
+ * optional publisher PeerConnection stats map used strictly as a fallback for `rttMs`/`transport`
+ * when no remote tracks are present or the subscriber pair lacks RTT.
  */
 internal fun extractRtcQualityFromStatsMap(
     statsById: Map<String, Pair<String, Map<String, Any>>>,
     previousBytesReceived: Long? = null,
     elapsedMs: Long? = null,
+    publisherStatsById: Map<String, Pair<String, Map<String, Any>>>? = null,
 ): RtcQualitySnapshot? {
-    var rttMs: Int? = null
-    var transport = "udp"
+    val subPair = extractCandidatePairStats(statsById)
+    val pubPair = if (publisherStatsById != null && (subPair.rttMs == null || subPair.transport == null)) {
+        extractCandidatePairStats(publisherStatsById)
+    } else {
+        null
+    }
+
+    val finalRtt = subPair.rttMs ?: pubPair?.rttMs ?: return null
+    val transport = subPair.transport ?: pubPair?.transport ?: "udp"
+    val availableIncomingBitrateKbps = subPair.availableIncomingBitrateKbps
+
     var jitterMs = 0
     var packetsLost = 0L
     var packetsReceived = 0L
-    var availableIncomingBitrateKbps: Int? = null
-    var totalBytesReceived = 0L
-    var sawBytesReceived = false
-
-    var nominatedPairLocalId: String? = null
-    for ((_, entry) in statsById) {
-        val (type, members) = entry
-        if (type == "candidate-pair") {
-            val state = members["state"] as? String
-            val nominated = members["nominated"] as? Boolean ?: false
-            if (nominated || state == "succeeded") {
-                val rttSec = (members["currentRoundTripTime"] as? Number)?.toDouble()
-                if (rttSec != null && rttSec.isFinite() && rttSec >= 0.0) {
-                    rttMs = (rttSec * 1000.0).roundToInt().coerceAtLeast(0)
-                    nominatedPairLocalId = members["localCandidateId"] as? String
-                    val availBps = (members["availableIncomingBitrate"] as? Number)?.toDouble()
-                    if (availBps != null && availBps.isFinite() && availBps >= 0.0) {
-                        availableIncomingBitrateKbps = (availBps / 1000.0).roundToInt().coerceAtLeast(0)
-                    } else if (nominated) {
-                        availableIncomingBitrateKbps = null
-                    }
-                    if (nominated) break
-                }
-            }
-        }
-    }
-
-    if (nominatedPairLocalId != null) {
-        val localCand = statsById[nominatedPairLocalId]?.second
-        val candType = (localCand?.get("candidateType") as? String)?.lowercase()
-        val proto = (localCand?.get("protocol") as? String)?.lowercase()
-        transport = when {
-            candType == "relay" -> "relay"
-            proto == "tcp" -> "tcp"
-            else -> "udp"
-        }
-    }
+    var inboundBytesReceived = 0L
+    var sawInboundBytes = false
 
     for ((_, entry) in statsById) {
         val (type, members) = entry
@@ -909,14 +974,25 @@ internal fun extractRtcQualityFromStatsMap(
                 bytesNum <= Long.MAX_VALUE.toDouble()
             ) {
                 val bytes = bytesNum.toLong()
-                totalBytesReceived = if (Long.MAX_VALUE - totalBytesReceived < bytes) {
+                inboundBytesReceived = if (Long.MAX_VALUE - inboundBytesReceived < bytes) {
                     Long.MAX_VALUE
                 } else {
-                    totalBytesReceived + bytes
+                    inboundBytesReceived + bytes
                 }
-                sawBytesReceived = true
+                sawInboundBytes = true
             }
         }
+    }
+
+    // Use candidate-pair.bytesReceived alongside inbound-rtp.bytesReceived so querying a single
+    // RemoteAudioTrack still reflects total subscriber PC incoming bytes when video is active.
+    val pairBytes = subPair.bytesReceived
+    val sawBytesReceived = sawInboundBytes || pairBytes != null
+    val totalBytesReceived = when {
+        sawInboundBytes && pairBytes != null -> maxOf(inboundBytesReceived, pairBytes)
+        sawInboundBytes -> inboundBytesReceived
+        pairBytes != null -> pairBytes
+        else -> 0L
     }
 
     val bytesReceivedDelta = if (
@@ -947,7 +1023,6 @@ internal fun extractRtcQualityFromStatsMap(
         0f
     }
 
-    val finalRtt = rttMs ?: return null
     return RtcQualitySnapshot(
         rttMs = finalRtt,
         jitterMs = jitterMs,
