@@ -25,8 +25,8 @@ use rudis_proto::{
 use rudis_server::config::{NoopEventHub, NoopLiveKitClient, ServerConfig, init_crypto_provider};
 use rudis_server::routes_attachments::{run_orphan_gc_once, sweep_stale_tmp_uploads};
 use rudis_server::routes_uploads::{
-    DEFAULT_RESUMABLE_CHUNK_SIZE, resumable_part_path, run_resumable_upload_gc_once,
-    sweep_orphan_resumable_parts,
+    DEFAULT_RESUMABLE_CHUNK_SIZE, MAX_ACTIVE_UPLOADS_PER_USER, RESUMABLE_DIR_NAME,
+    resumable_part_path, run_resumable_upload_gc_once, sweep_orphan_resumable_parts,
 };
 use rudis_server::{AppState, bootstrap_db, build_router};
 use serde::Serialize;
@@ -1052,4 +1052,98 @@ async fn resumable_upload_gc_sweeps_expired_aborted_and_orphan_part_files() {
     assert_eq!(swept, 1);
     assert!(!orphan_path.exists());
     assert!(resumable_part_path(&srv.storage_dir, active_id).exists());
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL"]
+async fn resumable_upload_init_concurrent_quota_serializes_and_cleans_unused_parts() {
+    let pool = connect_test_pool().await;
+    let srv = Stage4Server::start(pool.clone(), false).await;
+
+    let alice = srv.register_user("conc_a").await;
+    let chat = srv
+        .create_group(&alice.tokens.access_token, "Concurrent Init Chat", vec![])
+        .await;
+
+    let make_req = |i: usize| ResumableUploadInitRequest {
+        client_upload_id: Uuid::new_v4(),
+        mode: AttachmentUploadMode::File,
+        filename: format!("concurrent_{i}.bin"),
+        mime_type: "application/octet-stream".to_owned(),
+        total_bytes: 256,
+        sha256_expected: None,
+    };
+
+    let init_path = format!("/api/v1/chats/{}/uploads/init", chat.id);
+    let reqs: Vec<ResumableUploadInitRequest> = (0..8).map(make_req).collect();
+
+    let (r0, r1, r2, r3, r4, r5, r6, r7) = tokio::join!(
+        srv.post_json(&alice.tokens.access_token, &init_path, &reqs[0]),
+        srv.post_json(&alice.tokens.access_token, &init_path, &reqs[1]),
+        srv.post_json(&alice.tokens.access_token, &init_path, &reqs[2]),
+        srv.post_json(&alice.tokens.access_token, &init_path, &reqs[3]),
+        srv.post_json(&alice.tokens.access_token, &init_path, &reqs[4]),
+        srv.post_json(&alice.tokens.access_token, &init_path, &reqs[5]),
+        srv.post_json(&alice.tokens.access_token, &init_path, &reqs[6]),
+        srv.post_json(&alice.tokens.access_token, &init_path, &reqs[7]),
+    );
+
+    let mut created_ids = Vec::new();
+    let mut created_reqs = Vec::new();
+    let mut rate_limited = 0usize;
+
+    for (resp, req) in [r0, r1, r2, r3, r4, r5, r6, r7].into_iter().zip(reqs) {
+        match resp.status() {
+            StatusCode::CREATED => {
+                let body: ResumableUploadInitResponse = resp.json().await.expect("created json");
+                created_ids.push(body.upload_id);
+                created_reqs.push(req);
+            }
+            StatusCode::TOO_MANY_REQUESTS => {
+                rate_limited += 1;
+            }
+            other => panic!("unexpected status from concurrent init: {other}"),
+        }
+    }
+
+    let expected_max = usize::try_from(MAX_ACTIVE_UPLOADS_PER_USER).expect("positive quota");
+    assert_eq!(created_ids.len(), expected_max);
+    assert_eq!(rate_limited, 8 - expected_max);
+
+    let db_active: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM resumable_uploads \
+         WHERE owner_id = $1 AND status = 'uploading' AND expires_at > now()",
+    )
+    .bind(alice.user.id)
+    .fetch_one(&pool)
+    .await
+    .expect("count active uploads");
+    assert_eq!(db_active, MAX_ACTIVE_UPLOADS_PER_USER);
+
+    // Idempotent retry at full quota must return 200 OK with the existing upload_id, not 429.
+    let retry_resp = srv
+        .post_json(&alice.tokens.access_token, &init_path, &created_reqs[0])
+        .await;
+    assert_eq!(retry_resp.status(), StatusCode::OK);
+    let retry_body: ResumableUploadInitResponse = retry_resp.json().await.expect("retry json");
+    assert_eq!(retry_body.upload_id, created_ids[0]);
+
+    // Exactly 4 `.part` files must remain on disk, matching the 4 committed upload IDs.
+    let resumable_dir = srv.storage_dir.join(RESUMABLE_DIR_NAME);
+    let mut part_files: Vec<String> = std::fs::read_dir(&resumable_dir)
+        .expect("read .resumable dir")
+        .map(|entry| {
+            entry
+                .expect("dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    part_files.sort();
+
+    let mut expected_files: Vec<String> =
+        created_ids.iter().map(|id| format!("{id}.part")).collect();
+    expected_files.sort();
+    assert_eq!(part_files, expected_files);
 }

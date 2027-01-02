@@ -28,8 +28,8 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{ApiJson, AppError, AuthUser, RATE_LIMIT_MAX_ENTRIES, UserRateScope};
 use crate::routes_attachments::{
-    FinalizedAttachment, StagedAttachmentInput, finalize_staged_attachment, hex_encode,
-    sanitize_file_mime,
+    FinalizedAttachment, StagedAttachmentInput, TempFileGuard, finalize_staged_attachment,
+    hex_encode, sanitize_file_mime,
 };
 use crate::routes_chats::{lock_chat_sequences, require_active_member};
 
@@ -265,12 +265,15 @@ struct ExistingInitRow {
     expires_at: DateTime<Utc>,
 }
 
-async fn fetch_existing_init(
-    pool: &PgPool,
+async fn fetch_existing_init<'e, E>(
+    executor: E,
     owner_id: Uuid,
     chat_id: Uuid,
     client_upload_id: Uuid,
-) -> Result<Option<ExistingInitRow>, AppError> {
+) -> Result<Option<ExistingInitRow>, AppError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
     let Some(row) = sqlx::query(
         "SELECT id, mode, total_bytes, received_bytes, status, attachment_id, expires_at \
          FROM resumable_uploads \
@@ -279,7 +282,7 @@ async fn fetch_existing_init(
     .bind(owner_id)
     .bind(chat_id)
     .bind(client_upload_id)
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await?
     else {
         return Ok(None);
@@ -397,26 +400,12 @@ pub async fn init_upload(
         return resolve_existing_init(&state.pool, existing, mode_str, req.total_bytes).await;
     }
 
-    let active_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) \
-         FROM resumable_uploads \
-         WHERE owner_id = $1 AND status = 'uploading' AND expires_at > now()",
-    )
-    .bind(auth.user_id)
-    .fetch_one(&state.pool)
-    .await?;
-
-    if active_count >= MAX_ACTIVE_UPLOADS_PER_USER {
-        return Err(AppError::new(
-            ErrorCode::RateLimited,
-            "too many active resumable uploads",
-        ));
-    }
-
     let upload_id = Uuid::new_v4();
     let now = Utc::now();
     let expires_at = now + ChronoDuration::hours(UPLOAD_TTL_HOURS);
 
+    // Prepare `.resumable/<upload_id>.part` under TempFileGuard BEFORE opening the DB transaction
+    // so no disk I/O runs while holding the `users FOR UPDATE` row lock.
     let resumable_dir = state.config.storage_dir.join(RESUMABLE_DIR_NAME);
     tokio::fs::create_dir_all(&resumable_dir)
         .await
@@ -426,54 +415,116 @@ pub async fn init_upload(
         })?;
 
     let part_path = resumable_part_path(&state.config.storage_dir, upload_id);
+    let mut part_guard = TempFileGuard::new(part_path.clone());
     File::create(&part_path).await.map_err(|err| {
         tracing::error!(error = %err, path = %part_path.display(), "failed to create resumable part file");
         AppError::new(ErrorCode::InternalError, "storage error")
     })?;
 
-    let inserted_id: Option<Uuid> = sqlx::query_scalar(
-        "INSERT INTO resumable_uploads \
-            (id, owner_id, chat_id, client_upload_id, mode, filename, mime_type, \
-             total_bytes, received_bytes, sha256_expected, status, created_at, expires_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, $9, 'uploading', $10, $11) \
-         ON CONFLICT (owner_id, chat_id, client_upload_id) DO NOTHING \
-         RETURNING id",
-    )
-    .bind(upload_id)
-    .bind(auth.user_id)
-    .bind(chat_id)
-    .bind(req.client_upload_id)
-    .bind(mode_str)
-    .bind(&original_filename)
-    .bind(&sanitized_mime)
-    .bind(req.total_bytes)
-    .bind(sha256_expected.as_deref())
-    .bind(now)
-    .bind(expires_at)
-    .fetch_optional(&state.pool)
-    .await?;
-
-    if inserted_id.is_none() {
-        let _ = tokio::fs::remove_file(&part_path).await;
-        if let Some(existing) =
-            fetch_existing_init(&state.pool, auth.user_id, chat_id, req.client_upload_id).await?
-        {
-            return resolve_existing_init(&state.pool, existing, mode_str, req.total_bytes).await;
-        }
-        return Err(AppError::new(
-            ErrorCode::Conflict,
-            "concurrent upload initialization conflict",
-        ));
+    enum InitTxOutcome {
+        Created,
+        Existing(ExistingInitRow),
+        QuotaExceeded,
+        Conflict,
     }
 
-    let resp = ResumableUploadInitResponse {
-        upload_id,
-        chunk_size: DEFAULT_RESUMABLE_CHUNK_SIZE,
-        received_bytes: 0,
-        status: ResumableUploadStatus::Uploading,
-        attachment: None,
+    let tx_outcome = {
+        let mut tx = state.pool.begin().await?;
+        let _locked_user: Uuid =
+            sqlx::query_scalar("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+                .bind(auth.user_id)
+                .fetch_one(&mut *tx)
+                .await?;
+
+        if let Some(existing) =
+            fetch_existing_init(&mut *tx, auth.user_id, chat_id, req.client_upload_id).await?
+        {
+            tx.rollback().await?;
+            InitTxOutcome::Existing(existing)
+        } else {
+            let active_count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) \
+                 FROM resumable_uploads \
+                 WHERE owner_id = $1 AND status = 'uploading' AND expires_at > now()",
+            )
+            .bind(auth.user_id)
+            .fetch_one(&mut *tx)
+            .await?;
+
+            if active_count >= MAX_ACTIVE_UPLOADS_PER_USER {
+                tx.rollback().await?;
+                InitTxOutcome::QuotaExceeded
+            } else {
+                let inserted_id: Option<Uuid> = sqlx::query_scalar(
+                    "INSERT INTO resumable_uploads \
+                        (id, owner_id, chat_id, client_upload_id, mode, filename, mime_type, \
+                         total_bytes, received_bytes, sha256_expected, status, created_at, expires_at) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, $9, 'uploading', $10, $11) \
+                     ON CONFLICT (owner_id, chat_id, client_upload_id) DO NOTHING \
+                     RETURNING id",
+                )
+                .bind(upload_id)
+                .bind(auth.user_id)
+                .bind(chat_id)
+                .bind(req.client_upload_id)
+                .bind(mode_str)
+                .bind(&original_filename)
+                .bind(&sanitized_mime)
+                .bind(req.total_bytes)
+                .bind(sha256_expected.as_deref())
+                .bind(now)
+                .bind(expires_at)
+                .fetch_optional(&mut *tx)
+                .await?;
+
+                if inserted_id.is_some() {
+                    tx.commit().await?;
+                    InitTxOutcome::Created
+                } else {
+                    let existing =
+                        fetch_existing_init(&mut *tx, auth.user_id, chat_id, req.client_upload_id)
+                            .await?;
+                    tx.rollback().await?;
+                    match existing {
+                        Some(row) => InitTxOutcome::Existing(row),
+                        None => InitTxOutcome::Conflict,
+                    }
+                }
+            }
+        }
     };
-    Ok((StatusCode::CREATED, Json(resp)).into_response())
+
+    match tx_outcome {
+        InitTxOutcome::Created => {
+            part_guard.disarm();
+            let resp = ResumableUploadInitResponse {
+                upload_id,
+                chunk_size: DEFAULT_RESUMABLE_CHUNK_SIZE,
+                received_bytes: 0,
+                status: ResumableUploadStatus::Uploading,
+                attachment: None,
+            };
+            Ok((StatusCode::CREATED, Json(resp)).into_response())
+        }
+        InitTxOutcome::Existing(existing) => {
+            part_guard.cleanup().await;
+            resolve_existing_init(&state.pool, existing, mode_str, req.total_bytes).await
+        }
+        InitTxOutcome::QuotaExceeded => {
+            part_guard.cleanup().await;
+            Err(AppError::new(
+                ErrorCode::RateLimited,
+                "too many active resumable uploads",
+            ))
+        }
+        InitTxOutcome::Conflict => {
+            part_guard.cleanup().await;
+            Err(AppError::new(
+                ErrorCode::Conflict,
+                "concurrent upload initialization conflict",
+            ))
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
