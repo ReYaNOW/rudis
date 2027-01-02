@@ -454,17 +454,19 @@ fn run_gpu_lost_recovery(snaps: &PreparedMobileSnapshots) -> Result<RenderedMobi
 }
 
 fn count_differing_pixels(a: &[u8], b: &[u8]) -> usize {
-    a.chunks_exact(4)
-        .zip(b.chunks_exact(4))
+    a.as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<4>().0.iter())
         .filter(|(pa, pb)| pa != pb)
         .count()
 }
 
 fn is_non_uniform_rgba(rgba: &[u8]) -> bool {
-    let Some(first) = rgba.chunks_exact(4).next() else {
+    let [first, rest @ ..] = rgba.as_chunks::<4>().0 else {
         return false;
     };
-    rgba.chunks_exact(4).any(|px| px != first)
+    rest.iter().any(|px| px != first)
 }
 
 fn dispatch_mobile_scene(

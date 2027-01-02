@@ -395,9 +395,7 @@ impl<I: WindowItem> Window<I> {
             0
         };
         self.width = width;
-        for w in &mut self.laid {
-            *w = 0;
-        }
+        self.laid.fill(0);
         for i in self.resident.drain(..) {
             if let Some(item) = self.items.get_mut(i) {
                 item.release_layout();

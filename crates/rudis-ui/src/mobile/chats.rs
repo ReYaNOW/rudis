@@ -621,7 +621,7 @@ impl MobileChatsScreen {
                 clipped_hits.push((id, clipped, action));
             }
         }
-        let chrome_hits: Vec<_> = self.hits.drain(..).collect();
+        let chrome_hits = std::mem::take(&mut self.hits);
         self.hits = clipped_hits;
         self.hits.extend(chrome_hits);
 
