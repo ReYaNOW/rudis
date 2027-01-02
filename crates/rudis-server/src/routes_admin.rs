@@ -6,10 +6,10 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use chrono::{DateTime, Duration, Utc};
 use rudis_proto::{
-    AdminOverviewDto, AdminSettingsDto, CallKind, CallParticipantDto, CallParticipantState,
-    CallStatus, CallSummaryDto, ChatMemberChangeKind, ChatMemberRole, CreateInviteRequest,
-    CreateInviteResponse, ErrorCode, InviteDto, RotateStaticInviteResponse, ServerWsFrame,
-    UpdateAdminSettingsRequest, UpdateAdminUserRequest, UserDto, validate_max_attachment_bytes,
+    AdminOverviewDto, AdminSettingsDto, CallParticipantState, CallSummaryDto, ChatMemberChangeKind,
+    ChatMemberRole, CreateInviteRequest, CreateInviteResponse, ErrorCode, InviteDto,
+    RotateStaticInviteResponse, ServerWsFrame, UpdateAdminSettingsRequest, UpdateAdminUserRequest,
+    UserDto, validate_max_attachment_bytes,
 };
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
@@ -18,6 +18,9 @@ use crate::AppState;
 use crate::auth::{AdminUser, ApiJson, AppError};
 use crate::config::{generate_invite_code, invite_code_preview, sha256_bytes};
 use crate::routes_auth::row_to_user_dto;
+use crate::routes_calls::{
+    load_call_participants, parse_call_kind, parse_call_status, should_end_call,
+};
 
 /// `GET /api/v1/admin/overview` — server settings, decrypted static invite code, and stats.
 pub async fn overview(
@@ -550,9 +553,14 @@ async fn cleanup_group_memberships(
 
         if role == "owner" {
             let next_owner: Option<Uuid> = sqlx::query_scalar(
-                "SELECT user_id FROM chat_members \
-                 WHERE chat_id = $1 AND left_at IS NULL \
-                 ORDER BY joined_at ASC, user_id ASC LIMIT 1",
+                "SELECT cm.user_id \
+                 FROM chat_members cm \
+                 JOIN users u ON u.id = cm.user_id \
+                 WHERE cm.chat_id = $1 \
+                   AND cm.left_at IS NULL \
+                   AND u.disabled_at IS NULL \
+                   AND u.deleted_at IS NULL \
+                 ORDER BY cm.joined_at ASC, cm.user_id ASC LIMIT 1",
             )
             .bind(chat_id)
             .fetch_optional(&mut *conn)
@@ -646,21 +654,9 @@ async fn cleanup_live_calls(
             .filter(|p| p.state == CallParticipantState::Joined)
             .count();
 
-        let kind = if kind_str == "dm" {
-            CallKind::Dm
-        } else {
-            CallKind::Group
-        };
-        let status = match status_str.as_str() {
-            "ringing" => CallStatus::Ringing,
-            "active" => CallStatus::Active,
-            _ => CallStatus::Ended,
-        };
-
-        let should_end = match kind {
-            CallKind::Dm => joined_count < 2,
-            CallKind::Group => joined_count == 0,
-        };
+        let kind = parse_call_kind(&kind_str);
+        let status = parse_call_status(&status_str);
+        let should_end = should_end_call(kind, status, joined_count);
 
         effects.livekit_removals.push(livekit_room.clone());
 
@@ -669,6 +665,15 @@ async fn cleanup_live_calls(
                 "UPDATE calls \
                  SET status = 'ended', ended_at = now(), end_reason = 'user_removed' \
                  WHERE id = $1 AND status IN ('ringing', 'active')",
+            )
+            .bind(call_id)
+            .execute(&mut *conn)
+            .await?;
+
+            sqlx::query(
+                "UPDATE call_participants \
+                 SET state = 'left', left_at = now() \
+                 WHERE call_id = $1 AND state IN ('ringing', 'joined')",
             )
             .bind(call_id)
             .execute(&mut *conn)
@@ -753,39 +758,6 @@ async fn insert_chat_event(
     .execute(conn)
     .await?;
     Ok(())
-}
-
-async fn load_call_participants(
-    conn: &mut PgConnection,
-    call_id: Uuid,
-) -> Result<Vec<CallParticipantDto>, AppError> {
-    let rows = sqlx::query(
-        "SELECT user_id, state, muted, deafened, camera_on, joined_at \
-         FROM call_participants WHERE call_id = $1 ORDER BY user_id ASC",
-    )
-    .bind(call_id)
-    .fetch_all(conn)
-    .await?;
-
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let state_str: String = row.try_get("state")?;
-        let state = match state_str.as_str() {
-            "ringing" => CallParticipantState::Ringing,
-            "joined" => CallParticipantState::Joined,
-            "declined" => CallParticipantState::Declined,
-            _ => CallParticipantState::Left,
-        };
-        out.push(CallParticipantDto {
-            user_id: row.try_get("user_id")?,
-            state,
-            muted: row.try_get("muted")?,
-            deafened: row.try_get("deafened")?,
-            camera_on: row.try_get("camera_on")?,
-            joined_at: row.try_get("joined_at")?,
-        });
-    }
-    Ok(out)
 }
 
 fn row_to_invite_dto(row: &sqlx::postgres::PgRow) -> Result<InviteDto, AppError> {

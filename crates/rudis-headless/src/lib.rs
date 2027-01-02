@@ -21,6 +21,7 @@ pub use mobile_scenes::{
     MOBILE_PORTRAIT_WIDTH, MOBILE_SCALE, MOBILE_SCENES, export_mobile_scenes, is_mobile_scene,
     mobile_scene_filename, render_mobile_scene_to_png,
 };
+pub use stage2_scenes::{scene_stage2_picker_start, scene_stage2_picker_update};
 pub use telemetry_scenes::{
     sample_call_pipeline_telemetry, scene_call_context_menu_admin, scene_call_context_menu_dm_user,
     scene_call_left_filtered_self_mic, scene_settings_audio_controls,
@@ -595,6 +596,97 @@ pub fn scene_chat_emoji_picker() -> UiApp {
     let mut app = scene_chat_filled();
     app.chat_feed_mut()
         .open_emoji_picker(EmojiPickerTarget::Composer);
+    app
+}
+
+/// Builds the chat scene with a visible server/client `status_banner` above the composer.
+pub fn scene_chat_status_banner() -> UiApp {
+    let mut app = scene_chat_filled();
+    let mut snap = app.snapshot().clone();
+    snap.status_banner =
+        Some("Не удалось загрузить вложение: превышен лимит размера файла".to_string());
+    snap.status_banner_seq = 1;
+    app.apply_snapshot(snap);
+    app
+}
+
+fn synthetic_gif_category_preview(w: u32, h: u32, c0: [u8; 3], c1: [u8; 3]) -> Arc<DecodedRgba> {
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    let w_denom = w.saturating_sub(1).max(1) as f32;
+    let h_denom = h.saturating_sub(1).max(1) as f32;
+    for y in 0..h {
+        let ty = y as f32 / h_denom;
+        for x in 0..w {
+            let tx = x as f32 / w_denom;
+            let t = (tx * 0.65 + ty * 0.35).clamp(0.0, 1.0);
+            let stripe = if ((x / 12) + (y / 12)) % 2 == 0 {
+                10i16
+            } else {
+                -8i16
+            };
+            let idx = ((y * w + x) * 4) as usize;
+            for ch in 0..3 {
+                let base = c0[ch] as f32 * (1.0 - t) + c1[ch] as f32 * t;
+                rgba[idx + ch] = (base as i16 + stripe).clamp(0, 255) as u8;
+            }
+            rgba[idx + 3] = 255;
+        }
+    }
+    Arc::new(DecodedRgba {
+        w,
+        h,
+        has_alpha: false,
+        rgba,
+        frames: Vec::new(),
+    })
+}
+
+/// Builds the chat scene with the GIF picker open on the Categories sub-tab
+/// and 6 populated category cards with synthetic previews.
+pub fn scene_chat_gif_picker_categories() -> UiApp {
+    use rudis_core::ui_contract::GifPreviewState;
+    use rudis_proto::GifCategoryDto;
+    use rudis_ui::GifSubTab;
+
+    let mut app = scene_chat_filled();
+    let mut snap = app.snapshot().clone();
+    snap.gif_configured = true;
+    snap.gif_loading = false;
+    snap.gif_categories_loaded = true;
+    snap.gif_categories_loading = false;
+    snap.gif_categories_error = None;
+    snap.gif_favorites_loaded = true;
+
+    let categories = [
+        ("Реакции", "reactions", [235u8, 90, 70], [245u8, 165, 55]),
+        ("Коты", "cats", [55, 165, 225], [105, 90, 235]),
+        ("Смех", "laugh", [235, 190, 45], [235, 110, 50]),
+        ("Любовь", "love", [225, 65, 130], [160, 55, 195]),
+        ("Танцы", "dance", [45, 195, 145], [40, 135, 225]),
+        ("Вау", "wow", [145, 75, 230], [235, 85, 155]),
+    ];
+    snap.gif_categories = categories
+        .iter()
+        .map(|(name, query, _, _)| GifCategoryDto {
+            name: (*name).to_string(),
+            query: (*query).to_string(),
+            preview_url: format!("https://media.klipy.example/cat-{query}.webp"),
+        })
+        .collect();
+    for (cat, (_, _, c0, c1)) in snap.gif_categories.iter().zip(categories) {
+        snap.gif_previews.insert(
+            cat.preview_url.clone(),
+            GifPreviewState::ReadyStatic {
+                first_frame: synthetic_gif_category_preview(180, 90, c0, c1),
+                is_animated: false,
+            },
+        );
+    }
+
+    app.apply_snapshot(snap);
+    let ready_snap = app.snapshot().clone();
+    let _ = app.chat_feed_mut().open_gif_picker(&ready_snap);
+    app.chat_feed_mut().picker.gif_sub_tab = GifSubTab::Categories;
     app
 }
 
@@ -1214,6 +1306,10 @@ pub const NAMED_SCENES: &[&str] = &[
     "update-downloading",
     "update-error",
     "update-manual-action",
+    "stage2-picker-start",
+    "stage2-picker-update",
+    "chat-status-banner",
+    "chat-gif-picker-categories",
 ];
 
 /// Resolves a CLI scene name into a configured [`UiApp`] ready for offscreen rendering.
@@ -1255,6 +1351,10 @@ pub fn build_named_scene(name: &str) -> Result<UiApp, String> {
         "update-downloading" => Ok(scene_update_downloading()),
         "update-error" => Ok(scene_update_error()),
         "update-manual-action" => Ok(scene_update_manual_action()),
+        "stage2-picker-start" => Ok(scene_stage2_picker_start()),
+        "stage2-picker-update" => Ok(scene_stage2_picker_update()),
+        "chat-status-banner" => Ok(scene_chat_status_banner()),
+        "chat-gif-picker-categories" => Ok(scene_chat_gif_picker_categories()),
         other => Err(format!(
             "unknown scene '{other}'; expected one of: {}",
             NAMED_SCENES.join(", ")

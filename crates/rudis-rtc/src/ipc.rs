@@ -655,9 +655,13 @@ impl ShmVideoRing {
                 continue;
             }
             if !seq_after.is_multiple_of(2) {
-                return Err(IpcError::CorruptFrame(format!(
-                    "slot {slot_idx} has odd seq_after {seq_after}"
-                )));
+                tracing::warn!(
+                    slot_idx,
+                    seq_after,
+                    "skipping corrupt SHM video slot with odd seq_after"
+                );
+                self.last_read_seq[slot_idx] = seq_after;
+                continue;
             }
 
             // SAFETY: `base` is 8-byte aligned and in-bounds for `slot_idx < slot_count`.
@@ -687,9 +691,14 @@ impl ShmVideoRing {
                     if seq_changed(base, seq_before, seq_after) {
                         continue;
                     }
-                    return Err(IpcError::CorruptFrame(format!(
-                        "unknown video slot kind {other}"
-                    )));
+                    tracing::warn!(
+                        slot_idx,
+                        kind = other,
+                        seq_after,
+                        "skipping corrupt SHM video slot with unknown kind"
+                    );
+                    self.last_read_seq[slot_idx] = seq_after;
+                    continue;
                 }
             };
 
@@ -697,26 +706,45 @@ impl ShmVideoRing {
                 if seq_changed(base, seq_before, seq_after) {
                     continue;
                 }
-                return Err(IpcError::CorruptFrame(format!(
-                    "invalid frame dimensions {width}x{height}"
-                )));
+                tracing::warn!(
+                    slot_idx,
+                    width,
+                    height,
+                    seq_after,
+                    "skipping corrupt SHM video slot with invalid dimensions"
+                );
+                self.last_read_seq[slot_idx] = seq_after;
+                continue;
             };
             if payload_len != expected_len {
                 if seq_changed(base, seq_before, seq_after) {
                     continue;
                 }
-                return Err(IpcError::CorruptFrame(format!(
-                    "payload_len {payload_len} mismatches {width}x{height}x4 ({expected_len})"
-                )));
+                tracing::warn!(
+                    slot_idx,
+                    payload_len,
+                    expected_len,
+                    width,
+                    height,
+                    seq_after,
+                    "skipping corrupt SHM video slot with mismatched payload_len"
+                );
+                self.last_read_seq[slot_idx] = seq_after;
+                continue;
             }
             if payload_len > self.slot_capacity {
                 if seq_changed(base, seq_before, seq_after) {
                     continue;
                 }
-                return Err(IpcError::FrameTooLarge {
-                    actual: payload_len,
-                    capacity: self.slot_capacity,
-                });
+                tracing::warn!(
+                    slot_idx,
+                    payload_len,
+                    capacity = self.slot_capacity,
+                    seq_after,
+                    "skipping corrupt SHM video slot exceeding slot capacity"
+                );
+                self.last_read_seq[slot_idx] = seq_after;
+                continue;
             }
 
             // Confirm the header itself was not torn before recording this candidate.
@@ -1062,7 +1090,7 @@ mod tests {
             } if actual == 1922 * 1080 * 4 && capacity == DEFAULT_SHM_SLOT_CAPACITY
         ));
 
-        // Negative: invalid slot_kind in SHM header returns CorruptFrame.
+        // Negative: invalid slot_kind in SHM header is isolated and skipped without failing read.
         let bad_slot_base = writer.slot_offset(4);
         unsafe {
             let ptr = writer.mmap.as_mut().expect("writer mmap").as_mut_ptr();
@@ -1073,10 +1101,70 @@ mod tests {
             atomic_u32_store(ptr, bad_slot_base + 20, 16, Ordering::Relaxed);
             atomic_u64_store(ptr, bad_slot_base + 40, 100, Ordering::Release);
         }
-        let err = reader
+        let skipped_count = reader
             .read_new_frames(|_, _| {})
-            .expect_err("unknown slot_kind must fail");
-        assert!(matches!(err, IpcError::CorruptFrame(_)));
+            .expect("unknown slot_kind must be isolated");
+        assert_eq!(skipped_count, 0);
+    }
+
+    #[test]
+    fn shm_ring_isolates_corrupt_slot_and_delivers_later_slots() {
+        let path = temp_shm_path("corrupt-slot-isolation");
+        let mut reader = ShmVideoRing::create(path.clone(), 4, 64).expect("create ring");
+        let mut writer = ShmVideoRing::open(&path).expect("open ring");
+        let make_frame = |fill: u8| vec![fill; 2 * 2 * 4];
+
+        // Case 1: odd seq_after in slot 0 must not block valid slot 1.
+        writer
+            .write_frame(VideoSlot::LocalPreview, 2, 2, &make_frame(0x11))
+            .expect("write slot 0");
+        writer
+            .write_frame(VideoSlot::LocalScreen, 2, 2, &make_frame(0x22))
+            .expect("write slot 1");
+        let slot0_base = writer.slot_offset(0);
+        // SAFETY: `slot0_base + 40` is 8-byte aligned and in-bounds for slot 0.
+        unsafe {
+            let ptr = writer.mmap.as_mut().expect("writer mmap").as_mut_ptr();
+            atomic_u64_store(ptr, slot0_base + 40, 3, Ordering::Release);
+        }
+
+        let mut delivered = Vec::new();
+        let n = reader
+            .read_new_frames(|meta, payload| {
+                delivered.push((meta.slot, meta.seq, payload[0]));
+            })
+            .expect("odd seq_after must not fail read_new_frames");
+        assert_eq!(n, 1);
+        assert_eq!(delivered, vec![(VideoSlot::LocalScreen, 2, 0x22)]);
+
+        // Case 2: unknown kind in slot 2 and mismatched payload_len in slot 3 are skipped,
+        // while a subsequent valid write in slot 0 is delivered.
+        writer
+            .write_frame(VideoSlot::LocalPreview, 2, 2, &make_frame(0x33))
+            .expect("write slot 2");
+        writer
+            .write_frame(VideoSlot::LocalPreview, 2, 2, &make_frame(0x44))
+            .expect("write slot 3");
+        writer
+            .write_frame(VideoSlot::LocalScreen, 2, 2, &make_frame(0x55))
+            .expect("write slot 0 wrap");
+        let slot2_base = writer.slot_offset(2);
+        let slot3_base = writer.slot_offset(3);
+        // SAFETY: slot header offsets are 4-byte aligned and in-bounds for slots 2 and 3.
+        unsafe {
+            let ptr = writer.mmap.as_mut().expect("writer mmap").as_mut_ptr();
+            atomic_u32_store(ptr, slot2_base + 8, 999, Ordering::Relaxed);
+            atomic_u32_store(ptr, slot3_base + 20, 4, Ordering::Relaxed);
+        }
+
+        delivered.clear();
+        let n2 = reader
+            .read_new_frames(|meta, payload| {
+                delivered.push((meta.slot, meta.seq, payload[0]));
+            })
+            .expect("corrupt kind and payload_len must not fail read_new_frames");
+        assert_eq!(n2, 1);
+        assert_eq!(delivered, vec![(VideoSlot::LocalScreen, 5, 0x55)]);
     }
 
     #[test]

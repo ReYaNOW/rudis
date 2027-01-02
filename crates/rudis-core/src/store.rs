@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -37,10 +37,10 @@ pub use crate::picker_cache::{
 
 /// Default per-account disk budget for [`AttachmentCache`] (256 MiB).
 pub const DEFAULT_ATTACHMENT_CACHE_BYTES: u64 = 256 * 1024 * 1024;
-/// In-memory budget for decoded full-resolution images (64 MiB).
-pub const MAX_DECODED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+/// In-memory budget for decoded full-resolution images (128 MiB).
+pub const MAX_DECODED_IMAGE_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum number of simultaneously cached decoded images.
-pub const MAX_DECODED_IMAGE_COUNT: usize = 16;
+pub const MAX_DECODED_IMAGE_COUNT: usize = 32;
 /// Maximum number of simultaneously cached GIF picker preview states (Level 1 compact cap).
 pub const MAX_GIF_PREVIEW_COUNT: usize = MAX_GIF_COMPACT_COUNT;
 /// Maximum number of cached link previews retained in memory.
@@ -145,6 +145,8 @@ pub struct AttachmentCache {
     budget_bytes: u64,
     access_clock: Arc<AtomicU64>,
     last_access: Arc<Mutex<HashMap<String, u64>>>,
+    cleared: Arc<AtomicBool>,
+    io_lock: Arc<Mutex<()>>,
 }
 
 impl std::fmt::Debug for AttachmentCache {
@@ -177,6 +179,8 @@ impl AttachmentCache {
             budget_bytes,
             access_clock: Arc::new(AtomicU64::new(1)),
             last_access: Arc::new(Mutex::new(HashMap::new())),
+            cleared: Arc::new(AtomicBool::new(false)),
+            io_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -214,23 +218,70 @@ impl AttachmentCache {
         format!("{}/{attachment_id}.bin", self.scope_dir)
     }
 
+    /// Marks this cache instance as cancelled/cleared so in-flight background writes
+    /// cannot repopulate the cache after logout or session switch.
+    pub(crate) fn cancel(&self) {
+        self.cleared.store(true, Ordering::Release);
+    }
+
     /// Reads an attachment from the scoped cache and updates its LRU recency.
+    ///
+    /// Zero-byte files are treated as corrupt, removed from disk, and reported as a cache miss.
     pub fn get(&self, attachment_id: Uuid) -> Result<Option<Vec<u8>>, StorageError> {
-        let rel_path = self.rel_path_for(attachment_id);
-        let data = self.storage.read_file(&rel_path)?;
-        if data.is_some() {
-            self.touch(&rel_path);
+        if self.cleared.load(Ordering::Acquire) {
+            return Ok(None);
         }
-        Ok(data)
+        let rel_path = self.rel_path_for(attachment_id);
+        let Some(data) = self.storage.read_file(&rel_path)? else {
+            return Ok(None);
+        };
+        if data.is_empty() {
+            let _ = self.remove(attachment_id);
+            return Ok(None);
+        }
+        self.touch(&rel_path);
+        Ok(Some(data))
     }
 
     /// Writes an attachment to the scoped cache and evicts oldest entries above `budget_bytes`.
+    ///
+    /// Empty slices are ignored so 0-byte files cannot poison the cache.
     pub fn put(&self, attachment_id: Uuid, bytes: &[u8]) -> Result<String, StorageError> {
         let rel_path = self.rel_path_for(attachment_id);
+        if bytes.is_empty() {
+            return Ok(rel_path);
+        }
+        let _io_guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cleared.load(Ordering::Acquire) {
+            return Err(StorageError::Io("attachment cache cleared".to_string()));
+        }
         self.storage.write_file(&rel_path, bytes)?;
         self.touch(&rel_path);
         self.evict_over_budget(Some(&rel_path))?;
         Ok(rel_path)
+    }
+
+    /// Removes a single attachment entry from the scoped cache.
+    pub(crate) fn remove(&self, attachment_id: Uuid) -> Result<(), StorageError> {
+        let _io_guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cleared.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let rel_path = self.rel_path_for(attachment_id);
+        if let Ok(mut map) = self.last_access.lock() {
+            map.remove(&rel_path);
+        }
+        self.storage.delete_file(&rel_path)
+    }
+
+    /// Removes a single attachment entry from the scoped cache on a blocking thread.
+    pub(crate) async fn remove_background(&self, attachment_id: Uuid) -> Result<(), StorageError> {
+        let cache = self.clone();
+        tokio::task::spawn_blocking(move || cache.remove(attachment_id))
+            .await
+            .map_err(|err| {
+                StorageError::Io(format!("attachment cache remove task failed: {err}"))
+            })?
     }
 
     /// Writes an attachment and runs LRU eviction on a blocking thread off the UI/async worker.
@@ -245,13 +296,39 @@ impl AttachmentCache {
             .map_err(|err| StorageError::Io(format!("attachment cache task failed: {err}")))?
     }
 
-    /// Returns `true` if `attachment_id` is present on disk without reading its bytes.
+    /// Returns `true` if `attachment_id` is present on disk with non-zero size without reading its bytes.
+    ///
+    /// Zero-byte files are treated as corrupt, removed from disk, and reported as a cache miss.
     #[must_use]
     pub fn has_cached(&self, attachment_id: Uuid) -> bool {
+        if self.cleared.load(Ordering::Acquire) {
+            return false;
+        }
         let rel_path = self.rel_path_for(attachment_id);
-        if self.storage.exists_file(&rel_path) {
-            self.touch(&rel_path);
-            true
+        if let Some(abs_path) = self.storage.resolve_path(&rel_path) {
+            match std::fs::metadata(&abs_path) {
+                Ok(meta) if meta.len() > 0 => {
+                    self.touch(&rel_path);
+                    true
+                }
+                Ok(_) => {
+                    let _ = self.remove(attachment_id);
+                    false
+                }
+                Err(_) => false,
+            }
+        } else if self.storage.exists_file(&rel_path) {
+            match self.storage.read_file(&rel_path) {
+                Ok(Some(bytes)) if !bytes.is_empty() => {
+                    self.touch(&rel_path);
+                    true
+                }
+                Ok(Some(_)) => {
+                    let _ = self.remove(attachment_id);
+                    false
+                }
+                _ => false,
+            }
         } else {
             false
         }
@@ -278,6 +355,18 @@ impl AttachmentCache {
         temp_path: &Path,
     ) -> Result<String, StorageError> {
         let rel_path = self.rel_path_for(attachment_id);
+        if std::fs::metadata(temp_path)
+            .ok()
+            .is_some_and(|meta| meta.len() == 0)
+        {
+            let _ = std::fs::remove_file(temp_path);
+            return Ok(rel_path);
+        }
+        let _io_guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cleared.load(Ordering::Acquire) {
+            let _ = std::fs::remove_file(temp_path);
+            return Err(StorageError::Io("attachment cache cleared".to_string()));
+        }
         if let Some(final_path) = self.storage.resolve_path(&rel_path) {
             if let Some(parent) = final_path.parent()
                 && !parent.as_os_str().is_empty()
@@ -333,6 +422,19 @@ impl AttachmentCache {
         tokio::task::spawn_blocking(move || cache.clear())
             .await
             .map_err(|err| StorageError::Io(format!("attachment cache clear task failed: {err}")))?
+    }
+
+    /// Removes cached files in the scoped disk cache on a blocking thread without disabling
+    /// future cache operations in the current session.
+    pub async fn clear_contents_background(&self) -> Result<(), StorageError> {
+        let cache = self.clone();
+        tokio::task::spawn_blocking(move || cache.clear_contents())
+            .await
+            .map_err(|err| {
+                StorageError::Io(format!(
+                    "attachment cache clear contents task failed: {err}"
+                ))
+            })?
     }
 
     /// Computes total cached bytes on a blocking thread off the async worker.
@@ -440,6 +542,9 @@ impl AttachmentCache {
         user_id: Uuid,
         avatar_hash: &str,
     ) -> Result<Option<Vec<u8>>, StorageError> {
+        if self.cleared.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         let Some(rel_path) = self.avatar_rel_path_for(user_id, avatar_hash) else {
             return Ok(None);
         };
@@ -460,6 +565,10 @@ impl AttachmentCache {
         let Some(rel_path) = self.avatar_rel_path_for(user_id, avatar_hash) else {
             return Ok(None);
         };
+        let _io_guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cleared.load(Ordering::Acquire) {
+            return Err(StorageError::Io("attachment cache cleared".to_string()));
+        }
         self.storage.write_file(&rel_path, bytes)?;
         self.touch(&rel_path);
         self.evict_over_budget(Some(&rel_path))?;
@@ -481,6 +590,25 @@ impl AttachmentCache {
 
     /// Removes the entire scoped cache directory via [`StateStorage::remove_dir_all`].
     pub fn clear(&self) -> Result<(), StorageError> {
+        self.cleared.store(true, Ordering::Release);
+        let _io_guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.cleared.store(true, Ordering::Release);
+        if let Ok(mut map) = self.last_access.lock() {
+            map.clear();
+        }
+        self.storage.remove_dir_all(&self.scope_dir)
+    }
+
+    /// Removes cached files in the scoped cache directory without poisoning the cache for
+    /// subsequent operations in the same session.
+    ///
+    /// If the cache was already permanently cleared via [`Self::clear`] (e.g. on logout),
+    /// returns `Ok(())` without clearing the `cleared` flag.
+    pub fn clear_contents(&self) -> Result<(), StorageError> {
+        let _io_guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cleared.load(Ordering::Acquire) {
+            return Ok(());
+        }
         if let Ok(mut map) = self.last_access.lock() {
             map.clear();
         }
@@ -556,10 +684,38 @@ fn is_temp_download_rel_path(rel_path: &str) -> bool {
     file_name.contains(".part.")
 }
 
-/// Bounded in-memory LRU cache for decoded full-resolution images (≤ 64 MiB and ≤ 16 entries).
+#[derive(Clone, Debug)]
+struct DecodedImageEntry {
+    image: Arc<DecodedRgba>,
+    last_access: u64,
+    /// `true` when an animated image was degraded to its static first frame under memory pressure.
+    degraded: bool,
+}
+
+fn static_first_frame(image: &DecodedRgba) -> DecodedRgba {
+    let rgba = if !image.rgba.is_empty() {
+        image.rgba.clone()
+    } else if let Some(first) = image.frames.first() {
+        first.rgba.clone()
+    } else {
+        Vec::new()
+    };
+    DecodedRgba {
+        w: image.w,
+        h: image.h,
+        has_alpha: image.has_alpha,
+        rgba,
+        frames: Vec::new(),
+    }
+}
+
+/// Bounded in-memory LRU cache for decoded full-resolution images (≤ 128 MiB and ≤ 32 entries).
+///
+/// Under memory pressure, animated GIFs are first degraded to their crisp static first frame
+/// (freeing ~95% of RAM without reverting to blurred ThumbHash) before any entry is fully evicted.
 #[derive(Clone, Debug)]
 struct DecodedImageLru {
-    entries: HashMap<Uuid, (Arc<DecodedRgba>, u64)>,
+    entries: HashMap<Uuid, DecodedImageEntry>,
     total_bytes: usize,
     clock: u64,
     max_bytes: usize,
@@ -584,29 +740,73 @@ impl DecodedImageLru {
     }
 
     fn insert(&mut self, attachment_id: Uuid, image: Arc<DecodedRgba>) -> bool {
+        let (image, degraded) = if image.approx_bytes() > self.max_bytes {
+            if image.is_animated() {
+                let first_only = Arc::new(static_first_frame(&image));
+                if first_only.approx_bytes() > self.max_bytes {
+                    return false;
+                }
+                (first_only, true)
+            } else {
+                return false;
+            }
+        } else {
+            (image, false)
+        };
         let size = image.approx_bytes();
-        if size > self.max_bytes {
-            return false;
-        }
-        if let Some((prev, _)) = self.entries.remove(&attachment_id) {
-            self.total_bytes = self.total_bytes.saturating_sub(prev.approx_bytes());
+        if let Some(prev) = self.entries.remove(&attachment_id) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.image.approx_bytes());
         }
         self.clock = self.clock.saturating_add(1);
-        self.entries.insert(attachment_id, (image, self.clock));
+        self.entries.insert(
+            attachment_id,
+            DecodedImageEntry {
+                image,
+                last_access: self.clock,
+                degraded,
+            },
+        );
         self.total_bytes = self.total_bytes.saturating_add(size);
 
+        // Phase A: under memory pressure, degrade oldest animated GIFs to static frame 0 first.
+        while self.total_bytes > self.max_bytes {
+            let oldest_animated = self
+                .entries
+                .iter()
+                .filter(|(id, entry)| **id != attachment_id && entry.image.is_animated())
+                .min_by_key(|(_, entry)| entry.last_access)
+                .map(|(id, _)| *id);
+            let Some(degrade_id) = oldest_animated else {
+                break;
+            };
+            if let Some(entry) = self.entries.get_mut(&degrade_id) {
+                let prev_bytes = entry.image.approx_bytes();
+                let static_img = Arc::new(static_first_frame(&entry.image));
+                let next_bytes = static_img.approx_bytes();
+                entry.image = static_img;
+                entry.degraded = true;
+                self.total_bytes = self
+                    .total_bytes
+                    .saturating_sub(prev_bytes)
+                    .saturating_add(next_bytes);
+            }
+        }
+
+        // Phase B: if entry count or static memory still exceeds budget, evict oldest entries.
         while self.entries.len() > self.max_count || self.total_bytes > self.max_bytes {
             let oldest = self
                 .entries
                 .iter()
                 .filter(|(id, _)| **id != attachment_id)
-                .min_by_key(|(_, (_, tick))| *tick)
+                .min_by_key(|(_, entry)| entry.last_access)
                 .map(|(id, _)| *id);
             let Some(evict_id) = oldest else {
                 break;
             };
-            if let Some((removed, _)) = self.entries.remove(&evict_id) {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes());
+            if let Some(removed) = self.entries.remove(&evict_id) {
+                self.total_bytes = self
+                    .total_bytes
+                    .saturating_sub(removed.image.approx_bytes());
             }
         }
         true
@@ -614,18 +814,28 @@ impl DecodedImageLru {
 
     fn trim_unpinned(&mut self, pinned: &HashSet<Uuid>) {
         self.entries.retain(|id, _| pinned.contains(id));
-        self.total_bytes = self.entries.values().fold(0usize, |acc, (img, _)| {
-            acc.saturating_add(img.approx_bytes())
+        self.total_bytes = self.entries.values().fold(0usize, |acc, entry| {
+            acc.saturating_add(entry.image.approx_bytes())
         });
     }
 
     fn get(&mut self, attachment_id: Uuid) -> Option<Arc<DecodedRgba>> {
         self.clock = self.clock.saturating_add(1);
         let tick = self.clock;
-        self.entries.get_mut(&attachment_id).map(|(img, access)| {
-            *access = tick;
-            Arc::clone(img)
+        self.entries.get_mut(&attachment_id).map(|entry| {
+            entry.last_access = tick;
+            Arc::clone(&entry.image)
         })
+    }
+
+    fn contains(&self, attachment_id: Uuid) -> bool {
+        self.entries.contains_key(&attachment_id)
+    }
+
+    fn has_full(&self, attachment_id: Uuid) -> bool {
+        self.entries
+            .get(&attachment_id)
+            .is_some_and(|entry| !entry.degraded)
     }
 
     fn clear(&mut self) {
@@ -636,9 +846,17 @@ impl DecodedImageLru {
     fn as_map(&self) -> HashMap<Uuid, Arc<DecodedRgba>> {
         self.entries
             .iter()
-            .map(|(&id, (img, _))| (id, Arc::clone(img)))
+            .map(|(&id, entry)| (id, Arc::clone(&entry.image)))
             .collect()
     }
+}
+
+const MAX_PENDING_MESSAGE_MUTATIONS_PER_CHAT: usize = 256;
+
+#[derive(Clone, Debug, Default)]
+struct PendingMessageMutation {
+    edited: Option<(String, DateTime<Utc>)>,
+    deleted_at: Option<DateTime<Utc>>,
 }
 
 /// Core client state store shared between network sync, outbox, cache, and UI snapshots.
@@ -659,6 +877,8 @@ pub struct AppState {
     pub chats: HashMap<Uuid, ChatSummaryView>,
     pub chat_order: Vec<Uuid>,
     pub chat_cursors: BTreeMap<Uuid, i64>,
+    unread_snapshot_event_seq: HashMap<Uuid, i64>,
+    pending_message_mutations: HashMap<Uuid, HashMap<Uuid, PendingMessageMutation>>,
     pub selected_chat_id: Option<Uuid>,
     pub chat_members: HashMap<Uuid, Vec<ChatMemberDto>>,
     pub messages_by_chat: HashMap<Uuid, Vec<MessageDto>>,
@@ -759,6 +979,8 @@ impl AppState {
             chats: HashMap::new(),
             chat_order: Vec::new(),
             chat_cursors: BTreeMap::new(),
+            unread_snapshot_event_seq: HashMap::new(),
+            pending_message_mutations: HashMap::new(),
             selected_chat_id: None,
             chat_members: HashMap::new(),
             messages_by_chat: HashMap::new(),
@@ -952,6 +1174,8 @@ impl AppState {
         self.chats.clear();
         self.chat_order.clear();
         self.chat_cursors.clear();
+        self.unread_snapshot_event_seq.clear();
+        self.pending_message_mutations.clear();
         self.selected_chat_id = None;
         self.chat_members.clear();
         self.messages_by_chat.clear();
@@ -1023,6 +1247,10 @@ impl AppState {
 
         self.chats.retain(|id, _| server_ids.contains(id));
         self.chat_cursors.retain(|id, _| server_ids.contains(id));
+        self.unread_snapshot_event_seq
+            .retain(|id, _| server_ids.contains(id));
+        self.pending_message_mutations
+            .retain(|id, _| server_ids.contains(id));
         self.chat_members.retain(|id, _| server_ids.contains(id));
         self.messages_by_chat
             .retain(|id, _| server_ids.contains(id));
@@ -1044,6 +1272,8 @@ impl AppState {
             self.chat_cursors
                 .entry(chat_id)
                 .or_insert(chat.last_event_seq);
+            self.unread_snapshot_event_seq
+                .insert(chat_id, chat.last_event_seq);
             self.chat_members.insert(chat_id, chat.members.clone());
             if let Some(call) = chat.active_call.clone() {
                 self.active_calls_by_chat.insert(chat_id, call);
@@ -1062,6 +1292,8 @@ impl AppState {
         self.chats.remove(&chat_id);
         self.chat_order.retain(|&id| id != chat_id);
         self.chat_cursors.remove(&chat_id);
+        self.unread_snapshot_event_seq.remove(&chat_id);
+        self.pending_message_mutations.remove(&chat_id);
         self.chat_members.remove(&chat_id);
         self.messages_by_chat.remove(&chat_id);
         self.history_loaded_chats.remove(&chat_id);
@@ -1087,6 +1319,17 @@ impl AppState {
                     && a.chat_id == b.chat_id)
         });
 
+        if let Some(chat_pending) = self.pending_message_mutations.get_mut(&chat_id) {
+            for msg in &mut msgs {
+                if let Some(pending) = chat_pending.remove(&msg.id) {
+                    apply_pending_mutation_to_message(msg, pending);
+                }
+            }
+            if chat_pending.is_empty() {
+                self.pending_message_mutations.remove(&chat_id);
+            }
+        }
+
         let my_id = self.me.as_ref().map(|u| u.id);
         let delivered_client_ids: HashSet<Uuid> = msgs
             .iter()
@@ -1096,6 +1339,45 @@ impl AppState {
         self.outbox.retain(|entry| {
             !(entry.chat_id == chat_id && delivered_client_ids.contains(&entry.client_msg_id))
         });
+
+        let head_update = self.chats.get(&chat_id).and_then(|chat| {
+            let max_seq = msgs.last()?.seq;
+            if max_seq <= chat.last_msg_seq {
+                return None;
+            }
+            let added_unread = msgs
+                .iter()
+                .filter(|m| {
+                    m.seq > chat.last_msg_seq
+                        && m.seq > chat.last_read_seq
+                        && m.deleted_at.is_none()
+                        && my_id != Some(m.sender_id)
+                })
+                .count() as u64;
+            let latest_non_deleted = if page.has_more_after {
+                None
+            } else {
+                msgs.iter().rev().find(|m| m.deleted_at.is_none()).cloned()
+            };
+            Some((max_seq, added_unread, latest_non_deleted))
+        });
+
+        let head_preview = head_update.as_ref().and_then(|(_, _, latest)| {
+            latest
+                .as_ref()
+                .map(|m| (self.format_chat_message_preview(chat_id, m), m.created_at))
+        });
+
+        if let Some((max_seq, added_unread, _)) = head_update
+            && let Some(chat) = self.chats.get_mut(&chat_id)
+        {
+            chat.last_msg_seq = max_seq;
+            chat.unread_count = chat.unread_count.saturating_add(added_unread);
+            if let Some((preview, created_at)) = head_preview {
+                chat.last_message_preview = Some(preview);
+                chat.last_message_at = Some(created_at);
+            }
+        }
 
         self.messages_by_chat.insert(chat_id, msgs);
         self.history_loaded_chats.insert(chat_id);
@@ -1220,6 +1502,18 @@ impl AppState {
         self.decoded_images.get(attachment_id)
     }
 
+    /// Returns `true` when `attachment_id` is present in the decoded image cache (full or degraded).
+    #[must_use]
+    pub(crate) fn has_decoded_image(&self, attachment_id: Uuid) -> bool {
+        self.decoded_images.contains(attachment_id)
+    }
+
+    /// Returns `true` when `attachment_id` is present in the decoded image cache and NOT degraded.
+    #[must_use]
+    pub(crate) fn has_full_decoded_image(&self, attachment_id: Uuid) -> bool {
+        self.decoded_images.has_full(attachment_id)
+    }
+
     /// Returns the number of cached decoded images.
     #[must_use]
     pub fn decoded_image_count(&self) -> usize {
@@ -1330,7 +1624,13 @@ impl AppState {
     pub fn apply_ws_sync_event(&mut self, event: WsSyncEvent) {
         match event {
             WsSyncEvent::StateChanged(ws_state) => {
+                let reconnected = ws_state == WsConnectionState::Connected
+                    && self.ws_state != WsConnectionState::Connected;
                 self.ws_state = ws_state;
+                if reconnected {
+                    self.attachment_states
+                        .retain(|_, st| !matches!(st, AttachmentLoadState::Failed(_)));
+                }
                 self.bump_revision();
             }
             WsSyncEvent::HelloAck {
@@ -1364,9 +1664,14 @@ impl AppState {
                 }
 
                 for summary in chats {
+                    self.unread_snapshot_event_seq
+                        .insert(summary.chat_id, summary.last_event_seq);
                     if let Some(chat) = self.chats.get_mut(&summary.chat_id) {
                         chat.last_msg_seq = summary.last_msg_seq;
                         chat.unread_count = summary.unread_count;
+                        if summary.unread_count == 0 {
+                            chat.last_read_seq = chat.last_read_seq.max(summary.last_msg_seq);
+                        }
                         chat.active_call_id = self
                             .active_calls_by_chat
                             .get(&summary.chat_id)
@@ -1424,11 +1729,42 @@ impl AppState {
                 edited_at,
             } => {
                 self.advance_cursor(chat_id, event_seq);
-                if let Some(msgs) = self.messages_by_chat.get_mut(&chat_id)
+                let at_chat_head = self.is_loaded_at_chat_head(chat_id);
+                let mut found = false;
+                let updated_latest = if let Some(msgs) = self.messages_by_chat.get_mut(&chat_id)
                     && let Some(msg) = msgs.iter_mut().find(|m| m.id == message_id)
                 {
-                    msg.body = body;
-                    msg.edited_at = Some(edited_at);
+                    found = true;
+                    if msg.deleted_at.is_none()
+                        && msg.edited_at.is_none_or(|prev| edited_at >= prev)
+                    {
+                        msg.body = body.clone();
+                        msg.edited_at = Some(edited_at);
+                        if at_chat_head
+                            && msgs
+                                .iter()
+                                .rev()
+                                .find(|m| m.deleted_at.is_none())
+                                .is_some_and(|m| m.id == message_id)
+                        {
+                            msgs.iter().find(|m| m.id == message_id).cloned()
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if !found {
+                    self.record_pending_message_edit(chat_id, message_id, body, edited_at);
+                }
+                if let Some(latest_msg) = updated_latest {
+                    let preview = self.format_chat_message_preview(chat_id, &latest_msg);
+                    if let Some(chat) = self.chats.get_mut(&chat_id) {
+                        chat.last_message_preview = Some(preview);
+                    }
                 }
                 self.bump_revision();
             }
@@ -1439,13 +1775,63 @@ impl AppState {
                 deleted_at,
             } => {
                 self.advance_cursor(chat_id, event_seq);
-                if let Some(msgs) = self.messages_by_chat.get_mut(&chat_id)
-                    && let Some(msg) = msgs.iter_mut().find(|m| m.id == message_id)
+                let at_chat_head = self.is_loaded_at_chat_head(chat_id);
+                let my_id = self.me.as_ref().map(|u| u.id);
+                let snapshot_event_seq = self
+                    .unread_snapshot_event_seq
+                    .get(&chat_id)
+                    .copied()
+                    .unwrap_or(0);
+                let mut found = false;
+                let mut deleted_unread_candidate: Option<i64> = None;
+                let new_latest = if let Some(msgs) = self.messages_by_chat.get_mut(&chat_id) {
+                    let was_latest_non_deleted = msgs
+                        .iter()
+                        .rev()
+                        .find(|m| m.deleted_at.is_none())
+                        .is_some_and(|m| m.id == message_id);
+                    if let Some(msg) = msgs.iter_mut().find(|m| m.id == message_id) {
+                        found = true;
+                        let was_deleted = msg.deleted_at.is_some();
+                        let is_own = my_id == Some(msg.sender_id);
+                        if !was_deleted && !is_own && event_seq > snapshot_event_seq {
+                            deleted_unread_candidate = Some(msg.seq);
+                        }
+                        msg.body.clear();
+                        msg.attachments.clear();
+                        msg.reactions.clear();
+                        if msg.deleted_at.is_none() {
+                            msg.deleted_at = Some(deleted_at);
+                        }
+                        if at_chat_head && was_latest_non_deleted {
+                            Some(msgs.iter().rev().find(|m| m.deleted_at.is_none()).cloned())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if !found {
+                    self.record_pending_message_delete(chat_id, message_id, deleted_at);
+                }
+                if let Some(msg_seq) = deleted_unread_candidate
+                    && let Some(chat) = self.chats.get_mut(&chat_id)
+                    && msg_seq > chat.last_read_seq
                 {
-                    msg.body.clear();
-                    msg.attachments.clear();
-                    msg.reactions.clear();
-                    msg.deleted_at = Some(deleted_at);
+                    chat.unread_count = chat.unread_count.saturating_sub(1);
+                }
+                if let Some(fallback_msg) = new_latest {
+                    let next_preview = fallback_msg
+                        .as_ref()
+                        .map(|m| self.format_chat_message_preview(chat_id, m));
+                    let next_at = fallback_msg.as_ref().map(|m| m.created_at);
+                    if let Some(chat) = self.chats.get_mut(&chat_id) {
+                        chat.last_message_preview = next_preview;
+                        chat.last_message_at = next_at;
+                    }
                 }
                 self.bump_revision();
             }
@@ -1558,6 +1944,8 @@ impl AppState {
                 self.chat_cursors
                     .entry(chat_id)
                     .or_insert(chat.last_event_seq);
+                self.unread_snapshot_event_seq
+                    .insert(chat_id, chat.last_event_seq);
                 self.chat_members.insert(chat_id, chat.members.clone());
                 let summary = chat_dto_to_summary(&chat, my_id, &self.online_user_ids);
                 self.chats.insert(chat_id, summary);
@@ -2048,21 +2436,9 @@ impl AppState {
         }
     }
 
-    fn upsert_message(&mut self, chat_id: Uuid, event_seq: Option<i64>, message: MessageDto) {
-        if let Some(seq) = event_seq {
-            self.advance_cursor(chat_id, seq);
-        }
-
-        if self.me.as_ref().is_none_or(|u| u.id == message.sender_id) {
-            self.outbox.retain(|entry| {
-                !(entry.chat_id == chat_id && entry.client_msg_id == message.client_msg_id)
-            });
-        }
-
-        let msg_seq = message.seq;
-        let msg_sender = message.sender_id;
+    fn format_chat_message_preview(&self, chat_id: Uuid, message: &MessageDto) -> String {
         let my_id = self.me.as_ref().map(|u| u.id);
-        let is_own = my_id == Some(msg_sender);
+        let is_own = my_id == Some(message.sender_id);
         let chat_kind = self
             .chats
             .get(&chat_id)
@@ -2072,50 +2448,172 @@ impl AppState {
         } else {
             self.chat_members
                 .get(&chat_id)
-                .and_then(|members| members.iter().find(|m| m.user_id == msg_sender))
+                .and_then(|members| members.iter().find(|m| m.user_id == message.sender_id))
                 .map(|m| m.display_name.as_str())
                 .or_else(|| {
                     self.directory_users
                         .iter()
-                        .find(|u| u.id == msg_sender)
+                        .find(|u| u.id == message.sender_id)
                         .map(|u| u.display_name.as_str())
                 })
         };
-        let msg_preview = format_last_message_preview(&message, chat_kind, my_id, sender_name);
-        let msg_created_at = message.created_at;
+        format_last_message_preview(message, chat_kind, my_id, sender_name)
+    }
 
+    fn is_loaded_at_chat_head(&self, chat_id: Uuid) -> bool {
         let has_newer = self
             .has_newer_by_chat
             .get(&chat_id)
             .copied()
             .unwrap_or(false);
-        let msgs = self.messages_by_chat.entry(chat_id).or_default();
-        let existing_idx = msgs.iter().position(|m| {
-            m.id == message.id
-                || (m.client_msg_id == message.client_msg_id
-                    && m.sender_id == message.sender_id
-                    && m.chat_id == message.chat_id)
-        });
-
-        let is_new = existing_idx.is_none();
-
-        if let Some(idx) = existing_idx {
-            msgs[idx] = message;
-        } else if !has_newer || msgs.last().is_some_and(|last| msg_seq <= last.seq) {
-            let insert_pos = msgs
-                .binary_search_by_key(&msg_seq, |m| m.seq)
-                .unwrap_or_else(|pos| pos);
-            msgs.insert(insert_pos, message);
+        if has_newer {
+            return false;
         }
+        let Some(chat) = self.chats.get(&chat_id) else {
+            return false;
+        };
+        if chat.last_msg_seq == 0 {
+            return true;
+        }
+        self.messages_by_chat
+            .get(&chat_id)
+            .and_then(|msgs| msgs.last())
+            .is_some_and(|last| last.seq >= chat.last_msg_seq)
+    }
+
+    fn record_pending_message_edit(
+        &mut self,
+        chat_id: Uuid,
+        message_id: Uuid,
+        body: String,
+        edited_at: DateTime<Utc>,
+    ) {
+        let map = self.pending_message_mutations.entry(chat_id).or_default();
+        if !map.contains_key(&message_id) && map.len() >= MAX_PENDING_MESSAGE_MUTATIONS_PER_CHAT {
+            let evict_id = map.keys().next().copied();
+            if let Some(evict_id) = evict_id {
+                map.remove(&evict_id);
+            }
+        }
+        let entry = map.entry(message_id).or_default();
+        if entry.deleted_at.is_none()
+            && entry
+                .edited
+                .as_ref()
+                .is_none_or(|(_, prev_at)| edited_at >= *prev_at)
+        {
+            entry.edited = Some((body, edited_at));
+        }
+    }
+
+    fn record_pending_message_delete(
+        &mut self,
+        chat_id: Uuid,
+        message_id: Uuid,
+        deleted_at: DateTime<Utc>,
+    ) {
+        let map = self.pending_message_mutations.entry(chat_id).or_default();
+        if !map.contains_key(&message_id) && map.len() >= MAX_PENDING_MESSAGE_MUTATIONS_PER_CHAT {
+            let evict_id = map.keys().next().copied();
+            if let Some(evict_id) = evict_id {
+                map.remove(&evict_id);
+            }
+        }
+        let entry = map.entry(message_id).or_default();
+        if entry.deleted_at.is_none() {
+            entry.deleted_at = Some(deleted_at);
+        }
+        entry.edited = None;
+    }
+
+    fn upsert_message(&mut self, chat_id: Uuid, event_seq: Option<i64>, mut message: MessageDto) {
+        if let Some(seq) = event_seq {
+            self.advance_cursor(chat_id, seq);
+        }
+
+        if let Some(chat_pending) = self.pending_message_mutations.get_mut(&chat_id)
+            && let Some(pending) = chat_pending.remove(&message.id)
+        {
+            apply_pending_mutation_to_message(&mut message, pending);
+            if chat_pending.is_empty() {
+                self.pending_message_mutations.remove(&chat_id);
+            }
+        }
+
+        if self.me.as_ref().is_none_or(|u| u.id == message.sender_id) {
+            self.outbox.retain(|entry| {
+                !(entry.chat_id == chat_id && entry.client_msg_id == message.client_msg_id)
+            });
+        }
+
+        let current_last_msg_seq = self.chats.get(&chat_id).map_or(0, |c| c.last_msg_seq);
+        let msg_seq = message.seq;
+        let msg_sender = message.sender_id;
+        let my_id = self.me.as_ref().map(|u| u.id);
+        let is_own = my_id == Some(msg_sender);
+        let has_newer = self
+            .has_newer_by_chat
+            .get(&chat_id)
+            .copied()
+            .unwrap_or(false);
+
+        let (is_new, effective_deleted, preview_source) = {
+            let msgs = self.messages_by_chat.entry(chat_id).or_default();
+            let existing_idx = msgs.iter().position(|m| {
+                m.id == message.id
+                    || (m.client_msg_id == message.client_msg_id
+                        && m.sender_id == message.sender_id
+                        && m.chat_id == message.chat_id)
+            });
+
+            if let Some(idx) = existing_idx {
+                merge_message_monotonic(&mut msgs[idx], message);
+                let deleted = msgs[idx].deleted_at.is_some();
+                let preview_msg = if !deleted && msg_seq >= current_last_msg_seq {
+                    Some(msgs[idx].clone())
+                } else {
+                    None
+                };
+                (false, deleted, preview_msg)
+            } else {
+                let deleted = message.deleted_at.is_some();
+                let preview_msg = if !deleted && msg_seq >= current_last_msg_seq {
+                    Some(message.clone())
+                } else {
+                    None
+                };
+                if !has_newer || msgs.last().is_some_and(|last| msg_seq <= last.seq) {
+                    let insert_pos = msgs
+                        .binary_search_by_key(&msg_seq, |m| m.seq)
+                        .unwrap_or_else(|pos| pos);
+                    msgs.insert(insert_pos, message);
+                }
+                (true, deleted, preview_msg)
+            }
+        };
+
+        let msg_preview = preview_source.as_ref().map(|msg| {
+            (
+                self.format_chat_message_preview(chat_id, msg),
+                msg.created_at,
+            )
+        });
 
         if let Some(chat) = self.chats.get_mut(&chat_id) {
             let advances_head = msg_seq > chat.last_msg_seq;
-            if msg_seq >= chat.last_msg_seq {
+            if msg_seq > chat.last_msg_seq {
                 chat.last_msg_seq = msg_seq;
-                chat.last_message_preview = Some(msg_preview);
-                chat.last_message_at = Some(msg_created_at);
             }
-            if is_new && !is_own && advances_head && msg_seq > chat.last_read_seq {
+            if let Some((preview, created_at)) = msg_preview {
+                chat.last_message_preview = Some(preview);
+                chat.last_message_at = Some(created_at);
+            }
+            if is_new
+                && !is_own
+                && advances_head
+                && msg_seq > chat.last_read_seq
+                && !effective_deleted
+            {
                 chat.unread_count = chat.unread_count.saturating_add(1);
             }
         }
@@ -2128,6 +2626,62 @@ impl AppState {
                 chat.peer_online = self.online_user_ids.contains(&peer_id);
             }
         }
+    }
+}
+
+fn apply_pending_mutation_to_message(message: &mut MessageDto, pending: PendingMessageMutation) {
+    if let Some(deleted_at) = pending.deleted_at {
+        message.body.clear();
+        message.attachments.clear();
+        message.reactions.clear();
+        if message.deleted_at.is_none() {
+            message.deleted_at = Some(deleted_at);
+        }
+        return;
+    }
+    if message.deleted_at.is_some() {
+        return;
+    }
+    if let Some((body, edited_at)) = pending.edited
+        && message.edited_at.is_none_or(|cur| edited_at >= cur)
+    {
+        message.body = body;
+        message.edited_at = Some(edited_at);
+    }
+}
+
+fn merge_message_monotonic(existing: &mut MessageDto, incoming: MessageDto) {
+    if existing.deleted_at.is_some() {
+        existing.body.clear();
+        existing.attachments.clear();
+        existing.reactions.clear();
+        return;
+    }
+    if let Some(deleted_at) = incoming.deleted_at {
+        existing.body.clear();
+        existing.attachments.clear();
+        existing.reactions.clear();
+        existing.deleted_at = Some(deleted_at);
+        return;
+    }
+
+    let incoming_has_newer_or_equal_edit = match (existing.edited_at, incoming.edited_at) {
+        (None, _) => true,
+        (Some(cur), Some(inc)) => inc >= cur,
+        (Some(_), None) => false,
+    };
+    if incoming_has_newer_or_equal_edit {
+        existing.body = incoming.body;
+        existing.edited_at = incoming.edited_at;
+    }
+    if existing.attachments.is_empty() && !incoming.attachments.is_empty() {
+        existing.attachments = incoming.attachments;
+    }
+    if !incoming.reactions.is_empty() {
+        existing.reactions = incoming.reactions;
+    }
+    if existing.reply_to_id.is_none() {
+        existing.reply_to_id = incoming.reply_to_id;
     }
 }
 

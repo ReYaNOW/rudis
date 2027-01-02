@@ -187,6 +187,12 @@ enum SessionEnd {
     Stop,
 }
 
+struct SessionLoopState {
+    cursors: BTreeMap<Uuid, i64>,
+    attempt: u32,
+    pending_outbound: Option<ClientWsFrame>,
+}
+
 impl WsSyncClient {
     /// Creates a new [`WsSyncClient`] with default Stage 1 backoff (`0.5s..=15s`, ±20% jitter).
     #[must_use]
@@ -247,12 +253,16 @@ impl WsSyncClient {
 
     async fn run_loop(
         self,
-        mut cursors: BTreeMap<Uuid, i64>,
+        cursors: BTreeMap<Uuid, i64>,
         event_tx: mpsc::UnboundedSender<WsSyncEvent>,
         mut outbound_rx: mpsc::UnboundedReceiver<ClientWsFrame>,
         mut stop_rx: watch::Receiver<bool>,
     ) {
-        let mut attempt: u32 = 0;
+        let mut loop_state = SessionLoopState {
+            cursors,
+            attempt: 0,
+            pending_outbound: None,
+        };
 
         loop {
             if *stop_rx.borrow() {
@@ -260,7 +270,7 @@ impl WsSyncClient {
                 return;
             }
 
-            let state = if attempt == 0 {
+            let state = if loop_state.attempt == 0 {
                 WsConnectionState::Connecting
             } else {
                 WsConnectionState::Reconnecting
@@ -268,13 +278,7 @@ impl WsSyncClient {
             let _ = event_tx.send(WsSyncEvent::StateChanged(state));
 
             match self
-                .run_single_session(
-                    &mut cursors,
-                    &mut attempt,
-                    &event_tx,
-                    &mut outbound_rx,
-                    &mut stop_rx,
-                )
+                .run_single_session(&mut loop_state, &event_tx, &mut outbound_rx, &mut stop_rx)
                 .await
             {
                 SessionEnd::Stop => {
@@ -283,8 +287,8 @@ impl WsSyncClient {
                     return;
                 }
                 SessionEnd::Reconnect => {
-                    let delay = self.backoff.next_delay(attempt);
-                    attempt = attempt.saturating_add(1);
+                    let delay = self.backoff.next_delay(loop_state.attempt);
+                    loop_state.attempt = loop_state.attempt.saturating_add(1);
                     let _ =
                         event_tx.send(WsSyncEvent::StateChanged(WsConnectionState::Reconnecting));
                     tokio::select! {
@@ -303,8 +307,7 @@ impl WsSyncClient {
 
     async fn run_single_session(
         &self,
-        cursors: &mut BTreeMap<Uuid, i64>,
-        attempt: &mut u32,
+        loop_state: &mut SessionLoopState,
         event_tx: &mpsc::UnboundedSender<WsSyncEvent>,
         outbound_rx: &mut mpsc::UnboundedReceiver<ClientWsFrame>,
         stop_rx: &mut watch::Receiver<bool>,
@@ -343,7 +346,7 @@ impl WsSyncClient {
 
         let hello = ClientWsFrame::Hello {
             ticket,
-            cursors: cursors.clone(),
+            cursors: loop_state.cursors.clone(),
             capabilities: vec![
                 WS_CAP_USER_UPDATED.to_owned(),
                 WS_CAP_CALL_TELEMETRY.to_owned(),
@@ -371,23 +374,30 @@ impl WsSyncClient {
             Err(end) => return end,
         };
 
-        *attempt = 0;
-        self.handle_hello_ack(cursors, hello_ack, event_tx).await;
+        loop_state.attempt = 0;
+        self.handle_hello_ack(&mut loop_state.cursors, hello_ack, event_tx)
+            .await;
+
+        if *stop_rx.borrow() {
+            let _ = ws_stream.close(None).await;
+            return SessionEnd::Stop;
+        }
+
+        if let Some(frame) = loop_state.pending_outbound.take()
+            && let Ok(text) = serde_json::to_string(&frame)
+            && ws_stream.send(WsMessage::Text(text.into())).await.is_err()
+        {
+            loop_state.pending_outbound = Some(frame);
+            return SessionEnd::Reconnect;
+        }
 
         loop {
             tokio::select! {
+                biased;
                 changed = stop_rx.changed() => {
                     if changed.is_err() || *stop_rx.borrow() {
                         let _ = ws_stream.close(None).await;
                         return SessionEnd::Stop;
-                    }
-                }
-                maybe_out = outbound_rx.recv() => {
-                    if let Some(frame) = maybe_out
-                        && let Ok(text) = serde_json::to_string(&frame)
-                        && ws_stream.send(WsMessage::Text(text.into())).await.is_err()
-                    {
-                        return SessionEnd::Reconnect;
                     }
                 }
                 maybe_msg = ws_stream.next() => {
@@ -396,13 +406,13 @@ impl WsSyncClient {
                             match serde_json::from_str::<ServerWsFrame>(&text) {
                                 Ok(frame) => {
                                     if let Some((chat_id, seq)) = frame.persistent_event_cursor() {
-                                        let entry = cursors.entry(chat_id).or_insert(0);
+                                        let entry = loop_state.cursors.entry(chat_id).or_insert(0);
                                         if seq > *entry {
                                             *entry = seq;
                                         }
                                     }
                                     if let ServerWsFrame::ChatCreated { ref chat } = frame {
-                                        let entry = cursors.entry(chat.id).or_insert(0);
+                                        let entry = loop_state.cursors.entry(chat.id).or_insert(0);
                                         if chat.last_event_seq > *entry {
                                             *entry = chat.last_event_seq;
                                         }
@@ -444,6 +454,15 @@ impl WsSyncClient {
                             )));
                             return SessionEnd::Reconnect;
                         }
+                    }
+                }
+                maybe_out = outbound_rx.recv() => {
+                    if let Some(frame) = maybe_out
+                        && let Ok(text) = serde_json::to_string(&frame)
+                        && ws_stream.send(WsMessage::Text(text.into())).await.is_err()
+                    {
+                        loop_state.pending_outbound = Some(frame);
+                        return SessionEnd::Reconnect;
                     }
                 }
             }

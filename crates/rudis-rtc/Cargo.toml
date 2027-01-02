@@ -38,6 +38,9 @@ name = "rudis-media-worker"
 path = "src/bin/media_worker.rs"
 required-features = ["worker"]
 
+[build-dependencies]
+cc = "1"
+
 [dependencies]
 cpal = { workspace = true, optional = true }
 futures-util = { workspace = true }

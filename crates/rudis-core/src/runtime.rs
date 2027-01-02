@@ -5,8 +5,8 @@
 //! state changes or a media event / video frame arrives.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -33,8 +33,8 @@ mod runtime_picker;
 mod runtime_update;
 
 use crate::call_fsm::{
-    CallFsm, CallFsmConfig, DEFAULT_PEER_VOLUME, clamp_peer_volume, sanitize_audio_gain,
-    sanitize_vad_threshold,
+    CallFsm, CallFsmConfig, DEFAULT_PEER_VOLUME, clamp_peer_volume, is_media_worker_crash_reason,
+    sanitize_audio_gain, sanitize_vad_threshold,
 };
 use crate::diagnostics::{
     DEFAULT_DIAGNOSTIC_LOG_BYTES, DEFAULT_DIAGNOSTIC_LOG_LINES, PENDING_CRASH_DIR,
@@ -59,8 +59,8 @@ use crate::telemetry::{
 use crate::traits::{
     AudioAppSourceInfo, FrameSink, GlobalHotkeyBackendStatus, GlobalHotkeysConfig, HotkeyBinding,
     HotkeyKey, MediaDevice, MediaEngine, MediaEvent, ModifierSet, NoopUpdateInstaller,
-    NotificationSink, ScreenSourceInfo, SecretStore, SecretStoreError, StateStorage, UiWaker,
-    UpdateInstaller, VoiceMode, parse_legacy_ptt_key,
+    NotificationSink, ScreenSourceInfo, SecretStore, SecretStoreError, StateStorage, StorageError,
+    UiWaker, UpdateInstaller, VoiceMode, parse_legacy_ptt_key,
 };
 use crate::ui_contract::{
     AppStateSnapshot, AttachmentLoadState, AuthPhase, ClientSettingsView, ConnectionQuality,
@@ -586,6 +586,26 @@ struct TelemetryFlushOutcome {
     result: Result<(), (String, bool)>,
 }
 
+const MAX_CONCURRENT_IMAGE_PREVIEWS: usize = 6;
+
+struct ImagePreviewOutcome {
+    session_epoch: u64,
+    attachment_id: Uuid,
+    result: Result<(Arc<DecodedRgba>, Option<String>), String>,
+    cache_total_bytes: Option<u64>,
+}
+
+struct TokenRefreshOutcome {
+    session_epoch: u64,
+    tokens: SessionTokens,
+}
+
+struct AttachmentUploadOutcome {
+    session_epoch: u64,
+    task_id: u64,
+    result: Result<AttachmentDto, HttpError>,
+}
+
 struct DiagnosticReportOutcome {
     session_epoch: u64,
     result: Result<i64, String>,
@@ -602,7 +622,6 @@ struct OutboxDrainResult {
 
 struct DownloadedAttachment {
     local_path: Option<String>,
-    decoded: Option<Arc<DecodedRgba>>,
 }
 
 enum AttachmentOpOutcome {
@@ -612,8 +631,8 @@ enum AttachmentOpOutcome {
     },
     Download {
         session_epoch: u64,
+        task_id: u64,
         attachment_id: Uuid,
-        decode_preview: bool,
         result: Result<DownloadedAttachment, String>,
         cache_total_bytes: Option<u64>,
     },
@@ -646,8 +665,8 @@ struct CoreWorker {
     http: Option<HttpClient>,
     ws_handle: Option<WsSyncHandle>,
     ws_rx: Option<mpsc::UnboundedReceiver<WsSyncEvent>>,
-    token_refresh_tx: mpsc::UnboundedSender<SessionTokens>,
-    token_refresh_rx: mpsc::UnboundedReceiver<SessionTokens>,
+    token_refresh_tx: mpsc::UnboundedSender<TokenRefreshOutcome>,
+    token_refresh_rx: mpsc::UnboundedReceiver<TokenRefreshOutcome>,
     session_gen: u64,
     requested_link_preview_urls: HashSet<String>,
     link_preview_tx: mpsc::UnboundedSender<LinkPreviewFetchMsg>,
@@ -670,6 +689,7 @@ struct CoreWorker {
     picker: PickerWorkerState,
     session_epoch: u64,
     session_epoch_tx: watch::Sender<u64>,
+    session_cancel: Arc<AtomicBool>,
     active_telemetry_scope: Option<(String, Uuid)>,
     telemetry: TelemetryCollector,
     telemetry_flush_deadline: Option<tokio::time::Instant>,
@@ -695,6 +715,14 @@ struct CoreWorker {
     outbox_drain_rx: mpsc::UnboundedReceiver<OutboxDrainResult>,
     attachment_op_tx: mpsc::UnboundedSender<AttachmentOpOutcome>,
     attachment_op_rx: mpsc::UnboundedReceiver<AttachmentOpOutcome>,
+    image_preview_sem: Arc<tokio::sync::Semaphore>,
+    in_flight_image_previews: HashSet<Uuid>,
+    image_preview_tx: mpsc::UnboundedSender<ImagePreviewOutcome>,
+    image_preview_rx: mpsc::UnboundedReceiver<ImagePreviewOutcome>,
+    attachment_upload_tx: mpsc::UnboundedSender<AttachmentUploadOutcome>,
+    attachment_upload_rx: mpsc::UnboundedReceiver<AttachmentUploadOutcome>,
+    next_attachment_task_id: u64,
+    in_flight_attachment_tasks: HashMap<u64, tokio::task::AbortHandle>,
 }
 
 impl CoreWorker {
@@ -710,6 +738,8 @@ impl CoreWorker {
         let (telemetry_flush_tx, telemetry_flush_rx) = mpsc::unbounded_channel();
         let (diag_report_tx, diag_report_rx) = mpsc::unbounded_channel();
         let (session_epoch_tx, _session_epoch_rx) = watch::channel(0u64);
+        let (image_preview_tx, image_preview_rx) = mpsc::unbounded_channel();
+        let (attachment_upload_tx, attachment_upload_rx) = mpsc::unbounded_channel();
         let last_published_revision = state.revision;
         let mut telemetry = TelemetryCollector::new(state.settings.telemetry_enabled);
         let retry_base_delay = *deps
@@ -759,6 +789,7 @@ impl CoreWorker {
             picker: PickerWorkerState::new(),
             session_epoch: 0,
             session_epoch_tx,
+            session_cancel: Arc::new(AtomicBool::new(false)),
             active_telemetry_scope: None,
             telemetry,
             telemetry_flush_deadline: None,
@@ -784,15 +815,42 @@ impl CoreWorker {
             outbox_drain_rx,
             attachment_op_tx,
             attachment_op_rx,
+            image_preview_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_IMAGE_PREVIEWS)),
+            in_flight_image_previews: HashSet::new(),
+            image_preview_tx,
+            image_preview_rx,
+            attachment_upload_tx,
+            attachment_upload_rx,
+            next_attachment_task_id: 0,
+            in_flight_attachment_tasks: HashMap::new(),
         }
     }
 
     fn bump_session_epoch(&mut self) {
         self.session_epoch = self.session_epoch.saturating_add(1);
         self.session_epoch_tx.send_replace(self.session_epoch);
+        self.session_cancel.store(true, Ordering::Release);
+        self.session_cancel = Arc::new(AtomicBool::new(false));
+        if let Some(cache) = self.state.attachment_cache.as_ref() {
+            cache.cancel();
+        }
         self.picker.reset_for_session();
         self.remote_audio_queue.clear();
         self.outbox_drain_in_flight = None;
+        self.in_flight_image_previews.clear();
+        self.image_preview_sem =
+            Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_IMAGE_PREVIEWS));
+        for (_, handle) in self.in_flight_attachment_tasks.drain() {
+            handle.abort();
+        }
+        while self.token_refresh_rx.try_recv().is_ok() {}
+        while self.attachment_upload_rx.try_recv().is_ok() {}
+    }
+
+    fn drain_pending_token_refreshes(&mut self) {
+        while let Ok(outcome) = self.token_refresh_rx.try_recv() {
+            self.handle_token_refresh_outcome(outcome);
+        }
     }
 
     fn save_telemetry_for_active_scope(&self) {
@@ -1002,6 +1060,7 @@ impl CoreWorker {
         let mut media_rx_closed = false;
 
         if !self.run_startup_sequence(&mut shutdown_rx).await {
+            self.drain_pending_token_refreshes();
             self.reset_telemetry_for_session_change();
             self.update.shutdown();
             return;
@@ -1120,13 +1179,24 @@ impl CoreWorker {
                         self.handle_picker_bg_event(ev).await;
                     }
                 }
-                maybe_tokens = self.token_refresh_rx.recv() => {
-                    if let Some(tokens) = maybe_tokens
-                        && let Some(http) = self.http.as_ref()
+                maybe_img_preview = self.image_preview_rx.recv() => {
+                    if let Some(outcome) = maybe_img_preview
+                        && outcome.session_epoch == self.session_epoch
                     {
-                        self.state.server_url = authed_server_url(http);
-                        self.state.on_tokens_refreshed(&tokens, self.secret_store.as_ref());
-                        self.publish_snapshot();
+                        self.handle_image_preview_outcome(outcome);
+                    }
+                }
+                maybe_upload = self.attachment_upload_rx.recv() => {
+                    if let Some(outcome) = maybe_upload {
+                        self.in_flight_attachment_tasks.remove(&outcome.task_id);
+                        if outcome.session_epoch == self.session_epoch {
+                            self.handle_attachment_upload_outcome(outcome.result).await;
+                        }
+                    }
+                }
+                maybe_tokens = self.token_refresh_rx.recv() => {
+                    if let Some(outcome) = maybe_tokens {
+                        self.handle_token_refresh_outcome(outcome);
                     }
                 }
                 maybe_previews = self.link_preview_rx.recv() => {
@@ -1274,6 +1344,10 @@ impl CoreWorker {
             }
         }
 
+        self.drain_pending_token_refreshes();
+        for (_, handle) in self.in_flight_attachment_tasks.drain() {
+            handle.abort();
+        }
         self.telemetry_flush_deadline = None;
         if self.state.auth_phase == AuthPhase::Authenticated
             && let Some(http) = self.http.clone()
@@ -1315,6 +1389,7 @@ impl CoreWorker {
                 }
             }
         }
+        self.drain_pending_token_refreshes();
         self.reset_telemetry_for_session_change();
         self.remote_audio_queue.clear();
 
@@ -1882,6 +1957,7 @@ impl CoreWorker {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .map(PathBuf::from);
+        let reason_owned = reason.to_owned();
         let summary = format!("Media worker crash: {reason}");
         let storage = Arc::clone(&self.storage);
         let authed_http = (self.state.auth_phase == AuthPhase::Authenticated)
@@ -1894,7 +1970,14 @@ impl CoreWorker {
 
         tokio::spawn(async move {
             let mut marker = tokio::task::spawn_blocking(move || {
-                build_pending_crash_marker(&summary, log_path.as_deref(), call_id, None)
+                let extra_context =
+                    build_media_worker_crash_extra_context(&reason_owned, log_path.as_deref());
+                build_pending_crash_marker(
+                    &summary,
+                    log_path.as_deref(),
+                    call_id,
+                    Some(&extra_context),
+                )
             })
             .await
             .unwrap_or_else(|_| {
@@ -2067,13 +2150,17 @@ impl CoreWorker {
                     )),
                     _ => None,
                 };
-                let is_read_receipt = matches!(frame, ServerWsFrame::ReadReceipt { .. });
+                let syncs_unread = matches!(
+                    frame,
+                    ServerWsFrame::ReadReceipt { .. } | ServerWsFrame::MessageDeleted { .. }
+                );
                 let call_frame = match &frame {
                     ServerWsFrame::CallRinging { .. }
                     | ServerWsFrame::CallUpdated { .. }
                     | ServerWsFrame::CallEnded { .. }
                     | ServerWsFrame::CallPeerTelemetry { .. }
-                    | ServerWsFrame::CallRemoteAudioControl { .. } => Some(frame.clone()),
+                    | ServerWsFrame::CallRemoteAudioControl { .. }
+                    | ServerWsFrame::ChatMemberChanged { .. } => Some(frame.clone()),
                     _ => None,
                 };
 
@@ -2103,7 +2190,7 @@ impl CoreWorker {
                 if let Some((chat_id, sender_id, body, has_attachments)) = notify_info {
                     self.maybe_notify_message(chat_id, sender_id, &body, has_attachments);
                     self.sync_unread_badge();
-                } else if is_read_receipt {
+                } else if syncs_unread {
                     self.sync_unread_badge();
                 }
             }
@@ -2574,6 +2661,7 @@ impl CoreWorker {
             != PreLoginCheckResult::Proceed
         {
             if self.state.auth_phase == AuthPhase::Authenticating {
+                self.drain_queued_auth_duplicates();
                 self.state.auth_phase = AuthPhase::LoggedOut;
                 self.commit();
             }
@@ -2596,6 +2684,9 @@ impl CoreWorker {
         match HttpClient::new(server_url) {
             Ok(client) => Some(client),
             Err(err) => {
+                if !self.state.restoring_session {
+                    self.drain_queued_auth_duplicates();
+                }
                 self.fail_auth(err);
                 None
             }
@@ -2703,8 +2794,12 @@ impl CoreWorker {
         self.requested_link_preview_urls.clear();
 
         let refresh_tx = self.token_refresh_tx.clone();
+        let session_epoch = self.session_epoch;
         http.set_token_refresh_hook(Some(Arc::new(move |tokens| {
-            let _ = refresh_tx.send(tokens.clone());
+            let _ = refresh_tx.send(TokenRefreshOutcome {
+                session_epoch,
+                tokens: tokens.clone(),
+            });
         })))
         .await;
 
@@ -2830,7 +2925,10 @@ impl CoreWorker {
         let tx = self.attachment_op_tx.clone();
         let session_epoch = self.session_epoch;
         tokio::spawn(async move {
-            let result = cache.clear_background().await.map_err(|e| e.to_string());
+            let result = cache
+                .clear_contents_background()
+                .await
+                .map_err(|e| e.to_string());
             let _ = tx.send(AttachmentOpOutcome::MediaCacheCleared {
                 session_epoch,
                 result,
@@ -2887,26 +2985,23 @@ impl CoreWorker {
         http: HttpClient,
         attachment_id: Uuid,
         save_path: Option<String>,
-        decode_preview: bool,
     ) {
-        if decode_preview && self.state.get_decoded_image(attachment_id).is_some() {
-            return;
-        }
         self.state.attachment_states.insert(
             attachment_id,
             AttachmentLoadState::Loading { progress_pct: None },
         );
         self.commit();
 
+        let task_id = self.next_attachment_task_id;
+        self.next_attachment_task_id = self.next_attachment_task_id.wrapping_add(1);
         let tx = self.attachment_op_tx.clone();
         let session_epoch = self.session_epoch;
         let epoch_rx = self.session_epoch_tx.subscribe();
+        let session_cancel = Arc::clone(&self.session_cancel);
         let storage = Arc::clone(&self.storage);
         let cache = self.state.attachment_cache.clone();
-        let max_dim = self.config.max_decoded_image_dim;
-        let max_bytes = Some(self.state.decoded_image_max_bytes());
 
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let Some((result, cache_total_bytes)) =
                 execute_streamed_download(StreamedDownloadRequest {
                     http,
@@ -2914,11 +3009,9 @@ impl CoreWorker {
                     cache,
                     attachment_id,
                     save_path,
-                    decode_preview,
-                    max_dim,
-                    max_bytes,
                     session_epoch,
                     epoch_rx,
+                    session_cancel,
                 })
                 .await
             else {
@@ -2926,12 +3019,15 @@ impl CoreWorker {
             };
             let _ = tx.send(AttachmentOpOutcome::Download {
                 session_epoch,
+                task_id,
                 attachment_id,
-                decode_preview,
                 result,
                 cache_total_bytes,
             });
         });
+
+        self.in_flight_attachment_tasks
+            .insert(task_id, handle.abort_handle());
     }
 
     async fn handle_attachment_op_outcome(&mut self, outcome: AttachmentOpOutcome) {
@@ -2962,11 +3058,12 @@ impl CoreWorker {
             }
             AttachmentOpOutcome::Download {
                 session_epoch,
+                task_id,
                 attachment_id,
-                decode_preview,
                 result,
                 cache_total_bytes,
             } => {
+                self.in_flight_attachment_tasks.remove(&task_id);
                 if session_epoch != self.session_epoch {
                     return;
                 }
@@ -2974,20 +3071,6 @@ impl CoreWorker {
                     self.state.media_cache_bytes = total;
                 }
                 let next = match result {
-                    Ok(dl) if decode_preview => match dl.decoded {
-                        Some(decoded) => {
-                            if self.state.cache_decoded_image(attachment_id, decoded) {
-                                AttachmentLoadState::Ready {
-                                    local_path: dl.local_path,
-                                }
-                            } else {
-                                AttachmentLoadState::Failed(
-                                    "decoded image exceeds cache budget".to_string(),
-                                )
-                            }
-                        }
-                        None => AttachmentLoadState::Failed("missing decoded image".to_string()),
-                    },
                     Ok(dl) => AttachmentLoadState::Ready {
                         local_path: dl.local_path,
                     },
@@ -3121,7 +3204,20 @@ impl CoreWorker {
         self.publish_snapshot();
     }
 
+    fn handle_token_refresh_outcome(&mut self, outcome: TokenRefreshOutcome) {
+        if outcome.session_epoch != self.session_epoch {
+            return;
+        }
+        if let Some(http) = self.http.as_ref() {
+            self.state.server_url = authed_server_url(http);
+            self.state
+                .on_tokens_refreshed(&outcome.tokens, self.secret_store.as_ref());
+            self.publish_snapshot();
+        }
+    }
+
     async fn finish_auth(&mut self, client: HttpClient, res: Result<AuthResponse, HttpError>) {
+        self.drain_queued_auth_duplicates();
         match res {
             Ok(auth) => self.complete_auth(client, auth).await,
             Err(err) => self.fail_auth(err),
@@ -3242,6 +3338,275 @@ impl CoreWorker {
         }
     }
 
+    fn spawn_upload_attachment(
+        &mut self,
+        http: HttpClient,
+        chat_id: Uuid,
+        filename: String,
+        mime_type: String,
+        bytes: Vec<u8>,
+        mode: AttachmentUploadMode,
+    ) {
+        let task_id = self.next_attachment_task_id;
+        self.next_attachment_task_id = self.next_attachment_task_id.wrapping_add(1);
+        let session_epoch = self.session_epoch;
+        let tx = self.attachment_upload_tx.clone();
+
+        let handle = tokio::spawn(async move {
+            let result = http
+                .upload_attachment(chat_id, &filename, &mime_type, bytes, mode)
+                .await;
+            let _ = tx.send(AttachmentUploadOutcome {
+                session_epoch,
+                task_id,
+                result,
+            });
+        });
+
+        self.in_flight_attachment_tasks
+            .insert(task_id, handle.abort_handle());
+    }
+
+    async fn handle_attachment_upload_outcome(&mut self, result: Result<AttachmentDto, HttpError>) {
+        match result {
+            Ok(attachment) => {
+                self.state.pending_uploads.push(attachment);
+                self.commit();
+            }
+            Err(err) => {
+                if !err.is_session_revoked() {
+                    let code = http_error_telemetry_code(&err);
+                    self.telemetry
+                        .record_error(TelemetryEventKind::UploadError, &code);
+                    self.flush_telemetry();
+                }
+                self.handle_http_failure("Failed to upload attachment", err)
+                    .await;
+            }
+        }
+    }
+
+    fn spawn_request_image_preview(&mut self, http: HttpClient, attachment_id: Uuid) {
+        if self.state.has_full_decoded_image(attachment_id) {
+            let _ = self.state.get_decoded_image(attachment_id);
+            return;
+        }
+        if !self.in_flight_image_previews.insert(attachment_id) {
+            return;
+        }
+        if !self.state.has_decoded_image(attachment_id) {
+            self.state.attachment_states.insert(
+                attachment_id,
+                AttachmentLoadState::Loading { progress_pct: None },
+            );
+            self.commit();
+        }
+
+        let tx = self.image_preview_tx.clone();
+        let sem = Arc::clone(&self.image_preview_sem);
+        let session_epoch = self.session_epoch;
+        let mut epoch_rx = self.session_epoch_tx.subscribe();
+        let attachment_cache = self.state.attachment_cache.clone();
+        let max_dim = self.config.max_decoded_image_dim;
+        let max_bytes = Some(self.state.decoded_image_max_bytes());
+
+        tokio::spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                let _ = tx.send(ImagePreviewOutcome {
+                    session_epoch,
+                    attachment_id,
+                    result: Err("image preview cancelled".to_string()),
+                    cache_total_bytes: None,
+                });
+                return;
+            };
+            if *epoch_rx.borrow() != session_epoch {
+                return;
+            }
+
+            let cached = if let Some(cache) = attachment_cache.clone() {
+                let rel_path = cache.rel_path_for(attachment_id);
+                match tokio::task::spawn_blocking(move || cache.get(attachment_id)).await {
+                    Ok(Ok(Some(bytes))) => Some((bytes, Some(rel_path))),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+            let mut cache_total_bytes = None;
+            let (fetched, from_cache) = if let Some(hit) = cached {
+                (Ok(hit), true)
+            } else if let Some(cache) = attachment_cache.as_ref() {
+                match ensure_attachment_cached(
+                    &http,
+                    cache,
+                    attachment_id,
+                    session_epoch,
+                    &mut epoch_rx,
+                )
+                .await
+                {
+                    Ok((rel_path, total)) => {
+                        cache_total_bytes = total;
+                        match read_cached_bytes(cache, attachment_id).await {
+                            Ok(Some(bytes)) => (Ok((bytes, Some(rel_path))), false),
+                            Ok(None) => (Err("cached attachment missing".to_string()), false),
+                            Err(err) => (Err(err), false),
+                        }
+                    }
+                    Err(DownloadFailure::Cancelled) => return,
+                    Err(DownloadFailure::Error(err)) => (Err(err), false),
+                }
+            } else {
+                match download_attachment_cancellable(
+                    &http,
+                    attachment_id,
+                    session_epoch,
+                    &mut epoch_rx,
+                )
+                .await
+                {
+                    Ok(bytes) => (Ok((bytes, None)), false),
+                    Err(DownloadFailure::Cancelled) => return,
+                    Err(DownloadFailure::Error(err)) => (Err(err), false),
+                }
+            };
+
+            if *epoch_rx.borrow() != session_epoch {
+                return;
+            }
+
+            let result = match fetched {
+                Ok((bytes, stored)) => {
+                    match AttachmentCache::decode_image_background(bytes, max_dim, max_bytes).await
+                    {
+                        Ok(decoded) => Ok((decoded, stored)),
+                        Err(_) if from_cache => {
+                            if let Some(cache) = attachment_cache.as_ref() {
+                                let _ = cache.remove_background(attachment_id).await;
+                                match ensure_attachment_cached(
+                                    &http,
+                                    cache,
+                                    attachment_id,
+                                    session_epoch,
+                                    &mut epoch_rx,
+                                )
+                                .await
+                                {
+                                    Ok((fresh_rel_path, total)) => {
+                                        cache_total_bytes = total;
+                                        match read_cached_bytes(cache, attachment_id).await {
+                                            Ok(Some(fresh_bytes)) => {
+                                                match AttachmentCache::decode_image_background(
+                                                    fresh_bytes,
+                                                    max_dim,
+                                                    max_bytes,
+                                                )
+                                                .await
+                                                {
+                                                    Ok(decoded) => {
+                                                        Ok((decoded, Some(fresh_rel_path)))
+                                                    }
+                                                    Err(retry_err) => {
+                                                        let _ = cache
+                                                            .remove_background(attachment_id)
+                                                            .await;
+                                                        cache_total_bytes = cache
+                                                            .total_bytes_background()
+                                                            .await
+                                                            .ok();
+                                                        Err(retry_err.to_string())
+                                                    }
+                                                }
+                                            }
+                                            Ok(None) => {
+                                                cache_total_bytes =
+                                                    cache.total_bytes_background().await.ok();
+                                                Err("cached attachment missing".to_string())
+                                            }
+                                            Err(retry_err) => {
+                                                let _ =
+                                                    cache.remove_background(attachment_id).await;
+                                                cache_total_bytes =
+                                                    cache.total_bytes_background().await.ok();
+                                                Err(retry_err)
+                                            }
+                                        }
+                                    }
+                                    Err(DownloadFailure::Cancelled) => return,
+                                    Err(DownloadFailure::Error(retry_err)) => {
+                                        cache_total_bytes =
+                                            cache.total_bytes_background().await.ok();
+                                        Err(retry_err)
+                                    }
+                                }
+                            } else {
+                                Err("corrupted image cache entry".to_string())
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(cache) = attachment_cache.as_ref() {
+                                let _ = cache.remove_background(attachment_id).await;
+                                cache_total_bytes = cache.total_bytes_background().await.ok();
+                            }
+                            Err(err.to_string())
+                        }
+                    }
+                }
+                Err(err) => Err(err),
+            };
+
+            if *epoch_rx.borrow() != session_epoch {
+                return;
+            }
+
+            let _ = tx.send(ImagePreviewOutcome {
+                session_epoch,
+                attachment_id,
+                result,
+                cache_total_bytes,
+            });
+        });
+    }
+
+    fn handle_image_preview_outcome(&mut self, outcome: ImagePreviewOutcome) {
+        self.in_flight_image_previews.remove(&outcome.attachment_id);
+        if self.http.is_none() {
+            return;
+        }
+        if let Some(total) = outcome.cache_total_bytes {
+            self.state.media_cache_bytes = total;
+        }
+        match outcome.result {
+            Ok((decoded, stored)) => {
+                if self
+                    .state
+                    .cache_decoded_image(outcome.attachment_id, decoded)
+                {
+                    self.state.attachment_states.insert(
+                        outcome.attachment_id,
+                        AttachmentLoadState::Ready { local_path: stored },
+                    );
+                } else if !self.state.has_decoded_image(outcome.attachment_id) {
+                    self.state.attachment_states.insert(
+                        outcome.attachment_id,
+                        AttachmentLoadState::Failed(
+                            "decoded image exceeds cache budget".to_string(),
+                        ),
+                    );
+                }
+            }
+            Err(err) => {
+                if !self.state.has_decoded_image(outcome.attachment_id) {
+                    self.state
+                        .attachment_states
+                        .insert(outcome.attachment_id, AttachmentLoadState::Failed(err));
+                }
+            }
+        }
+        self.commit();
+    }
     async fn update_admin_user(
         &mut self,
         http: &HttpClient,
@@ -3309,7 +3674,6 @@ impl CoreWorker {
                     let res = client.register(&req).await;
                     self.finish_auth(client, res).await;
                 }
-                self.drain_queued_auth_duplicates();
             }
             CoreCommand::Login {
                 server_url,
@@ -3325,7 +3689,6 @@ impl CoreWorker {
                     let res = client.login(&req).await;
                     self.finish_auth(client, res).await;
                 }
-                self.drain_queued_auth_duplicates();
             }
             CoreCommand::GuestLogin {
                 server_url,
@@ -3341,7 +3704,6 @@ impl CoreWorker {
                     let res = client.guest_login(&req).await;
                     self.finish_auth(client, res).await;
                 }
-                self.drain_queued_auth_duplicates();
             }
             CoreCommand::Logout => {
                 self.handle_logout().await;
@@ -3503,6 +3865,18 @@ impl CoreWorker {
                     self.state.selected_chat_id = chat_id;
                     self.state.search_results.clear();
                     self.state.around_seq = None;
+                    if let Some(id) = chat_id
+                        && let Some(msgs) = self.state.messages_by_chat.get(&id)
+                    {
+                        let att_ids: HashSet<Uuid> = msgs
+                            .iter()
+                            .flat_map(|m| m.attachments.iter().map(|a| a.id))
+                            .collect();
+                        self.state.attachment_states.retain(|att_id, st| {
+                            !(att_ids.contains(att_id)
+                                && matches!(st, AttachmentLoadState::Failed(_)))
+                        });
+                    }
                     self.commit();
                 }
                 if let Some(id) = chat_id
@@ -3992,7 +4366,24 @@ impl CoreWorker {
                 };
                 match http.remove_chat_member(chat_id, my_id).await {
                     Ok(()) => {
+                        let (prev_call_id, last_quality) = self.capture_call_telemetry_state();
                         self.state.remove_chat(chat_id);
+                        let notif: &dyn NotificationSink = if self.should_mute_ringtone() {
+                            &self.muted_notifications
+                        } else {
+                            self.notifications.as_ref()
+                        };
+                        let leave_frame = ServerWsFrame::ChatMemberChanged {
+                            chat_id,
+                            event_seq: 0,
+                            user_id: my_id,
+                            change: rudis_proto::ChatMemberChangeKind::Left,
+                            role: None,
+                        };
+                        self.call_fsm
+                            .on_ws_frame(&leave_frame, self.media.as_ref(), notif, &mut self.state)
+                            .await;
+                        self.finish_call_telemetry_if_ended(prev_call_id, &last_quality);
                         self.sync_unread_badge();
                         self.publish_snapshot();
                     }
@@ -4206,33 +4597,17 @@ impl CoreWorker {
                 mime_type,
                 bytes,
                 mode,
-            } => match http
-                .upload_attachment(chat_id, &filename, &mime_type, bytes, mode)
-                .await
-            {
-                Ok(attachment) => {
-                    self.state.pending_uploads.push(attachment);
-                    self.commit();
-                }
-                Err(err) => {
-                    if !err.is_session_revoked() {
-                        let code = http_error_telemetry_code(&err);
-                        self.telemetry
-                            .record_error(TelemetryEventKind::UploadError, &code);
-                        self.flush_telemetry();
-                    }
-                    self.handle_http_failure("Failed to upload attachment", err)
-                        .await;
-                }
-            },
+            } => {
+                self.spawn_upload_attachment(http, chat_id, filename, mime_type, bytes, mode);
+            }
             CoreCommand::DownloadAttachment {
                 attachment_id,
                 save_path,
             } => {
-                self.spawn_load_attachment(http, attachment_id, save_path, false);
+                self.spawn_load_attachment(http, attachment_id, save_path);
             }
             CoreCommand::RequestImagePreview { attachment_id } => {
-                self.spawn_load_attachment(http, attachment_id, None, true);
+                self.spawn_request_image_preview(http, attachment_id);
             }
             CoreCommand::LoadGifTrending => {
                 self.spawn_gif_catalog(http, String::new());
@@ -4570,13 +4945,36 @@ fn http_error_telemetry_code(err: &HttpError) -> String {
     }
 }
 
-fn is_media_worker_crash_reason(reason: &str) -> bool {
-    let lower = reason.to_ascii_lowercase();
-    lower.contains("worker_exited")
-        || lower.contains("worker exited")
-        || lower.contains("worker_crashed")
-        || lower.contains("worker crash")
-        || (lower.contains("worker") && lower.contains("crash"))
+const MEDIA_WORKER_LOG_FILENAME: &str = "rudis-media-worker.log";
+const MEDIA_WORKER_CRASH_LOG_LINES: usize = 120;
+const MEDIA_WORKER_CRASH_LOG_BYTES: usize = 12 * 1024;
+
+fn read_media_worker_log_tail(client_log_path: Option<&Path>) -> Option<String> {
+    let dir = client_log_path?.parent()?;
+    if dir.as_os_str().is_empty() {
+        return None;
+    }
+    let worker_log_path = dir.join(MEDIA_WORKER_LOG_FILENAME);
+    let tail = read_tail_sanitized_log(
+        &worker_log_path,
+        MEDIA_WORKER_CRASH_LOG_LINES,
+        MEDIA_WORKER_CRASH_LOG_BYTES,
+    );
+    let trimmed = tail.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn build_media_worker_crash_extra_context(reason: &str, client_log_path: Option<&Path>) -> String {
+    match read_media_worker_log_tail(client_log_path) {
+        Some(worker_tail) => format!(
+            "worker_reason: {reason}\n--- {MEDIA_WORKER_LOG_FILENAME} (tail) ---\n{worker_tail}"
+        ),
+        None => format!("worker_reason: {reason}"),
+    }
 }
 
 fn device_backend_label(device_id: Option<&str>) -> String {
@@ -4756,11 +5154,9 @@ struct StreamedDownloadRequest {
     cache: Option<AttachmentCache>,
     attachment_id: Uuid,
     save_path: Option<String>,
-    decode_preview: bool,
-    max_dim: Option<u32>,
-    max_bytes: Option<usize>,
     session_epoch: u64,
     epoch_rx: watch::Receiver<u64>,
+    session_cancel: Arc<AtomicBool>,
 }
 
 enum DownloadFailure {
@@ -4852,7 +5248,7 @@ async fn read_cached_bytes(
 async fn execute_streamed_download(
     mut req: StreamedDownloadRequest,
 ) -> Option<(Result<DownloadedAttachment, String>, Option<u64>)> {
-    if !req.decode_preview && req.save_path.is_none() {
+    let Some(rel_save_path) = req.save_path else {
         return match req.cache.as_ref() {
             Some(cache) => match ensure_attachment_cached(
                 &req.http,
@@ -4866,7 +5262,6 @@ async fn execute_streamed_download(
                 Ok((rel_path, total)) => Some((
                     Ok(DownloadedAttachment {
                         local_path: Some(rel_path),
-                        decoded: None,
                     }),
                     total,
                 )),
@@ -4881,128 +5276,15 @@ async fn execute_streamed_download(
             )
             .await
             {
-                Ok(_) => Some((
-                    Ok(DownloadedAttachment {
-                        local_path: None,
-                        decoded: None,
-                    }),
-                    None,
-                )),
+                Ok(_) => Some((Ok(DownloadedAttachment { local_path: None }), None)),
                 Err(DownloadFailure::Cancelled) => None,
                 Err(DownloadFailure::Error(err)) => Some((Err(err), None)),
             },
         };
-    }
+    };
 
-    if !req.decode_preview
-        && let Some(rel_save_path) = req.save_path
-    {
-        if let Some(cache) = req.cache.as_ref() {
-            let cache_total = match ensure_attachment_cached(
-                &req.http,
-                cache,
-                req.attachment_id,
-                req.session_epoch,
-                &mut req.epoch_rx,
-            )
-            .await
-            {
-                Ok((_, total)) => total,
-                Err(DownloadFailure::Cancelled) => return None,
-                Err(DownloadFailure::Error(err)) => return Some((Err(err), None)),
-            };
-            if *req.epoch_rx.borrow() != req.session_epoch {
-                return None;
-            }
-            if let (Some(src_abs), Some(dest_abs)) = (
-                cache.resolve_path(req.attachment_id),
-                req.storage.resolve_path(&rel_save_path),
-            ) {
-                if let Some(parent) = dest_abs.parent()
-                    && !parent.as_os_str().is_empty()
-                    && let Err(err) = tokio::fs::create_dir_all(parent).await
-                {
-                    return Some((Err(err.to_string()), cache_total));
-                }
-                if *req.epoch_rx.borrow() != req.session_epoch {
-                    return None;
-                }
-                return match tokio::fs::copy(&src_abs, &dest_abs).await {
-                    Ok(_) => Some((
-                        Ok(DownloadedAttachment {
-                            local_path: Some(rel_save_path),
-                            decoded: None,
-                        }),
-                        cache_total,
-                    )),
-                    Err(err) => Some((Err(err.to_string()), cache_total)),
-                };
-            }
-            let bytes = match read_cached_bytes(cache, req.attachment_id).await {
-                Ok(Some(bytes)) => bytes,
-                Ok(None) => {
-                    return Some((Err("cached attachment missing".to_string()), cache_total));
-                }
-                Err(err) => return Some((Err(err), cache_total)),
-            };
-            if *req.epoch_rx.borrow() != req.session_epoch {
-                return None;
-            }
-            let storage = Arc::clone(&req.storage);
-            let save_rel = rel_save_path.clone();
-            let write_res =
-                tokio::task::spawn_blocking(move || storage.write_file(&save_rel, &bytes))
-                    .await
-                    .map_err(|err| format!("save attachment task failed: {err}"))
-                    .and_then(|res| res.map_err(|err| err.to_string()));
-            return match write_res {
-                Ok(()) => Some((
-                    Ok(DownloadedAttachment {
-                        local_path: Some(rel_save_path),
-                        decoded: None,
-                    }),
-                    cache_total,
-                )),
-                Err(err) => Some((Err(err), cache_total)),
-            };
-        }
-
-        let bytes = match download_attachment_cancellable(
-            &req.http,
-            req.attachment_id,
-            req.session_epoch,
-            &mut req.epoch_rx,
-        )
-        .await
-        {
-            Ok(bytes) => bytes,
-            Err(DownloadFailure::Cancelled) => return None,
-            Err(DownloadFailure::Error(err)) => return Some((Err(err), None)),
-        };
-        if *req.epoch_rx.borrow() != req.session_epoch {
-            return None;
-        }
-        let storage = Arc::clone(&req.storage);
-        let save_rel = rel_save_path.clone();
-        let write_res = tokio::task::spawn_blocking(move || storage.write_file(&save_rel, &bytes))
-            .await
-            .map_err(|err| format!("save attachment task failed: {err}"))
-            .and_then(|res| res.map_err(|err| err.to_string()));
-        return match write_res {
-            Ok(()) => Some((
-                Ok(DownloadedAttachment {
-                    local_path: Some(rel_save_path),
-                    decoded: None,
-                }),
-                None,
-            )),
-            Err(err) => Some((Err(err), None)),
-        };
-    }
-
-    // `decode_preview == true`
-    let (bytes, stored, cache_total) = if let Some(cache) = req.cache.as_ref() {
-        let (rel_path, total) = match ensure_attachment_cached(
+    if let Some(cache) = req.cache.as_ref() {
+        let cache_total = match ensure_attachment_cached(
             &req.http,
             cache,
             req.attachment_id,
@@ -5011,45 +5293,104 @@ async fn execute_streamed_download(
         )
         .await
         {
-            Ok(v) => v,
+            Ok((_, total)) => total,
             Err(DownloadFailure::Cancelled) => return None,
             Err(DownloadFailure::Error(err)) => return Some((Err(err), None)),
         };
         if *req.epoch_rx.borrow() != req.session_epoch {
             return None;
         }
-        match read_cached_bytes(cache, req.attachment_id).await {
-            Ok(Some(bytes)) => (bytes, Some(rel_path), total),
-            Ok(None) => return Some((Err("cached attachment missing".to_string()), total)),
-            Err(err) => return Some((Err(err), total)),
+        if let (Some(src_abs), Some(dest_abs)) = (
+            cache.resolve_path(req.attachment_id),
+            req.storage.resolve_path(&rel_save_path),
+        ) {
+            if let Some(parent) = dest_abs.parent()
+                && !parent.as_os_str().is_empty()
+                && let Err(err) = tokio::fs::create_dir_all(parent).await
+            {
+                return Some((Err(err.to_string()), cache_total));
+            }
+            if *req.epoch_rx.borrow() != req.session_epoch {
+                return None;
+            }
+            return match tokio::fs::copy(&src_abs, &dest_abs).await {
+                Ok(_) => Some((
+                    Ok(DownloadedAttachment {
+                        local_path: Some(rel_save_path),
+                    }),
+                    cache_total,
+                )),
+                Err(err) => Some((Err(err.to_string()), cache_total)),
+            };
         }
-    } else {
-        match download_attachment_cancellable(
-            &req.http,
-            req.attachment_id,
-            req.session_epoch,
-            &mut req.epoch_rx,
-        )
+        let bytes = match read_cached_bytes(cache, req.attachment_id).await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                return Some((Err("cached attachment missing".to_string()), cache_total));
+            }
+            Err(err) => return Some((Err(err), cache_total)),
+        };
+        if *req.epoch_rx.borrow() != req.session_epoch {
+            return None;
+        }
+        let storage = Arc::clone(&req.storage);
+        let session_cancel = Arc::clone(&req.session_cancel);
+        let save_rel = rel_save_path.clone();
+        let write_res = tokio::task::spawn_blocking(move || {
+            if session_cancel.load(Ordering::Acquire) {
+                return Err(StorageError::Io("session cancelled".to_string()));
+            }
+            storage.write_file(&save_rel, &bytes)
+        })
         .await
-        {
-            Ok(bytes) => (bytes, None, None),
-            Err(DownloadFailure::Cancelled) => return None,
-            Err(DownloadFailure::Error(err)) => return Some((Err(err), None)),
-        }
-    };
+        .map_err(|err| format!("save attachment task failed: {err}"))
+        .and_then(|res| res.map_err(|err| err.to_string()));
+        return match write_res {
+            Ok(()) => Some((
+                Ok(DownloadedAttachment {
+                    local_path: Some(rel_save_path),
+                }),
+                cache_total,
+            )),
+            Err(err) => Some((Err(err), cache_total)),
+        };
+    }
 
+    let bytes = match download_attachment_cancellable(
+        &req.http,
+        req.attachment_id,
+        req.session_epoch,
+        &mut req.epoch_rx,
+    )
+    .await
+    {
+        Ok(bytes) => bytes,
+        Err(DownloadFailure::Cancelled) => return None,
+        Err(DownloadFailure::Error(err)) => return Some((Err(err), None)),
+    };
     if *req.epoch_rx.borrow() != req.session_epoch {
         return None;
     }
-    match AttachmentCache::decode_image_background(bytes, req.max_dim, req.max_bytes).await {
-        Ok(decoded) => Some((
+    let storage = Arc::clone(&req.storage);
+    let session_cancel = Arc::clone(&req.session_cancel);
+    let save_rel = rel_save_path.clone();
+    let write_res = tokio::task::spawn_blocking(move || {
+        if session_cancel.load(Ordering::Acquire) {
+            return Err(StorageError::Io("session cancelled".to_string()));
+        }
+        storage.write_file(&save_rel, &bytes)
+    })
+    .await
+    .map_err(|err| format!("save attachment task failed: {err}"))
+    .and_then(|res| res.map_err(|err| err.to_string()));
+    match write_res {
+        Ok(()) => Some((
             Ok(DownloadedAttachment {
-                local_path: stored,
-                decoded: Some(decoded),
+                local_path: Some(rel_save_path),
             }),
-            cache_total,
+            None,
         )),
-        Err(err) => Some((Err(err.to_string()), cache_total)),
+        Err(err) => Some((Err(err), None)),
     }
 }
 
@@ -6699,5 +7040,272 @@ mod tests {
             Some("back")
         );
         assert!(media.camera_calls().is_empty());
+    }
+
+    #[test]
+    fn is_media_worker_crash_reason_matches_exit_status_suffixes_and_rejects_normal_leave() {
+        assert!(is_media_worker_crash_reason("worker_exited"));
+        assert!(is_media_worker_crash_reason(
+            "worker_exited:signal=11(SIGSEGV)"
+        ));
+        assert!(is_media_worker_crash_reason("worker_exited:code=1"));
+        assert!(is_media_worker_crash_reason("worker_crashed"));
+        assert!(!is_media_worker_crash_reason("user_left"));
+        assert!(!is_media_worker_crash_reason("normal_disconnect"));
+    }
+
+    #[test]
+    fn read_media_worker_log_tail_reads_truncates_and_handles_missing_file() {
+        assert_eq!(read_media_worker_log_tail(None), None);
+
+        let dir = std::env::temp_dir().join(format!("rudis-worker-log-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp log dir");
+        let desktop_log = dir.join("rudis-desktop.log");
+        let worker_log = dir.join(MEDIA_WORKER_LOG_FILENAME);
+
+        // Missing worker log returns None gracefully.
+        assert_eq!(read_media_worker_log_tail(Some(&desktop_log)), None);
+        assert_eq!(
+            build_media_worker_crash_extra_context(
+                "worker_exited:signal=11(SIGSEGV)",
+                Some(&desktop_log)
+            ),
+            "worker_reason: worker_exited:signal=11(SIGSEGV)"
+        );
+
+        // Existing small worker log is returned and embedded in extra_context.
+        std::fs::write(&worker_log, "line1: started\nline2: crash near audio\n")
+            .expect("write small worker log");
+        let small_tail =
+            read_media_worker_log_tail(Some(&desktop_log)).expect("expected small worker tail");
+        assert!(small_tail.contains("line1: started"));
+        assert!(small_tail.contains("line2: crash near audio"));
+        let extra = build_media_worker_crash_extra_context(
+            "worker_exited:signal=11(SIGSEGV)",
+            Some(&desktop_log),
+        );
+        assert!(extra.contains("worker_reason: worker_exited:signal=11(SIGSEGV)"));
+        assert!(extra.contains("--- rudis-media-worker.log (tail) ---"));
+        assert!(extra.contains("line2: crash near audio"));
+
+        // Oversized worker log (> 12 KiB) is truncated from the head, preserving the tail.
+        let mut big = String::new();
+        for idx in 0..400 {
+            big.push_str(&format!(
+                "worker-entry-{idx:04}: payload-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n"
+            ));
+        }
+        assert!(big.len() > MEDIA_WORKER_CRASH_LOG_BYTES);
+        std::fs::write(&worker_log, &big).expect("write oversized worker log");
+
+        let big_tail =
+            read_media_worker_log_tail(Some(&desktop_log)).expect("expected truncated worker tail");
+        assert!(big_tail.len() <= MEDIA_WORKER_CRASH_LOG_BYTES);
+        assert!(big_tail.contains("worker-entry-0399"));
+        assert!(!big_tail.contains("worker-entry-0000"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn token_refresh_outcome_ignores_stale_session_epoch_and_drains_on_session_change() {
+        use rudis_proto::{UserDto, UserKind};
+
+        let (mut worker, _snapshot_rx) = make_test_worker();
+        let http = HttpClient::new("http://127.0.0.1:1").expect("build http client");
+        worker.http = Some(http);
+
+        // Session A active at epoch 1.
+        worker.bump_session_epoch();
+        let epoch_a = worker.session_epoch;
+        let user_a = Uuid::new_v4();
+        let session_a = Uuid::new_v4();
+        worker.state.on_authenticated(
+            "http://127.0.0.1:1".to_string(),
+            AuthResponse {
+                user: UserDto {
+                    id: user_a,
+                    username: Some("alice".to_string()),
+                    display_name: "Alice".to_string(),
+                    kind: UserKind::Registered,
+                    is_admin: false,
+                    disabled_at: None,
+                    created_at: Utc::now(),
+                    last_seen_at: None,
+                    avatar_hash: None,
+                },
+                tokens: AuthTokensDto {
+                    access_token: "access-a".to_string(),
+                    refresh_token: "refresh-a".to_string(),
+                    expires_in_secs: 900,
+                    session_id: session_a,
+                },
+            },
+            worker.secret_store.as_ref(),
+            Arc::clone(&worker.storage),
+        );
+
+        // Queue a pending refresh from session A before switching sessions.
+        let stale_session_a_rotated = Uuid::new_v4();
+        worker
+            .token_refresh_tx
+            .send(TokenRefreshOutcome {
+                session_epoch: epoch_a,
+                tokens: SessionTokens {
+                    access_token: "access-a-rotated".to_string(),
+                    refresh_token: "refresh-a-rotated".to_string(),
+                    session_id: stale_session_a_rotated,
+                    expires_in_secs: 900,
+                },
+            })
+            .expect("queue stale token refresh");
+
+        // Switch to session B: bump_session_epoch must advance epoch and drain queued refreshes.
+        worker.bump_session_epoch();
+        let epoch_b = worker.session_epoch;
+        assert!(epoch_b > epoch_a);
+        assert!(
+            worker.token_refresh_rx.try_recv().is_err(),
+            "bump_session_epoch must drain stale token_refresh_rx items"
+        );
+
+        let user_b = Uuid::new_v4();
+        let session_b = Uuid::new_v4();
+        worker.state.on_authenticated(
+            "http://127.0.0.1:1".to_string(),
+            AuthResponse {
+                user: UserDto {
+                    id: user_b,
+                    username: Some("bob".to_string()),
+                    display_name: "Bob".to_string(),
+                    kind: UserKind::Registered,
+                    is_admin: false,
+                    disabled_at: None,
+                    created_at: Utc::now(),
+                    last_seen_at: None,
+                    avatar_hash: None,
+                },
+                tokens: AuthTokensDto {
+                    access_token: "access-b".to_string(),
+                    refresh_token: "refresh-b".to_string(),
+                    expires_in_secs: 900,
+                    session_id: session_b,
+                },
+            },
+            worker.secret_store.as_ref(),
+            Arc::clone(&worker.storage),
+        );
+
+        // Late in-flight refresh from session A arrives after session B is active: must be ignored.
+        worker.handle_token_refresh_outcome(TokenRefreshOutcome {
+            session_epoch: epoch_a,
+            tokens: SessionTokens {
+                access_token: "access-a-late".to_string(),
+                refresh_token: "refresh-a-late".to_string(),
+                session_id: stale_session_a_rotated,
+                expires_in_secs: 900,
+            },
+        });
+        assert_eq!(worker.state.session_id, Some(session_b));
+        let stored_after_stale = AppState::load_stored_session(worker.secret_store.as_ref())
+            .expect("session B stored secret");
+        assert_eq!(stored_after_stale.user_id, user_b);
+        assert_eq!(stored_after_stale.session_id, session_b);
+        assert_eq!(stored_after_stale.refresh_token, "refresh-b");
+
+        // Fresh refresh matching current session B epoch must be applied.
+        let session_b_rotated = Uuid::new_v4();
+        worker.handle_token_refresh_outcome(TokenRefreshOutcome {
+            session_epoch: epoch_b,
+            tokens: SessionTokens {
+                access_token: "access-b-rotated".to_string(),
+                refresh_token: "refresh-b-rotated".to_string(),
+                session_id: session_b_rotated,
+                expires_in_secs: 900,
+            },
+        });
+        assert_eq!(worker.state.session_id, Some(session_b_rotated));
+        let stored_after_fresh = AppState::load_stored_session(worker.secret_store.as_ref())
+            .expect("rotated session B stored secret");
+        assert_eq!(stored_after_fresh.user_id, user_b);
+        assert_eq!(stored_after_fresh.session_id, session_b_rotated);
+        assert_eq!(stored_after_fresh.refresh_token, "refresh-b-rotated");
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_pending_token_refreshes_for_current_epoch_and_ignores_stale() {
+        use rudis_proto::{UserDto, UserKind};
+
+        let (mut worker, _snapshot_rx) = make_test_worker();
+        let user_id = Uuid::new_v4();
+        let initial_session_id = Uuid::new_v4();
+        let stale_epoch = worker.session_epoch;
+        worker.bump_session_epoch();
+        let current_epoch = worker.session_epoch;
+
+        let http = HttpClient::new("http://127.0.0.1:1").expect("http client");
+        worker.http = Some(http);
+        worker.state.on_authenticated(
+            "http://127.0.0.1:1".to_string(),
+            AuthResponse {
+                user: UserDto {
+                    id: user_id,
+                    username: Some("alice".to_string()),
+                    display_name: "Alice".to_string(),
+                    kind: UserKind::Registered,
+                    is_admin: false,
+                    disabled_at: None,
+                    created_at: Utc::now(),
+                    last_seen_at: None,
+                    avatar_hash: None,
+                },
+                tokens: AuthTokensDto {
+                    access_token: "access-1".to_string(),
+                    refresh_token: "refresh-1".to_string(),
+                    expires_in_secs: 900,
+                    session_id: initial_session_id,
+                },
+            },
+            worker.secret_store.as_ref(),
+            Arc::clone(&worker.storage),
+        );
+
+        let stale_session_id = Uuid::new_v4();
+        let rotated_session_id = Uuid::new_v4();
+        worker
+            .token_refresh_tx
+            .send(TokenRefreshOutcome {
+                session_epoch: stale_epoch,
+                tokens: SessionTokens {
+                    access_token: "access-stale".to_string(),
+                    refresh_token: "refresh-stale".to_string(),
+                    session_id: stale_session_id,
+                    expires_in_secs: 900,
+                },
+            })
+            .expect("queue stale refresh");
+        worker
+            .token_refresh_tx
+            .send(TokenRefreshOutcome {
+                session_epoch: current_epoch,
+                tokens: SessionTokens {
+                    access_token: "access-rotated".to_string(),
+                    refresh_token: "refresh-rotated".to_string(),
+                    session_id: rotated_session_id,
+                    expires_in_secs: 900,
+                },
+            })
+            .expect("queue current refresh");
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(true);
+        drop(shutdown_tx);
+        worker.run(shutdown_rx).await;
+
+        assert_eq!(worker.state.session_id, Some(rotated_session_id));
+        let stored = AppState::load_stored_session(worker.secret_store.as_ref())
+            .expect("rotated session must be persisted on shutdown");
+        assert_eq!(stored.user_id, user_id);
+        assert_eq!(stored.session_id, rotated_session_id);
+        assert_eq!(stored.refresh_token, "refresh-rotated");
     }
 }

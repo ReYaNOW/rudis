@@ -3,7 +3,7 @@
 //! Pure capability selection helpers are compiled on all platforms so unit tests run
 //! everywhere; the live D-Bus/PipeWire backend is gated behind `#[cfg(target_os = "linux")]`.
 
-use rudis_core::traits::ScreenSourceKind;
+use rudis_core::traits::{ScreenFrameRate, ScreenSourceKind};
 
 /// Cursor modes advertised by `org.freedesktop.portal.ScreenCast.AvailableCursorModes`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -45,6 +45,15 @@ pub const fn select_wayland_cursor_mode(
         Some(WaylandCursorMode::Hidden)
     } else {
         None
+    }
+}
+
+/// PipeWire `SPA_FORMAT_VIDEO_framerate` fraction `(num, denom)` for the requested frame rate.
+#[must_use]
+pub const fn wayland_framerate_for(fps: ScreenFrameRate) -> (u32, u32) {
+    match fps {
+        ScreenFrameRate::Fps30 => (30, 1),
+        ScreenFrameRate::Fps60 => (60, 1),
     }
 }
 
@@ -147,6 +156,7 @@ mod imp {
     use super::{
         WaylandCursorCapabilities, WaylandCursorMode, WaylandSourceCapabilities,
         select_wayland_cursor_mode, select_wayland_source_types, validate_memfd_slice_range,
+        wayland_framerate_for,
     };
     use crate::screen_capture::{
         CapturedVideoFrame, LinuxScreenAudio, PORTAL_CANCELLED_ERR, ScreenAudioPacket,
@@ -155,6 +165,18 @@ mod imp {
 
     /// Stable synthetic-like source ID representing the interactive Wayland portal picker.
     pub const WAYLAND_PORTAL_SOURCE_ID: &str = "wayland:portal";
+
+    /// Upper bound for non-interactive D-Bus setup calls before the user-facing `Start` picker.
+    const PORTAL_DBUS_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// Build a fresh per-session D-Bus connection and ScreenCast proxy.
+    ///
+    /// Avoids `Screencast::new()`, which caches a process-global `zbus::Connection` bound to the
+    /// first ephemeral `current_thread` Tokio runtime and hangs on subsequent screen-share starts.
+    pub(super) async fn connect_screencast_proxy() -> Result<Screencast, ashpd::Error> {
+        let connection = ashpd::zbus::Connection::session().await?;
+        Screencast::with_connection(connection).await
+    }
 
     /// Enumerate Wayland screen-share sources (portal picker entry).
     pub fn list_video_sources() -> Result<Vec<ScreenSourceInfo>, MediaEngineError> {
@@ -179,16 +201,18 @@ mod imp {
         closed_reason: Option<String>,
     }
 
-    struct SharedVideoState {
+    pub(super) struct SharedVideoState {
         slot: Mutex<VideoSlot>,
         cond: Condvar,
         max_w: AtomicU32,
         max_h: AtomicU32,
+        target_fps: AtomicU32,
         stopped: AtomicBool,
     }
 
     impl SharedVideoState {
-        fn new(max_w: u32, max_h: u32) -> Self {
+        pub(super) fn new(max_w: u32, max_h: u32, fps: ScreenFrameRate) -> Self {
+            let (fps_num, _) = wayland_framerate_for(fps);
             Self {
                 slot: Mutex::new(VideoSlot {
                     latest: None,
@@ -197,8 +221,20 @@ mod imp {
                 cond: Condvar::new(),
                 max_w: AtomicU32::new(max_w),
                 max_h: AtomicU32::new(max_h),
+                target_fps: AtomicU32::new(fps_num),
                 stopped: AtomicBool::new(false),
             }
+        }
+
+        pub(super) fn set_video_params(&self, max_w: u32, max_h: u32, fps: ScreenFrameRate) {
+            let (fps_num, _) = wayland_framerate_for(fps);
+            self.max_w.store(max_w, Ordering::Release);
+            self.max_h.store(max_h, Ordering::Release);
+            self.target_fps.store(fps_num, Ordering::Release);
+        }
+
+        pub(super) fn target_fps(&self) -> u32 {
+            self.target_fps.load(Ordering::Acquire)
         }
 
         fn push_frame(&self, frame: CapturedVideoFrame) {
@@ -291,43 +327,111 @@ mod imp {
                 };
 
                 rt.block_on(async move {
-                    let proxy = match Screencast::new().await {
-                        Ok(p) => p,
-                        Err(err) => {
+                    let proxy = match tokio::time::timeout(
+                        PORTAL_DBUS_TIMEOUT,
+                        connect_screencast_proxy(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(p)) => p,
+                        Ok(Err(err)) => {
+                            tracing::warn!(error = %err, "Wayland ScreenCast portal unavailable");
                             let _ = init_tx.send(Err(MediaEngineError::Unavailable(format!(
                                 "Wayland ScreenCast portal unavailable: {err}"
                             ))));
+                            return;
+                        }
+                        Err(_) => {
+                            tracing::warn!(
+                                timeout_secs = PORTAL_DBUS_TIMEOUT.as_secs(),
+                                "Wayland ScreenCast portal connection timed out"
+                            );
+                            let _ = init_tx.send(Err(MediaEngineError::Unavailable(
+                                "Wayland ScreenCast portal connection timed out".to_string(),
+                            )));
                             return;
                         }
                     };
 
                     // Query supported source types and cursor modes BEFORE select_sources so we
                     // never pass unsupported flags that cause the portal to close the session.
-                    let avail_sources = match proxy.available_source_types().await {
-                        Ok(flags) => map_source_caps(flags),
-                        Err(_) => WaylandSourceCapabilities {
+                    let avail_sources = match tokio::time::timeout(
+                        PORTAL_DBUS_TIMEOUT,
+                        proxy.available_source_types(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(flags)) => map_source_caps(flags),
+                        Ok(Err(_)) => WaylandSourceCapabilities {
                             monitor: true,
                             window: true,
                             virtual_display: false,
                         },
+                        Err(_) => {
+                            tracing::warn!(
+                                timeout_secs = PORTAL_DBUS_TIMEOUT.as_secs(),
+                                "Wayland ScreenCast AvailableSourceTypes timed out"
+                            );
+                            WaylandSourceCapabilities {
+                                monitor: true,
+                                window: true,
+                                virtual_display: false,
+                            }
+                        }
                     };
-                    let avail_cursors = match proxy.available_cursor_modes().await {
-                        Ok(flags) => map_cursor_caps(flags),
-                        Err(_) => WaylandCursorCapabilities::default(),
+                    let avail_cursors = match tokio::time::timeout(
+                        PORTAL_DBUS_TIMEOUT,
+                        proxy.available_cursor_modes(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(flags)) => map_cursor_caps(flags),
+                        Ok(Err(_)) => WaylandCursorCapabilities::default(),
+                        Err(_) => {
+                            tracing::warn!(
+                                timeout_secs = PORTAL_DBUS_TIMEOUT.as_secs(),
+                                "Wayland ScreenCast AvailableCursorModes timed out"
+                            );
+                            WaylandCursorCapabilities::default()
+                        }
                     };
 
-                    let session = match proxy.create_session(CreateSessionOptions::default()).await
+                    let session = match tokio::time::timeout(
+                        PORTAL_DBUS_TIMEOUT,
+                        proxy.create_session(CreateSessionOptions::default()),
+                    )
+                    .await
                     {
-                        Ok(s) => s,
-                        Err(err) => {
+                        Ok(Ok(s)) => s,
+                        Ok(Err(err)) => {
+                            tracing::warn!(error = %err, "Wayland ScreenCast CreateSession failed");
                             let _ = init_tx.send(Err(MediaEngineError::OperationFailed(format!(
                                 "ScreenCast CreateSession failed: {err}"
                             ))));
                             return;
                         }
+                        Err(_) => {
+                            tracing::warn!(
+                                timeout_secs = PORTAL_DBUS_TIMEOUT.as_secs(),
+                                "Wayland ScreenCast CreateSession timed out"
+                            );
+                            let _ = init_tx.send(Err(MediaEngineError::OperationFailed(
+                                "ScreenCast CreateSession timed out".to_string(),
+                            )));
+                            return;
+                        }
                     };
+                    tracing::info!(
+                        ?avail_sources,
+                        ?avail_cursors,
+                        "Wayland ScreenCast portal session created"
+                    );
 
-                    let closed_stream = session.receive_closed().await.ok();
+                    let closed_stream =
+                        tokio::time::timeout(PORTAL_DBUS_TIMEOUT, session.receive_closed())
+                            .await
+                            .ok()
+                            .and_then(Result::ok);
 
                     let mut select_opts = SelectSourcesOptions::default()
                         .set_multiple(false)
@@ -341,19 +445,45 @@ mod imp {
                         select_opts = select_opts.set_cursor_mode(map_cursor_mode(cursor_mode));
                     }
 
-                    let select_res = match proxy.select_sources(&session, select_opts).await {
-                        Ok(req) => req.response(),
-                        Err(err) => Err(err),
+                    let select_res = match tokio::time::timeout(
+                        PORTAL_DBUS_TIMEOUT,
+                        proxy.select_sources(&session, select_opts),
+                    )
+                    .await
+                    {
+                        Ok(Ok(req)) => req.response(),
+                        Ok(Err(err)) => Err(err),
+                        Err(_) => {
+                            let _ =
+                                tokio::time::timeout(Duration::from_secs(2), session.close()).await;
+                            tracing::warn!(
+                                timeout_secs = PORTAL_DBUS_TIMEOUT.as_secs(),
+                                "Wayland ScreenCast SelectSources timed out"
+                            );
+                            let _ = init_tx.send(Err(MediaEngineError::OperationFailed(
+                                "ScreenCast SelectSources timed out".to_string(),
+                            )));
+                            return;
+                        }
                     };
                     if let Err(err) = select_res {
                         let _ = session.close().await;
                         let mapped = match err {
                             ashpd::Error::Response(ResponseError::Cancelled) => {
+                                tracing::info!(
+                                    "Wayland ScreenCast SelectSources cancelled by user"
+                                );
                                 MediaEngineError::OperationFailed(PORTAL_CANCELLED_ERR.to_string())
                             }
-                            other => MediaEngineError::OperationFailed(format!(
-                                "ScreenCast SelectSources failed: {other}"
-                            )),
+                            other => {
+                                tracing::warn!(
+                                    error = %other,
+                                    "Wayland ScreenCast SelectSources failed"
+                                );
+                                MediaEngineError::OperationFailed(format!(
+                                    "ScreenCast SelectSources failed: {other}"
+                                ))
+                            }
                         };
                         let _ = init_tx.send(Err(mapped));
                         return;
@@ -369,6 +499,7 @@ mod imp {
                     let streams = match start_res {
                         Ok(s) => s,
                         Err(ashpd::Error::Response(ResponseError::Cancelled)) => {
+                            tracing::info!("Wayland ScreenCast Start cancelled by user");
                             let _ = session.close().await;
                             let _ = init_tx.send(Err(MediaEngineError::OperationFailed(
                                 PORTAL_CANCELLED_ERR.to_string(),
@@ -376,6 +507,7 @@ mod imp {
                             return;
                         }
                         Err(err) => {
+                            tracing::warn!(error = %err, "Wayland ScreenCast Start failed");
                             let _ = session.close().await;
                             let _ = init_tx.send(Err(MediaEngineError::OperationFailed(format!(
                                 "ScreenCast Start failed: {err}"
@@ -385,6 +517,7 @@ mod imp {
                     };
 
                     let Some(first_stream) = streams.streams().first() else {
+                        tracing::warn!("Wayland ScreenCast portal returned no PipeWire streams");
                         let _ = session.close().await;
                         let _ = init_tx.send(Err(MediaEngineError::OperationFailed(
                             "ScreenCast portal returned no PipeWire streams".to_string(),
@@ -400,6 +533,7 @@ mod imp {
                     {
                         Ok(fd) => fd,
                         Err(err) => {
+                            tracing::warn!(error = %err, "Wayland OpenPipeWireRemote failed");
                             let _ = session.close().await;
                             let _ = init_tx.send(Err(MediaEngineError::OperationFailed(format!(
                                 "OpenPipeWireRemote failed: {err}"
@@ -407,6 +541,11 @@ mod imp {
                             return;
                         }
                     };
+                    tracing::info!(
+                        node_id,
+                        pipewire_serial = ?pipewire_serial,
+                        "Wayland ScreenCast portal opened PipeWire remote"
+                    );
 
                     let (close_tx, close_rx) = oneshot::channel::<()>();
                     if init_tx
@@ -423,6 +562,7 @@ mod imp {
                         tokio::select! {
                             _ = close_rx => {}
                             _ = closed_stream.next() => {
+                                tracing::info!("Wayland ScreenCast portal session closed by compositor");
                                 video_state.mark_closed("Демонстрация экрана остановлена порталом".to_string());
                                 if let Ok(guard) = pw_quit_tx.lock()
                                     && let Some(tx) = guard.as_ref()
@@ -459,7 +599,8 @@ mod imp {
         })
     }
 
-    fn build_enum_format_pod() -> Option<Vec<u8>> {
+    fn build_enum_format_pod(fps: ScreenFrameRate) -> Option<Vec<u8>> {
+        let (fps_num, fps_denom) = wayland_framerate_for(fps);
         let obj = Object {
             type_: spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
             id: ParamType::EnumFormat.as_raw(),
@@ -517,9 +658,15 @@ mod imp {
                     value: Value::Choice(ChoiceValue::Fraction(Choice(
                         ChoiceFlags::empty(),
                         ChoiceEnum::Range {
-                            default: Fraction { num: 30, denom: 1 },
+                            default: Fraction {
+                                num: fps_num,
+                                denom: fps_denom,
+                            },
                             min: Fraction { num: 0, denom: 1 },
-                            max: Fraction { num: 60, denom: 1 },
+                            max: Fraction {
+                                num: fps_num.max(60),
+                                denom: fps_denom,
+                            },
                         },
                     ))),
                 },
@@ -630,6 +777,7 @@ mod imp {
         pw_fd: OwnedFd,
         node_id: u32,
         pipewire_serial: Option<u64>,
+        initial_fps: ScreenFrameRate,
         video_state: Arc<SharedVideoState>,
         pw_quit_tx_slot: Arc<Mutex<Option<pw::channel::Sender<PwCommand>>>>,
     ) -> Result<JoinHandle<()>, MediaEngineError> {
@@ -638,11 +786,17 @@ mod imp {
         let handle = thread::Builder::new()
             .name("rudis-wayland-pipewire".to_string())
             .spawn(move || {
+                tracing::info!(
+                    node_id,
+                    pipewire_serial = ?pipewire_serial,
+                    "initializing PipeWire capture thread"
+                );
                 pw::init();
 
                 let mainloop = match pw::main_loop::MainLoopBox::new(None) {
                     Ok(ml) => ml,
                     Err(err) => {
+                        tracing::warn!(error = %err, "PipeWire MainLoopBox::new failed");
                         let _ = ready_tx.send(Err(MediaEngineError::OperationFailed(format!(
                             "PipeWire MainLoopBox::new failed: {err}"
                         ))));
@@ -652,6 +806,7 @@ mod imp {
                 let context = match pw::context::ContextBox::new(mainloop.loop_(), None) {
                     Ok(ctx) => ctx,
                     Err(err) => {
+                        tracing::warn!(error = %err, "PipeWire ContextBox::new failed");
                         let _ = ready_tx.send(Err(MediaEngineError::OperationFailed(format!(
                             "PipeWire ContextBox::new failed: {err}"
                         ))));
@@ -661,6 +816,7 @@ mod imp {
                 let core = match context.connect_fd(pw_fd, None) {
                     Ok(core) => core,
                     Err(err) => {
+                        tracing::warn!(error = %err, "PipeWire Context::connect_fd failed");
                         let _ = ready_tx.send(Err(MediaEngineError::OperationFailed(format!(
                             "PipeWire Context::connect_fd failed: {err}"
                         ))));
@@ -682,6 +838,7 @@ mod imp {
                 {
                     Ok(s) => s,
                     Err(err) => {
+                        tracing::warn!(error = %err, "PipeWire StreamBox::new failed");
                         let _ = ready_tx.send(Err(MediaEngineError::OperationFailed(format!(
                             "PipeWire StreamBox::new failed: {err}"
                         ))));
@@ -724,7 +881,11 @@ mod imp {
                     .add_local_listener_with_user_data(process_state)
                     .state_changed(move |_stream, _data, old, new| {
                         match new {
+                            pw::stream::StreamState::Streaming => {
+                                tracing::info!("PipeWire screen capture stream is streaming");
+                            }
                             pw::stream::StreamState::Error(msg) => {
+                                tracing::warn!(error = %msg, "PipeWire stream entered error state");
                                 vs_state.mark_closed(format!("PipeWire stream error: {msg}"));
                                 // SAFETY: `ml_ptr_state` is alive on this thread.
                                 unsafe {
@@ -738,6 +899,7 @@ mod imp {
                                         | pw::stream::StreamState::Paused
                                 ) =>
                             {
+                                tracing::info!(?old, "PipeWire screen capture stream disconnected");
                                 vs_state
                                     .mark_closed("Поток демонстрации экрана закрыт".to_string());
                                 // SAFETY: `ml_ptr_state` is alive on this thread.
@@ -892,7 +1054,7 @@ mod imp {
                     })
                     .register();
 
-                let Some(fmt_bytes) = build_enum_format_pod() else {
+                let Some(fmt_bytes) = build_enum_format_pod(initial_fps) else {
                     let _ = ready_tx.send(Err(MediaEngineError::OperationFailed(
                         "failed to serialize PipeWire EnumFormat pod".to_string(),
                     )));
@@ -917,12 +1079,19 @@ mod imp {
                     pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
                     &mut params,
                 ) {
+                    tracing::warn!(error = %err, "PipeWire stream.connect failed");
                     let _ = ready_tx.send(Err(MediaEngineError::OperationFailed(format!(
                         "PipeWire stream.connect failed: {err}"
                     ))));
                     return;
                 }
 
+                tracing::info!(
+                    node_id,
+                    pipewire_serial = ?pipewire_serial,
+                    target_fps = video_state.target_fps(),
+                    "PipeWire screen capture stream connected"
+                );
                 let _ = ready_tx.send(Ok(()));
                 if !video_state.stopped.load(Ordering::Acquire) {
                     mainloop.run();
@@ -962,8 +1131,13 @@ mod imp {
                     config.source_id
                 )));
             }
+            tracing::info!(
+                source_kind = ?config.source_kind,
+                resolution = ?config.resolution,
+                "opening Wayland screen capture session"
+            );
             let (max_w, max_h) = target_bounding_box(config.resolution);
-            let video_state = Arc::new(SharedVideoState::new(max_w, max_h));
+            let video_state = Arc::new(SharedVideoState::new(max_w, max_h, config.fps));
             let pw_quit_tx = Arc::new(Mutex::new(None));
 
             let portal = start_portal_session(
@@ -976,11 +1150,13 @@ mod imp {
                 portal.pw_fd,
                 portal.node_id,
                 portal.pipewire_serial,
+                config.fps,
                 Arc::clone(&video_state),
                 Arc::clone(&pw_quit_tx),
             ) {
                 Ok(h) => h,
                 Err(err) => {
+                    tracing::warn!(error = %err, "Wayland PipeWire thread failed to start");
                     let _ = portal.close_tx.send(());
                     let _ = portal.portal_thread.join();
                     return Err(err);
@@ -1060,12 +1236,11 @@ mod imp {
         fn update_video_params(
             &mut self,
             resolution: ScreenResolution,
-            _fps: ScreenFrameRate,
+            fps: ScreenFrameRate,
             _content_type: ScreenContentType,
         ) -> Result<(), MediaEngineError> {
             let (max_w, max_h) = target_bounding_box(resolution);
-            self.video_state.max_w.store(max_w, Ordering::Release);
-            self.video_state.max_h.store(max_h, Ordering::Release);
+            self.video_state.set_video_params(max_w, max_h, fps);
             Ok(())
         }
 
@@ -1147,6 +1322,23 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn shared_video_state_updates_target_fps() {
+        use rudis_core::traits::ScreenFrameRate;
+
+        use super::imp::SharedVideoState;
+
+        let state = SharedVideoState::new(1280, 720, ScreenFrameRate::Fps30);
+        assert_eq!(state.target_fps(), 30);
+
+        state.set_video_params(1920, 1080, ScreenFrameRate::Fps60);
+        assert_eq!(state.target_fps(), 60);
+
+        state.set_video_params(1280, 720, ScreenFrameRate::Fps30);
+        assert_eq!(state.target_fps(), 30);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn wayland_list_video_sources_returns_portal_without_dbus() {
         use rudis_core::traits::ScreenSourceKind;
 
@@ -1209,6 +1401,71 @@ mod tests {
                     panic!("expected Unavailable without D-Bus session bus, got Err({other:?})")
                 }
             }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_connect_screencast_proxy_survives_consecutive_runtimes() {
+        use std::time::{Duration, Instant};
+
+        let has_dbus_env =
+            std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty());
+        let has_runtime_bus = std::env::var_os("XDG_RUNTIME_DIR")
+            .is_some_and(|dir| std::path::PathBuf::from(dir).join("bus").exists());
+        let has_session_bus = has_dbus_env || has_runtime_bus;
+
+        let run_once = |run_idx: u8| -> (bool, Duration) {
+            let started = Instant::now();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("failed to build current_thread runtime");
+
+            let connected = rt.block_on(async move {
+                let proxy_res = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    super::imp::connect_screencast_proxy(),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("connect_screencast_proxy timed out on run {run_idx}"));
+
+                match proxy_res {
+                    Ok(proxy) => {
+                        let _avail = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            proxy.available_source_types(),
+                        )
+                        .await
+                        .unwrap_or_else(|_| {
+                            panic!("available_source_types timed out on run {run_idx}")
+                        });
+                        true
+                    }
+                    Err(_) => false,
+                }
+            });
+
+            drop(rt);
+            (connected, started.elapsed())
+        };
+
+        let (ok1, elapsed1) = run_once(1);
+        let (ok2, elapsed2) = run_once(2);
+
+        if has_session_bus {
+            // Both runs must finish cleanly without hanging; they should also agree on whether
+            // the ScreenCast portal is available on this host.
+            assert_eq!(
+                ok1, ok2,
+                "consecutive ScreenCast portal runs disagreed: run1={ok1} ({elapsed1:?}), run2={ok2} ({elapsed2:?})"
+            );
+        } else {
+            assert!(!ok1 && !ok2, "expected Err without D-Bus session bus");
+            assert!(
+                elapsed1 < Duration::from_secs(2) && elapsed2 < Duration::from_secs(2),
+                "expected fast Err without D-Bus session bus, got run1={elapsed1:?}, run2={elapsed2:?}"
+            );
         }
     }
 }

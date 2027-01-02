@@ -52,6 +52,7 @@ impl GifEmojiPickerState {
         {
             draw_centered_message(list, ts, vp, err, palette::ERROR, s);
             self.sticker_scroll.set_bounds(vp.h, vp.h, s);
+            self.last_requested_sticker_page = None;
             return;
         }
         if snapshot.sticker_items.is_empty() {
@@ -86,11 +87,16 @@ impl GifEmojiPickerState {
             && !snapshot.sticker_loading_more
         {
             let row_step_dp = (card_h_px + gap_px) / s;
+            let trigger_threshold_dp = 2.0 * row_step_dp;
             let remaining_dp =
                 self.sticker_scroll.max_scroll_dp() - self.sticker_scroll.offset_dp(s);
-            if remaining_dp < 2.0 * row_step_dp
-                && self.last_requested_sticker_page != Some(snapshot.sticker_next_page)
-            {
+            if remaining_dp >= trigger_threshold_dp {
+                if snapshot.sticker_error.is_some()
+                    && self.last_requested_sticker_page == Some(snapshot.sticker_next_page)
+                {
+                    self.last_requested_sticker_page = None;
+                }
+            } else if self.last_requested_sticker_page != Some(snapshot.sticker_next_page) {
                 self.last_requested_sticker_page = Some(snapshot.sticker_next_page);
                 self.pending_commands.push(CoreCommand::LoadMoreStickers);
             }

@@ -444,3 +444,686 @@ impl ConfirmModalState {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+    use rudis_proto::{ChatMemberDto, UserDto, UserKind, UserSummaryDto};
+
+    use super::*;
+    use crate::Modifiers;
+
+    fn sample_user(id: Uuid, display_name: &str, is_admin: bool) -> UserDto {
+        UserDto {
+            id,
+            username: Some("user".to_string()),
+            display_name: display_name.to_string(),
+            kind: UserKind::Registered,
+            is_admin,
+            disabled_at: None,
+            created_at: Utc::now(),
+            last_seen_at: None,
+            avatar_hash: None,
+        }
+    }
+
+    fn sample_chat(id: Uuid, kind: ChatKind, my_role: Option<ChatMemberRole>) -> ChatSummaryView {
+        ChatSummaryView {
+            id,
+            kind,
+            title: "Team".to_string(),
+            raw_title: Some("Team".to_string()),
+            peer_user_id: None,
+            peer_online: false,
+            member_count: 2,
+            my_role,
+            last_msg_seq: 0,
+            last_read_seq: 0,
+            unread_count: 0,
+            muted_until: None,
+            last_message_preview: None,
+            last_message_at: None,
+            active_call_id: None,
+        }
+    }
+
+    fn sample_member(user_id: Uuid, display_name: &str, role: ChatMemberRole) -> ChatMemberDto {
+        ChatMemberDto {
+            user_id,
+            username: None,
+            display_name: display_name.to_string(),
+            kind: UserKind::Registered,
+            role,
+            online: true,
+            joined_at: Utc::now(),
+            last_seen_at: None,
+            avatar_hash: None,
+        }
+    }
+
+    fn sample_directory_user(id: Uuid, display_name: &str) -> UserSummaryDto {
+        UserSummaryDto {
+            id,
+            username: None,
+            display_name: display_name.to_string(),
+            kind: UserKind::Registered,
+            online: false,
+            last_seen_at: None,
+            avatar_hash: None,
+        }
+    }
+
+    fn sample_snapshot(
+        me_id: Uuid,
+        other_id: Uuid,
+        chat: ChatSummaryView,
+        is_admin: bool,
+    ) -> AppStateSnapshot {
+        let mut snapshot = AppStateSnapshot {
+            me: Some(sample_user(me_id, "Alice", is_admin)),
+            selected_chat_id: Some(chat.id),
+            chats: vec![chat.clone()],
+            ..AppStateSnapshot::default()
+        };
+        snapshot.chat_members.insert(
+            chat.id,
+            vec![
+                sample_member(me_id, "Alice", ChatMemberRole::Owner),
+                sample_member(other_id, "Bob", ChatMemberRole::Member),
+            ],
+        );
+        snapshot
+    }
+
+    fn rect_center(r: Rect) -> (f32, f32) {
+        (r.x + r.w * 0.5, r.y + r.h * 0.5)
+    }
+
+    fn key_down(key: KeyCode) -> UiInputEvent {
+        UiInputEvent::KeyDown {
+            key,
+            modifiers: Modifiers::default(),
+            physical_key: None,
+        }
+    }
+
+    fn mouse_btn(
+        button: MouseButtonKind,
+        state: ElementState,
+        x_dp: f32,
+        y_dp: f32,
+    ) -> UiInputEvent {
+        UiInputEvent::MouseButton {
+            button,
+            state,
+            x_dp,
+            y_dp,
+            modifiers: Modifiers::default(),
+        }
+    }
+
+    fn test_viewport() -> Viewport {
+        Viewport::new(1280, 720, 1.0)
+    }
+
+    fn open_kick_modal() -> (ConfirmModalState, AppStateSnapshot, Uuid, Uuid) {
+        let me_id = Uuid::new_v4();
+        let other_id = Uuid::new_v4();
+        let chat_id = Uuid::new_v4();
+        let chat = sample_chat(chat_id, ChatKind::Group, Some(ChatMemberRole::Owner));
+        let snapshot = sample_snapshot(me_id, other_id, chat.clone(), false);
+        let mut modal = ConfirmModalState::default();
+        modal.open_for_action(&snapshot, &chat, MemberRowAction::Kick(other_id));
+        (modal, snapshot, chat_id, other_id)
+    }
+
+    fn open_leave_modal() -> (ConfirmModalState, AppStateSnapshot, Uuid) {
+        let me_id = Uuid::new_v4();
+        let other_id = Uuid::new_v4();
+        let chat_id = Uuid::new_v4();
+        let chat = sample_chat(chat_id, ChatKind::Group, Some(ChatMemberRole::Member));
+        let snapshot = sample_snapshot(me_id, other_id, chat.clone(), false);
+        let mut modal = ConfirmModalState::default();
+        modal.open_for_action(&snapshot, &chat, MemberRowAction::Leave(me_id));
+        (modal, snapshot, chat_id)
+    }
+
+    #[test]
+    fn rbac_matrix_covers_all_chat_role_target_and_admin_combinations() {
+        let me_id = Uuid::new_v4();
+        let other_id = Uuid::new_v4();
+        let chat_id = Uuid::new_v4();
+        let vp = test_viewport();
+        let mut ts = TextSystem::without_fallback();
+
+        let kinds = [ChatKind::Dm, ChatKind::Group];
+        let roles = [
+            Some(ChatMemberRole::Owner),
+            Some(ChatMemberRole::Member),
+            None,
+        ];
+        let target_is_self_cases = [true, false];
+        let admin_cases = [false, true];
+
+        let mut total_cases = 0usize;
+        for kind in kinds {
+            for my_role in roles {
+                for target_is_self in target_is_self_cases {
+                    for is_admin in admin_cases {
+                        total_cases += 1;
+                        let target_id = if target_is_self { me_id } else { other_id };
+                        let chat = sample_chat(chat_id, kind, my_role);
+                        let snapshot = sample_snapshot(me_id, other_id, chat.clone(), is_admin);
+
+                        let expected_kick = kind == ChatKind::Group
+                            && my_role == Some(ChatMemberRole::Owner)
+                            && !target_is_self;
+                        let expected_leave =
+                            kind == ChatKind::Group && my_role.is_some() && target_is_self;
+
+                        assert_eq!(
+                            can_kick_member(&chat, me_id, target_id),
+                            expected_kick,
+                            "can_kick_member mismatch for kind={kind:?}, role={my_role:?}, self={target_is_self}, admin={is_admin}"
+                        );
+                        assert_eq!(
+                            can_leave_group(&chat, me_id, target_id),
+                            expected_leave,
+                            "can_leave_group mismatch for kind={kind:?}, role={my_role:?}, self={target_is_self}, admin={is_admin}"
+                        );
+
+                        // Kick modal open + Enter confirm must follow the same matrix,
+                        // and `is_admin` must never grant kick permission on its own.
+                        let mut kick_modal = ConfirmModalState::default();
+                        kick_modal.open_for_action(
+                            &snapshot,
+                            &chat,
+                            MemberRowAction::Kick(target_id),
+                        );
+                        assert_eq!(
+                            kick_modal.is_open(),
+                            expected_kick,
+                            "open_for_action(Kick) mismatch for kind={kind:?}, role={my_role:?}, self={target_is_self}, admin={is_admin}"
+                        );
+                        if expected_kick {
+                            let pending = kick_modal.pending().expect("pending kick");
+                            assert_eq!(pending.chat_id, chat_id);
+                            assert_eq!(pending.user_id, target_id);
+                            assert!(!pending.is_self_leave);
+
+                            let (consumed, actions) = kick_modal.handle_event(
+                                &key_down(KeyCode::Enter),
+                                &snapshot,
+                                &mut ts,
+                                vp,
+                            );
+                            assert!(consumed);
+                            assert_eq!(
+                                actions,
+                                vec![UiAction::Core(CoreCommand::KickMember {
+                                    chat_id,
+                                    user_id: target_id,
+                                })]
+                            );
+                            assert!(!kick_modal.is_open());
+                        }
+
+                        // Leave modal open + Enter confirm must follow the same matrix.
+                        let mut leave_modal = ConfirmModalState::default();
+                        leave_modal.open_for_action(
+                            &snapshot,
+                            &chat,
+                            MemberRowAction::Leave(target_id),
+                        );
+                        assert_eq!(
+                            leave_modal.is_open(),
+                            expected_leave,
+                            "open_for_action(Leave) mismatch for kind={kind:?}, role={my_role:?}, self={target_is_self}, admin={is_admin}"
+                        );
+                        if expected_leave {
+                            let pending = leave_modal.pending().expect("pending leave");
+                            assert_eq!(pending.chat_id, chat_id);
+                            assert_eq!(pending.user_id, target_id);
+                            assert!(pending.is_self_leave);
+
+                            let (consumed, actions) = leave_modal.handle_event(
+                                &key_down(KeyCode::Enter),
+                                &snapshot,
+                                &mut ts,
+                                vp,
+                            );
+                            assert!(consumed);
+                            assert_eq!(
+                                actions,
+                                vec![UiAction::Core(CoreCommand::LeaveChat { chat_id })]
+                            );
+                            assert!(!leave_modal.is_open());
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(total_cases, 24);
+    }
+
+    #[test]
+    fn open_for_action_ignores_missing_me() {
+        let chat_id = Uuid::new_v4();
+        let other_id = Uuid::new_v4();
+        let chat = sample_chat(chat_id, ChatKind::Group, Some(ChatMemberRole::Owner));
+        let snapshot = AppStateSnapshot {
+            me: None,
+            chats: vec![chat.clone()],
+            ..AppStateSnapshot::default()
+        };
+
+        let mut modal = ConfirmModalState::default();
+        modal.open_for_action(&snapshot, &chat, MemberRowAction::Kick(other_id));
+        assert!(!modal.is_open());
+        modal.open_for_action(&snapshot, &chat, MemberRowAction::Leave(other_id));
+        assert!(!modal.is_open());
+    }
+
+    #[test]
+    fn resolve_sender_name_follows_me_members_directory_fallback_order() {
+        let me_id = Uuid::new_v4();
+        let member_id = Uuid::new_v4();
+        let dir_id = Uuid::new_v4();
+        let unknown_id = Uuid::new_v4();
+        let chat_id = Uuid::new_v4();
+
+        let mut snapshot = AppStateSnapshot {
+            me: Some(sample_user(me_id, "Me Name", false)),
+            directory_users: vec![
+                sample_directory_user(me_id, "Dir Me"),
+                sample_directory_user(member_id, "Dir Member"),
+                sample_directory_user(dir_id, "Dir Only"),
+            ],
+            ..AppStateSnapshot::default()
+        };
+        snapshot.chat_members.insert(
+            chat_id,
+            vec![
+                sample_member(me_id, "Member Me", ChatMemberRole::Owner),
+                sample_member(member_id, "Chat Member", ChatMemberRole::Member),
+            ],
+        );
+
+        assert_eq!(resolve_sender_name(&snapshot, chat_id, me_id), "Me Name");
+        assert_eq!(
+            resolve_sender_name(&snapshot, chat_id, member_id),
+            "Chat Member"
+        );
+        assert_eq!(resolve_sender_name(&snapshot, chat_id, dir_id), "Dir Only");
+        assert_eq!(
+            resolve_sender_name(&snapshot, chat_id, unknown_id),
+            "Пользователь"
+        );
+    }
+
+    #[test]
+    fn closed_modal_does_not_consume_events_and_uses_default_cursor() {
+        let me_id = Uuid::new_v4();
+        let other_id = Uuid::new_v4();
+        let chat_id = Uuid::new_v4();
+        let chat = sample_chat(chat_id, ChatKind::Group, Some(ChatMemberRole::Owner));
+        let snapshot = sample_snapshot(me_id, other_id, chat, false);
+        let vp = test_viewport();
+        let mut ts = TextSystem::without_fallback();
+        let mut modal = ConfirmModalState::default();
+
+        assert!(!modal.is_open());
+        assert!(modal.pending().is_none());
+        assert_eq!(
+            modal.desired_cursor(Some((100.0, 100.0))),
+            UiCursor::Default
+        );
+
+        let events = [
+            key_down(KeyCode::Escape),
+            key_down(KeyCode::Enter),
+            UiInputEvent::MouseMove {
+                x_dp: 200.0,
+                y_dp: 200.0,
+            },
+            mouse_btn(MouseButtonKind::Left, ElementState::Pressed, 200.0, 200.0),
+            UiInputEvent::FocusChanged(false),
+        ];
+        for ev in &events {
+            let (consumed, actions) = modal.handle_event(ev, &snapshot, &mut ts, vp);
+            assert!(!consumed);
+            assert!(actions.is_empty());
+        }
+    }
+
+    #[test]
+    fn confirm_via_click_emits_kick_and_leave_and_closes_modal() {
+        let vp = test_viewport();
+        let mut ts = TextSystem::without_fallback();
+
+        // Kick flow via left click on confirm button.
+        let (mut kick_modal, kick_snap, kick_chat_id, other_id) = open_kick_modal();
+        let (consumed, actions) = kick_modal.handle_event(
+            &UiInputEvent::MouseMove {
+                x_dp: 0.0,
+                y_dp: 0.0,
+            },
+            &kick_snap,
+            &mut ts,
+            vp,
+        );
+        assert!(consumed);
+        assert!(actions.is_empty());
+
+        let layout = kick_modal.layout().clone();
+        assert!(layout.card_rect.w > 0.0 && layout.card_rect.h > 0.0);
+        assert!(layout.confirm_rect.w > 0.0 && layout.confirm_rect.h > 0.0);
+
+        let (cx, cy) = rect_center(layout.confirm_rect);
+        let (consumed, actions) = kick_modal.handle_event(
+            &mouse_btn(MouseButtonKind::Left, ElementState::Pressed, cx, cy),
+            &kick_snap,
+            &mut ts,
+            vp,
+        );
+        assert!(consumed);
+        assert_eq!(
+            actions,
+            vec![UiAction::Core(CoreCommand::KickMember {
+                chat_id: kick_chat_id,
+                user_id: other_id,
+            })]
+        );
+        assert!(!kick_modal.is_open());
+        assert_eq!(kick_modal.layout(), &ConfirmModalLayout::default());
+
+        // Self-leave flow via left click on confirm button.
+        let (mut leave_modal, leave_snap, leave_chat_id) = open_leave_modal();
+        leave_modal.handle_event(
+            &UiInputEvent::MouseMove {
+                x_dp: 0.0,
+                y_dp: 0.0,
+            },
+            &leave_snap,
+            &mut ts,
+            vp,
+        );
+        let (lx, ly) = rect_center(leave_modal.layout().confirm_rect);
+        let (consumed, actions) = leave_modal.handle_event(
+            &mouse_btn(MouseButtonKind::Left, ElementState::Pressed, lx, ly),
+            &leave_snap,
+            &mut ts,
+            vp,
+        );
+        assert!(consumed);
+        assert_eq!(
+            actions,
+            vec![UiAction::Core(CoreCommand::LeaveChat {
+                chat_id: leave_chat_id,
+            })]
+        );
+        assert!(!leave_modal.is_open());
+    }
+
+    #[test]
+    fn cancel_via_escape_cancel_button_close_button_and_backdrop_click() {
+        let vp = test_viewport();
+        let mut ts = TextSystem::without_fallback();
+
+        // 1. Escape key.
+        let (mut modal, snap, _, _) = open_kick_modal();
+        let (consumed, actions) =
+            modal.handle_event(&key_down(KeyCode::Escape), &snap, &mut ts, vp);
+        assert!(consumed);
+        assert!(actions.is_empty());
+        assert!(!modal.is_open());
+
+        // 2. Cancel button click.
+        let (mut modal, snap, _, _) = open_kick_modal();
+        modal.handle_event(
+            &UiInputEvent::MouseMove {
+                x_dp: 0.0,
+                y_dp: 0.0,
+            },
+            &snap,
+            &mut ts,
+            vp,
+        );
+        let (cx, cy) = rect_center(modal.layout().cancel_rect);
+        let (consumed, actions) = modal.handle_event(
+            &mouse_btn(MouseButtonKind::Left, ElementState::Pressed, cx, cy),
+            &snap,
+            &mut ts,
+            vp,
+        );
+        assert!(consumed);
+        assert!(actions.is_empty());
+        assert!(!modal.is_open());
+
+        // 3. Close (X) button click.
+        let (mut modal, snap, _, _) = open_kick_modal();
+        modal.handle_event(
+            &UiInputEvent::MouseMove {
+                x_dp: 0.0,
+                y_dp: 0.0,
+            },
+            &snap,
+            &mut ts,
+            vp,
+        );
+        let (xx, xy) = rect_center(modal.layout().close_rect);
+        let (consumed, actions) = modal.handle_event(
+            &mouse_btn(MouseButtonKind::Left, ElementState::Pressed, xx, xy),
+            &snap,
+            &mut ts,
+            vp,
+        );
+        assert!(consumed);
+        assert!(actions.is_empty());
+        assert!(!modal.is_open());
+
+        // 4. Backdrop click outside card_rect.
+        let (mut modal, snap, _, _) = open_kick_modal();
+        modal.handle_event(
+            &UiInputEvent::MouseMove {
+                x_dp: 0.0,
+                y_dp: 0.0,
+            },
+            &snap,
+            &mut ts,
+            vp,
+        );
+        assert!(!rect_contains(modal.layout().card_rect, 2.0, 2.0));
+        let (consumed, actions) = modal.handle_event(
+            &mouse_btn(MouseButtonKind::Left, ElementState::Pressed, 2.0, 2.0),
+            &snap,
+            &mut ts,
+            vp,
+        );
+        assert!(consumed);
+        assert!(actions.is_empty());
+        assert!(!modal.is_open());
+    }
+
+    #[test]
+    fn hover_cursor_focus_loss_and_negative_clicks_keep_modal_open() {
+        let vp = test_viewport();
+        let mut ts = TextSystem::without_fallback();
+        let (mut modal, snap, _, _) = open_kick_modal();
+
+        // Populate layout via MouseMove.
+        let (consumed, actions) = modal.handle_event(
+            &UiInputEvent::MouseMove {
+                x_dp: 0.0,
+                y_dp: 0.0,
+            },
+            &snap,
+            &mut ts,
+            vp,
+        );
+        assert!(consumed);
+        assert!(actions.is_empty());
+
+        let layout = modal.layout().clone();
+        let close_pt = rect_center(layout.close_rect);
+        let cancel_pt = rect_center(layout.cancel_rect);
+        let confirm_pt = rect_center(layout.confirm_rect);
+        let card_bg_pt = (layout.card_rect.x + 10.0, layout.card_rect.y + 10.0);
+
+        assert!(rect_contains(layout.card_rect, card_bg_pt.0, card_bg_pt.1));
+        assert!(!rect_contains(
+            layout.close_rect,
+            card_bg_pt.0,
+            card_bg_pt.1
+        ));
+        assert!(!rect_contains(
+            layout.cancel_rect,
+            card_bg_pt.0,
+            card_bg_pt.1
+        ));
+        assert!(!rect_contains(
+            layout.confirm_rect,
+            card_bg_pt.0,
+            card_bg_pt.1
+        ));
+
+        // Cursor changes to Pointer on interactive buttons and Default elsewhere.
+        assert_eq!(modal.desired_cursor(Some(close_pt)), UiCursor::Pointer);
+        assert_eq!(modal.desired_cursor(Some(cancel_pt)), UiCursor::Pointer);
+        assert_eq!(modal.desired_cursor(Some(confirm_pt)), UiCursor::Pointer);
+        assert_eq!(modal.desired_cursor(Some(card_bg_pt)), UiCursor::Default);
+        assert_eq!(modal.desired_cursor(Some((2.0, 2.0))), UiCursor::Default);
+        assert_eq!(modal.desired_cursor(None), UiCursor::Default);
+
+        // MouseMove updates hover state cleanly.
+        modal.handle_event(
+            &UiInputEvent::MouseMove {
+                x_dp: confirm_pt.0,
+                y_dp: confirm_pt.1,
+            },
+            &snap,
+            &mut ts,
+            vp,
+        );
+        assert!(modal.hovered_confirm);
+        assert!(!modal.hovered_cancel);
+        assert!(!modal.hovered_close);
+
+        // Left press on card background (missing all buttons) keeps modal open and sets pointer_down.
+        let (consumed, actions) = modal.handle_event(
+            &mouse_btn(
+                MouseButtonKind::Left,
+                ElementState::Pressed,
+                card_bg_pt.0,
+                card_bg_pt.1,
+            ),
+            &snap,
+            &mut ts,
+            vp,
+        );
+        assert!(consumed);
+        assert!(actions.is_empty());
+        assert!(modal.is_open());
+        assert!(modal.pointer_down);
+
+        // FocusChanged(false) clears pointer_down without closing the modal.
+        let (consumed, actions) =
+            modal.handle_event(&UiInputEvent::FocusChanged(false), &snap, &mut ts, vp);
+        assert!(consumed);
+        assert!(actions.is_empty());
+        assert!(modal.is_open());
+        assert!(!modal.pointer_down);
+
+        // FocusChanged(true) also keeps modal open.
+        let (consumed, actions) =
+            modal.handle_event(&UiInputEvent::FocusChanged(true), &snap, &mut ts, vp);
+        assert!(consumed);
+        assert!(actions.is_empty());
+        assert!(modal.is_open());
+
+        // Mouse release over confirm/cancel/close/backdrop does not confirm or close.
+        for (x, y) in [confirm_pt, cancel_pt, close_pt, (2.0, 2.0)] {
+            let (consumed, actions) = modal.handle_event(
+                &mouse_btn(MouseButtonKind::Left, ElementState::Released, x, y),
+                &snap,
+                &mut ts,
+                vp,
+            );
+            assert!(consumed);
+            assert!(actions.is_empty());
+            assert!(modal.is_open());
+            assert!(!modal.pointer_down);
+        }
+
+        // Right-click on confirm/cancel/backdrop does not confirm or close.
+        for (x, y) in [confirm_pt, cancel_pt, (2.0, 2.0)] {
+            let (consumed, actions) = modal.handle_event(
+                &mouse_btn(MouseButtonKind::Right, ElementState::Pressed, x, y),
+                &snap,
+                &mut ts,
+                vp,
+            );
+            assert!(consumed);
+            assert!(actions.is_empty());
+            assert!(modal.is_open());
+        }
+
+        // Non-action keys, text input, and scroll are consumed without closing or emitting commands.
+        let benign_events = [
+            key_down(KeyCode::Space),
+            key_down(KeyCode::Tab),
+            key_down(KeyCode::Backspace),
+            UiInputEvent::Text("confirm".to_string()),
+            UiInputEvent::Scroll {
+                delta_x_dp: 0.0,
+                delta_y_dp: -20.0,
+                x_dp: card_bg_pt.0,
+                y_dp: card_bg_pt.1,
+            },
+        ];
+        for ev in &benign_events {
+            let (consumed, actions) = modal.handle_event(ev, &snap, &mut ts, vp);
+            assert!(consumed);
+            assert!(actions.is_empty());
+            assert!(modal.is_open());
+        }
+    }
+
+    #[test]
+    fn confirm_revalidates_permissions_and_drops_stale_actions() {
+        let vp = test_viewport();
+        let mut ts = TextSystem::without_fallback();
+
+        // 1. Demoted from Owner to Member while kick modal is open.
+        let (mut modal, mut snap, _, _) = open_kick_modal();
+        snap.chats[0].my_role = Some(ChatMemberRole::Member);
+        let (consumed, actions) = modal.handle_event(&key_down(KeyCode::Enter), &snap, &mut ts, vp);
+        assert!(consumed);
+        assert!(actions.is_empty());
+        assert!(!modal.is_open());
+
+        // 2. Chat disappeared from snapshot while kick modal is open.
+        let (mut modal, mut snap, _, _) = open_kick_modal();
+        snap.chats.clear();
+        let (consumed, actions) = modal.handle_event(&key_down(KeyCode::Enter), &snap, &mut ts, vp);
+        assert!(consumed);
+        assert!(actions.is_empty());
+        assert!(!modal.is_open());
+
+        // 3. `snapshot.me` became None while kick modal is open.
+        let (mut modal, mut snap, _, _) = open_kick_modal();
+        snap.me = None;
+        let (consumed, actions) = modal.handle_event(&key_down(KeyCode::Enter), &snap, &mut ts, vp);
+        assert!(consumed);
+        assert!(actions.is_empty());
+        assert!(!modal.is_open());
+
+        // 4. Removed from group (`my_role = None`) while self-leave modal is open.
+        let (mut modal, mut snap, _) = open_leave_modal();
+        snap.chats[0].my_role = None;
+        let (consumed, actions) = modal.handle_event(&key_down(KeyCode::Enter), &snap, &mut ts, vp);
+        assert!(consumed);
+        assert!(actions.is_empty());
+        assert!(!modal.is_open());
+    }
+}

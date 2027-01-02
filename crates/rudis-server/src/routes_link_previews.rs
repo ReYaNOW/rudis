@@ -104,10 +104,20 @@ fn check_sliding_window<K: Eq + std::hash::Hash + Copy>(
     key: K,
     now: Instant,
 ) -> bool {
+    check_sliding_window_with_limits(map_lock, key, now, RATE_MAX_KEYS, LINK_PREVIEW_RPM)
+}
+
+fn check_sliding_window_with_limits<K: Eq + std::hash::Hash + Copy>(
+    map_lock: &Mutex<HashMap<K, VecDeque<Instant>>>,
+    key: K,
+    now: Instant,
+    max_keys: usize,
+    max_rpm: usize,
+) -> bool {
     let Ok(mut map) = map_lock.lock() else {
         return true;
     };
-    if !map.contains_key(&key) && map.len() >= RATE_MAX_KEYS {
+    if !map.contains_key(&key) && map.len() >= max_keys {
         map.retain(|_, q| {
             while let Some(&front) = q.front() {
                 if now.saturating_duration_since(front) >= RATE_WINDOW {
@@ -118,8 +128,20 @@ fn check_sliding_window<K: Eq + std::hash::Hash + Copy>(
             }
             !q.is_empty()
         });
-        if map.len() >= RATE_MAX_KEYS {
-            map.clear();
+        if map.len() >= max_keys {
+            // Evict the oldest non-rate-limited key so key-flooding cannot reset
+            // already-blocked keys. If every tracked key is saturated, fail closed
+            // for the new key rather than clearing the map or growing unboundedly.
+            let victim = map
+                .iter()
+                .filter(|(_, q)| q.len() < max_rpm)
+                .min_by_key(|(_, q)| (q.front().copied(), q.len()))
+                .map(|(&k, _)| k);
+            if let Some(victim_key) = victim {
+                map.remove(&victim_key);
+            } else {
+                return false;
+            }
         }
     }
     let q = map.entry(key).or_default();
@@ -130,7 +152,7 @@ fn check_sliding_window<K: Eq + std::hash::Hash + Copy>(
             break;
         }
     }
-    if q.len() >= LINK_PREVIEW_RPM {
+    if q.len() >= max_rpm {
         return false;
     }
     q.push_back(now);
@@ -1141,5 +1163,77 @@ mod tests {
             targets[1].requested_urls,
             vec!["https://example.com/other".to_owned()]
         );
+    }
+
+    #[test]
+    fn sliding_window_evicts_oldest_unblocked_without_resetting_blocked_keys() {
+        let map: Mutex<HashMap<u32, VecDeque<Instant>>> = Mutex::new(HashMap::new());
+        let base = Instant::now();
+        let max_keys = 8;
+        let max_rpm = 3;
+
+        // Exhaust k0 = 0.
+        for _ in 0..max_rpm {
+            assert!(check_sliding_window_with_limits(
+                &map, 0, base, max_keys, max_rpm
+            ));
+        }
+        assert!(
+            !check_sliding_window_with_limits(&map, 0, base, max_keys, max_rpm),
+            "k0 must be blocked once it hits max_rpm"
+        );
+
+        // Fill up to max_keys and then flood with 16 more distinct fresh keys.
+        for k in 1u32..24 {
+            let ts = base + Duration::from_millis(u64::from(k));
+            assert!(check_sliding_window_with_limits(
+                &map, k, ts, max_keys, max_rpm
+            ));
+        }
+
+        // k0 must still be blocked and map size must remain bounded by max_keys.
+        let check_ts = base + Duration::from_millis(25);
+        assert!(
+            !check_sliding_window_with_limits(&map, 0, check_ts, max_keys, max_rpm),
+            "key flood past max_keys must not clear or reset blocked key k0"
+        );
+        assert!(map.lock().unwrap().len() <= max_keys);
+
+        // Once the rate window expires, k0 is allowed again.
+        assert!(check_sliding_window_with_limits(
+            &map,
+            0,
+            base + RATE_WINDOW,
+            max_keys,
+            max_rpm,
+        ));
+    }
+
+    #[test]
+    fn sliding_window_fails_closed_when_all_keys_are_blocked() {
+        let map: Mutex<HashMap<u32, VecDeque<Instant>>> = Mutex::new(HashMap::new());
+        let base = Instant::now();
+        let max_keys = 4;
+        let max_rpm = 2;
+
+        for k in 0u32..4 {
+            for _ in 0..max_rpm {
+                assert!(check_sliding_window_with_limits(
+                    &map, k, base, max_keys, max_rpm
+                ));
+            }
+            assert!(!check_sliding_window_with_limits(
+                &map, k, base, max_keys, max_rpm
+            ));
+        }
+
+        // All tracked keys are saturated: a new key must be rejected without evicting any blocked key.
+        assert!(!check_sliding_window_with_limits(
+            &map, 99, base, max_keys, max_rpm
+        ));
+        assert_eq!(map.lock().unwrap().len(), max_keys);
+        assert!(!check_sliding_window_with_limits(
+            &map, 0, base, max_keys, max_rpm
+        ));
     }
 }

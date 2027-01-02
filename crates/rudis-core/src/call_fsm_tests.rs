@@ -1937,3 +1937,351 @@ async fn ai_noise_suppression_defaults_true_and_propagates_to_join_params() {
         Some(false)
     );
 }
+
+#[tokio::test]
+async fn local_leave_clears_dm_and_solo_group_banner_but_keeps_active_group_banner() {
+    use crate::ui_contract::ChatSummaryView;
+    use rudis_proto::{ChatKind, ChatMemberRole};
+
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let http = HttpClient::new("http://127.0.0.1:1").unwrap();
+    let media = MockMediaEngine::new();
+    let sounds = SoundRecorder::default();
+
+    let insert_chat = |state: &mut AppState, chat_id: Uuid, kind: ChatKind| {
+        state.chats.insert(
+            chat_id,
+            ChatSummaryView {
+                id: chat_id,
+                kind,
+                title: "Test Chat".to_string(),
+                raw_title: None,
+                peer_user_id: (kind == ChatKind::Dm).then_some(peer_id),
+                peer_online: true,
+                member_count: 2,
+                my_role: Some(ChatMemberRole::Member),
+                last_msg_seq: 0,
+                last_read_seq: 0,
+                unread_count: 0,
+                muted_until: None,
+                last_message_preview: None,
+                last_message_at: None,
+                active_call_id: None,
+            },
+        );
+    };
+
+    // 1. DM call: local leave clears active_calls_by_chat and chat.active_call_id immediately,
+    // even when HTTP leave_call fails and no WS CallEnded frame arrives.
+    {
+        let mut state = make_state_with_me(me_id);
+        let chat_id = Uuid::new_v4();
+        let call_id = Uuid::new_v4();
+        insert_chat(&mut state, chat_id, ChatKind::Dm);
+
+        let mut fsm = CallFsm::new();
+        let resp = make_start_resp(call_id, chat_id, me_id, peer_id);
+        fsm.enter_call_room(resp, false, &http, &media, &sounds, &mut state)
+            .await
+            .unwrap();
+        assert!(state.active_calls_by_chat.contains_key(&chat_id));
+        assert_eq!(state.chats[&chat_id].active_call_id, Some(call_id));
+
+        fsm.leave_call(&http, &media, &sounds, &mut state).await;
+        assert!(state.active_call.is_none());
+        assert!(!state.active_calls_by_chat.contains_key(&chat_id));
+        assert_eq!(state.chats[&chat_id].active_call_id, None);
+    }
+
+    // 2. Group call where only local user remains live (peer already Left): local leave clears banner.
+    {
+        let mut state = make_state_with_me(me_id);
+        let chat_id = Uuid::new_v4();
+        let call_id = Uuid::new_v4();
+        insert_chat(&mut state, chat_id, ChatKind::Group);
+
+        let mut fsm = CallFsm::new();
+        let mut resp = make_start_resp(call_id, chat_id, me_id, peer_id);
+        resp.call.kind = CallKind::Group;
+        resp.call.participants[1].state = CallParticipantState::Left;
+        fsm.enter_call_room(resp, false, &http, &media, &sounds, &mut state)
+            .await
+            .unwrap();
+        assert!(state.active_calls_by_chat.contains_key(&chat_id));
+        assert_eq!(state.chats[&chat_id].active_call_id, Some(call_id));
+
+        fsm.leave_call(&http, &media, &sounds, &mut state).await;
+        assert!(state.active_call.is_none());
+        assert!(!state.active_calls_by_chat.contains_key(&chat_id));
+        assert_eq!(state.chats[&chat_id].active_call_id, None);
+    }
+
+    // 3. Group call with another live participant: local leave keeps Join banner for rejoining.
+    {
+        let mut state = make_state_with_me(me_id);
+        let chat_id = Uuid::new_v4();
+        let call_id = Uuid::new_v4();
+        insert_chat(&mut state, chat_id, ChatKind::Group);
+
+        let mut fsm = CallFsm::new();
+        let mut resp = make_start_resp(call_id, chat_id, me_id, peer_id);
+        resp.call.kind = CallKind::Group;
+        fsm.enter_call_room(resp, false, &http, &media, &sounds, &mut state)
+            .await
+            .unwrap();
+
+        fsm.leave_call(&http, &media, &sounds, &mut state).await;
+        assert!(state.active_call.is_none());
+        let summary = state
+            .active_calls_by_chat
+            .get(&chat_id)
+            .expect("group call banner must remain while other participants are live");
+        assert_eq!(summary.id, call_id);
+        assert!(summary.participants.iter().all(|p| p.user_id != me_id));
+        assert_eq!(state.chats[&chat_id].active_call_id, Some(call_id));
+    }
+
+    // 4. clear_active_call_local on DM call also clears banner immediately.
+    {
+        let mut state = make_state_with_me(me_id);
+        let chat_id = Uuid::new_v4();
+        let call_id = Uuid::new_v4();
+        insert_chat(&mut state, chat_id, ChatKind::Dm);
+
+        let mut fsm = CallFsm::new();
+        let resp = make_start_resp(call_id, chat_id, me_id, peer_id);
+        fsm.enter_call_room(resp, false, &http, &media, &sounds, &mut state)
+            .await
+            .unwrap();
+
+        fsm.clear_active_call_local(&media, &sounds, &mut state);
+        assert!(state.active_call.is_none());
+        assert!(!state.active_calls_by_chat.contains_key(&chat_id));
+        assert_eq!(state.chats[&chat_id].active_call_id, None);
+    }
+}
+
+#[tokio::test]
+async fn unexpected_screen_share_started_without_local_state_stops_media_fail_closed() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct RecordingScreenMedia {
+        inner: MockMediaEngine,
+        stop_calls: AtomicUsize,
+    }
+
+    impl RecordingScreenMedia {
+        fn new() -> Self {
+            Self {
+                inner: MockMediaEngine::new(),
+                stop_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn stop_calls(&self) -> usize {
+            self.stop_calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl MediaEngine for RecordingScreenMedia {
+        fn list_audio_inputs(
+            &self,
+        ) -> Result<Vec<crate::traits::MediaDevice>, crate::traits::MediaEngineError> {
+            self.inner.list_audio_inputs()
+        }
+        fn list_audio_outputs(
+            &self,
+        ) -> Result<Vec<crate::traits::MediaDevice>, crate::traits::MediaEngineError> {
+            self.inner.list_audio_outputs()
+        }
+        fn list_cameras(
+            &self,
+        ) -> Result<Vec<crate::traits::MediaDevice>, crate::traits::MediaEngineError> {
+            self.inner.list_cameras()
+        }
+        fn set_audio_input(
+            &self,
+            device_id: Option<crate::traits::DeviceId>,
+        ) -> Result<(), crate::traits::MediaEngineError> {
+            self.inner.set_audio_input(device_id)
+        }
+        fn set_audio_output(
+            &self,
+            device_id: Option<crate::traits::DeviceId>,
+        ) -> Result<(), crate::traits::MediaEngineError> {
+            self.inner.set_audio_output(device_id)
+        }
+        fn start_mic_test(
+            &self,
+            device_id: Option<crate::traits::DeviceId>,
+        ) -> Result<(), crate::traits::MediaEngineError> {
+            self.inner.start_mic_test(device_id)
+        }
+        fn start_mic_test_loopback(
+            &self,
+            input_device_id: Option<crate::traits::DeviceId>,
+            output_device_id: Option<crate::traits::DeviceId>,
+        ) -> Result<(), crate::traits::MediaEngineError> {
+            self.inner
+                .start_mic_test_loopback(input_device_id, output_device_id)
+        }
+        fn stop_mic_test(&self) -> Result<(), crate::traits::MediaEngineError> {
+            self.inner.stop_mic_test()
+        }
+        fn start_camera_preview(
+            &self,
+            device_id: Option<crate::traits::DeviceId>,
+        ) -> Result<(), crate::traits::MediaEngineError> {
+            self.inner.start_camera_preview(device_id)
+        }
+        fn stop_camera_preview(&self) -> Result<(), crate::traits::MediaEngineError> {
+            self.inner.stop_camera_preview()
+        }
+        fn join_room<'a>(
+            &'a self,
+            params: crate::traits::JoinParams,
+        ) -> crate::traits::BoxFuture<'a, Result<(), crate::traits::MediaEngineError>> {
+            self.inner.join_room(params)
+        }
+        fn refresh_token<'a>(
+            &'a self,
+            token: String,
+        ) -> crate::traits::BoxFuture<'a, Result<(), crate::traits::MediaEngineError>> {
+            self.inner.refresh_token(token)
+        }
+        fn leave_room<'a>(
+            &'a self,
+        ) -> crate::traits::BoxFuture<'a, Result<(), crate::traits::MediaEngineError>> {
+            self.inner.leave_room()
+        }
+        fn set_mic_muted(&self, muted: bool) -> Result<(), crate::traits::MediaEngineError> {
+            self.inner.set_mic_muted(muted)
+        }
+        fn set_deafened(&self, deafened: bool) -> Result<(), crate::traits::MediaEngineError> {
+            self.inner.set_deafened(deafened)
+        }
+        fn set_voice_mode(
+            &self,
+            mode: crate::traits::VoiceMode,
+        ) -> Result<(), crate::traits::MediaEngineError> {
+            self.inner.set_voice_mode(mode)
+        }
+        fn set_input_gain(&self, gain: f32) -> Result<(), crate::traits::MediaEngineError> {
+            self.inner.set_input_gain(gain)
+        }
+        fn set_master_output_volume(
+            &self,
+            gain: f32,
+        ) -> Result<(), crate::traits::MediaEngineError> {
+            self.inner.set_master_output_volume(gain)
+        }
+        fn set_ai_noise_suppression(
+            &self,
+            enabled: bool,
+        ) -> Result<(), crate::traits::MediaEngineError> {
+            self.inner.set_ai_noise_suppression(enabled)
+        }
+        fn set_peer_volume(
+            &self,
+            user_id: Uuid,
+            gain: f32,
+        ) -> Result<(), crate::traits::MediaEngineError> {
+            self.inner.set_peer_volume(user_id, gain)
+        }
+        fn set_camera_enabled(
+            &self,
+            enabled: bool,
+            device_id: Option<crate::traits::DeviceId>,
+        ) -> Result<(), crate::traits::MediaEngineError> {
+            self.inner.set_camera_enabled(enabled, device_id)
+        }
+        fn stop_screen_share(&self) -> Result<(), crate::traits::MediaEngineError> {
+            self.stop_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn subscribe_events(&self) -> tokio::sync::broadcast::Receiver<MediaEvent> {
+            self.inner.subscribe_events()
+        }
+        fn poll_video_frames(&self, sink: &mut dyn crate::traits::FrameSink) {
+            self.inner.poll_video_frames(sink)
+        }
+    }
+
+    let http = HttpClient::new("http://127.0.0.1:1").unwrap();
+    let media = RecordingScreenMedia::new();
+    let sounds = SoundRecorder::default();
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let chat_id = Uuid::new_v4();
+    let call_id = Uuid::new_v4();
+    let mut state = make_state_with_me(me_id);
+
+    let mut fsm = CallFsm::new();
+    // 1. Even with no active call, unexpected ScreenShareStarted must fail-closed.
+    fsm.on_media_event(
+        MediaEvent::ScreenShareStarted {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            audio_active: false,
+        },
+        Some(&http),
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+    assert_eq!(media.stop_calls(), 1);
+
+    // 2. Inside an active call with local_screen_share == None, unexpected ScreenShareStarted
+    //    and ScreenShareUpdated must both fail-closed and invoke media.stop_screen_share().
+    let resp = make_start_resp(call_id, chat_id, me_id, peer_id);
+    fsm.enter_call_room(resp, false, &http, &media, &sounds, &mut state)
+        .await
+        .unwrap();
+    assert!(
+        state
+            .active_call
+            .as_ref()
+            .and_then(|c| c.local_screen_share.as_ref())
+            .is_none()
+    );
+
+    fsm.on_media_event(
+        MediaEvent::ScreenShareStarted {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            audio_active: true,
+        },
+        Some(&http),
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+    assert_eq!(media.stop_calls(), 2);
+    assert!(
+        state
+            .active_call
+            .as_ref()
+            .and_then(|c| c.local_screen_share.as_ref())
+            .is_none()
+    );
+
+    fsm.on_media_event(
+        MediaEvent::ScreenShareUpdated {
+            width: 1280,
+            height: 720,
+            fps: 30,
+            audio_active: false,
+        },
+        Some(&http),
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+    assert_eq!(media.stop_calls(), 3);
+}

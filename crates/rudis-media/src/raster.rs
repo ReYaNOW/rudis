@@ -28,6 +28,10 @@ pub const AVATAR_MAX_DIM: u32 = 256;
 pub const MAX_GIF_FRAMES: usize = 300;
 /// Maximum total decoded RGBA bytes across all frames of an animated GIF (48 MiB).
 pub const MAX_GIF_DECODED_BYTES: usize = 48 * 1024 * 1024;
+/// Maximum cumulative decoded RGBA bytes scanned during server-side GIF validation (256 MiB).
+/// Validation holds only frame 0 and the current frame in memory at once, so normal 498x498
+/// Klipy GIFs (50-250 frames) pass while decompression bombs are still rejected.
+const MAX_GIF_VALIDATE_DECODED_BYTES: usize = 256 * 1024 * 1024;
 const MIN_GIF_DELAY_MS: u32 = 20;
 const DEFAULT_GIF_DELAY_MS: u32 = 100;
 const MAX_GIF_DELAY_MS: u32 = 10_000;
@@ -355,22 +359,12 @@ pub fn validate_gif_and_thumbhash(
     let mut first_rgba: Option<Vec<u8>> = None;
     let mut frame_count: usize = 0;
     let mut total_decoded_bytes: usize = 0;
-    let mut first_frame_bytes: usize = 0;
 
     for frame_res in decoder.into_frames() {
         if frame_count >= MAX_GIF_FRAMES {
             return Err(MediaError::TooLarge);
         }
-        let extra_first_clone = if frame_count == 0 {
-            0
-        } else {
-            first_frame_bytes
-        };
-        if total_decoded_bytes
-            .saturating_add(frame_bytes)
-            .saturating_add(extra_first_clone)
-            > MAX_GIF_DECODED_BYTES
-        {
+        if total_decoded_bytes.saturating_add(frame_bytes) > MAX_GIF_VALIDATE_DECODED_BYTES {
             return Err(MediaError::TooLarge);
         }
 
@@ -386,13 +380,11 @@ pub fn validate_gif_and_thumbhash(
 
         let raw_len = buf.len();
         let next_total = total_decoded_bytes.saturating_add(raw_len);
-        let approx_after = next_total.saturating_add(extra_first_clone);
-        if approx_after > MAX_GIF_DECODED_BYTES {
+        if next_total > MAX_GIF_VALIDATE_DECODED_BYTES {
             return Err(MediaError::TooLarge);
         }
 
         if first_rgba.is_none() {
-            first_frame_bytes = raw_len;
             first_rgba = Some(buf.into_raw());
         }
         total_decoded_bytes = next_total;
@@ -435,7 +427,15 @@ fn decode_gif_first_frame_straight(
         return Err(MediaError::TooLarge);
     }
     let has_alpha = rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 255);
-    let is_animated = check_animated && matches!(frames.next(), Some(Ok(_)));
+    let is_animated = if check_animated {
+        match frames.next() {
+            Some(Ok(_)) => true,
+            Some(Err(err)) => return Err(map_image_err(err)),
+            None => false,
+        }
+    } else {
+        false
+    };
 
     Ok((
         DecodedRgba {
@@ -452,7 +452,10 @@ fn decode_gif_first_frame_straight(
 /// Decodes PNG, JPEG, WebP, JXL, or GIF into premultiplied RGBA with EXIF auto-orientation applied.
 ///
 /// Rejects images exceeding `max_dim` on either side or `max_pixels` total pixels before
-/// allocating full-frame pixel buffers.
+/// allocating full-frame pixel buffers. For animated GIFs, client decoding intentionally soft-caps
+/// at [`MAX_GIF_FRAMES`] frames and [`MAX_GIF_DECODED_BYTES`] total RGBA bytes so oversized valid
+/// GIFs still display their initial frames without OOM, whereas [`validate_gif_and_thumbhash`]
+/// enforces hard server-side rejection.
 pub fn decode_image_premul(
     bytes: &[u8],
     max_dim: u32,
@@ -475,7 +478,8 @@ pub fn decode_image_premul(
 /// [`crate::MAX_IMAGE_DIM`] and [`crate::MAX_IMAGE_PIXELS`] limits.
 ///
 /// For GIF inputs, only the first frame is kept in memory while checking whether a second frame
-/// exists (`is_animated`). For PNG, JPEG, WebP, and JXL inputs, delegates to
+/// exists (`is_animated`); a truncated or corrupt second frame returns an error consistently with
+/// [`decode_image_premul`]. For PNG, JPEG, WebP, and JXL inputs, delegates to
 /// [`decode_image_premul`] with `is_animated = false`.
 pub fn decode_image_first_frame_premul(bytes: &[u8]) -> Result<DecodedFirstFrame, MediaError> {
     decode_image_first_frame_premul_with_limits(
@@ -592,7 +596,13 @@ pub fn transcode_to_webp(
     target_max_dim: u32,
 ) -> Result<ProcessedImage, MediaError> {
     let fmt = detect_image_format(bytes).ok_or(MediaError::InvalidInput)?;
-    let decoded = decode_raster_straight(bytes, fmt, max_upload_dim, max_upload_pixels)?;
+    let decoded = if fmt == ImageFormat::Gif {
+        let (frame, _) =
+            decode_gif_first_frame_straight(bytes, max_upload_dim, max_upload_pixels, false)?;
+        frame
+    } else {
+        decode_raster_straight(bytes, fmt, max_upload_dim, max_upload_pixels)?
+    };
 
     let (width, height, rgba) =
         if target_max_dim > 0 && (decoded.w > target_max_dim || decoded.h > target_max_dim) {
@@ -1266,30 +1276,63 @@ mod tests {
     #[test]
     fn gif_decoded_bytes_budget_enforced_in_validate_and_decode() {
         // 2560x2048 = 5,242,880 px = 20 MiB per RGBA frame.
-        // 2 frames + frame-0 clone in `DecodedRgba::rgba` would be 60 MiB > 48 MiB.
+        // Client decode caps at MAX_GIF_DECODED_BYTES (48 MiB), so 2 frames + frame-0 clone
+        // (60 MiB) falls back to frame 0; server validation allows it under its 256 MiB ceiling.
         let two_large_frames = encode_solid_zero_gif(2560, 2048, 2);
-        assert_eq!(
-            validate_gif_and_thumbhash(&two_large_frames, 4096, 16_777_216),
-            Err(MediaError::TooLarge)
-        );
+        let validated_two = validate_gif_and_thumbhash(&two_large_frames, 4096, 16_777_216)
+            .expect("40 MiB cumulative GIF allowed by validation");
+        assert_eq!(validated_two.frame_count, 2);
         let decoded_single =
             decode_image_premul(&two_large_frames, 4096, 16_777_216).expect("fallback to frame 0");
         assert!(!decoded_single.is_animated());
         assert!(decoded_single.approx_bytes() <= MAX_GIF_DECODED_BYTES);
 
         // 2048x2048 = 4,194,304 px = 16 MiB per RGBA frame.
-        // 2 frames fit exactly: (2 + 1) * 16 MiB = 48 MiB == MAX_GIF_DECODED_BYTES.
-        // 3 frames would require 64 MiB > 48 MiB.
+        // Client decode fits 2 frames: (2 + 1) * 16 MiB = 48 MiB == MAX_GIF_DECODED_BYTES.
+        // 3 frames would require 64 MiB > 48 MiB, so decode caps at 2 frames.
         let three_medium_frames = encode_solid_zero_gif(2048, 2048, 3);
-        assert_eq!(
-            validate_gif_and_thumbhash(&three_medium_frames, 4096, 16_777_216),
-            Err(MediaError::TooLarge)
-        );
+        let validated_three = validate_gif_and_thumbhash(&three_medium_frames, 4096, 16_777_216)
+            .expect("48 MiB cumulative GIF allowed by validation");
+        assert_eq!(validated_three.frame_count, 3);
         let decoded_anim = decode_image_premul(&three_medium_frames, 4096, 16_777_216)
             .expect("decode capped animated gif");
         assert!(decoded_anim.is_animated());
         assert_eq!(decoded_anim.frames.len(), 2);
         assert_eq!(decoded_anim.approx_bytes(), MAX_GIF_DECODED_BYTES);
+
+        // 3072x3072 = 9,437,184 px = 36 MiB per RGBA frame (<= 48 MiB single-frame limit).
+        // 8 frames = 288 MiB > MAX_GIF_VALIDATE_DECODED_BYTES (256 MiB) -> rejected.
+        let over_validate_budget = encode_solid_zero_gif(3072, 3072, 8);
+        assert_eq!(
+            validate_gif_and_thumbhash(&over_validate_budget, 4096, 16_777_216),
+            Err(MediaError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn validate_gif_accepts_klipy_md_80_frames_and_rejects_bombs() {
+        // Legitimate Klipy `md` GIF: 498x498, 80 frames (~75.7 MiB cumulative RGBA > 48 MiB).
+        let klipy_md = encode_solid_zero_gif(498, 498, 80);
+        let validated = validate_gif_and_thumbhash(&klipy_md, 2560, 4_194_304)
+            .expect("legitimate 498x498 80-frame GIF must pass validation");
+        assert_eq!((validated.width, validated.height), (498, 498));
+        assert_eq!(validated.frame_count, 80);
+        assert!(!validated.thumbhash.is_empty());
+
+        // Real GIF bombs remain rejected: over MAX_GIF_FRAMES and oversized header dims.
+        let too_many_frames = encode_solid_zero_gif(1, 1, MAX_GIF_FRAMES + 1);
+        assert_eq!(
+            validate_gif_and_thumbhash(&too_many_frames, 2560, 4_194_304),
+            Err(MediaError::TooLarge)
+        );
+
+        let mut oversized_header = b"GIF89a".to_vec();
+        oversized_header.extend_from_slice(&5000u16.to_le_bytes());
+        oversized_header.extend_from_slice(&5000u16.to_le_bytes());
+        assert_eq!(
+            validate_gif_and_thumbhash(&oversized_header, 2560, 4_194_304),
+            Err(MediaError::TooLarge)
+        );
     }
 
     #[test]

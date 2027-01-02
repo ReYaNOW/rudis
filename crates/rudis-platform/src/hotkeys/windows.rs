@@ -8,9 +8,11 @@ use super::matcher::{HotkeyMatcher, ModifierKey};
 use super::{PlatformHotkeyEvent, PlatformHotkeyKey};
 
 #[cfg(target_os = "windows")]
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-#[cfg(target_os = "windows")]
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::atomic::AtomicU32;
+#[cfg(any(target_os = "windows", test))]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(target_os = "windows", test))]
+use std::sync::{Arc, Mutex, PoisonError};
 #[cfg(target_os = "windows")]
 use std::thread::JoinHandle;
 
@@ -346,6 +348,9 @@ pub(crate) fn evaluate_ptt_watchdog(
     Vec::new()
 }
 
+#[cfg(any(target_os = "windows", test))]
+const RAW_HOOK_QUEUE_CAPACITY: usize = 256;
+
 #[cfg(target_os = "windows")]
 const WINDOWS_BACKEND_NAME: &str = "windows-ll-hooks";
 #[cfg(target_os = "windows")]
@@ -353,39 +358,174 @@ const WATCHDOG_INTERVAL_MS: u32 = 100;
 #[cfg(target_os = "windows")]
 const WM_APP_SYNC_HOOKS: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 
-#[cfg(target_os = "windows")]
-#[derive(Clone, Copy, Debug)]
+#[cfg(any(target_os = "windows", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RawWinEvent {
     KeyDown(Win32KeyInput),
     KeyUp(Win32KeyInput),
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
+struct RawHookSender {
+    tx: std::sync::mpsc::SyncSender<RawWinEvent>,
+    needs_reset: Arc<AtomicBool>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl RawHookSender {
+    fn push(&self, event: RawWinEvent) {
+        match self.tx.try_send(event) {
+            Ok(()) | Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {}
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                // Never block inside WH_KEYBOARD_LL / WH_MOUSE_LL; flag overflow so the consumer
+                // discards the partial burst and resets any stuck keys/modifiers.
+                self.needs_reset.store(true, Ordering::Release);
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+struct RawHookReceiver {
+    rx: std::sync::mpsc::Receiver<RawWinEvent>,
+    needs_reset: Arc<AtomicBool>,
+    capacity: usize,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl RawHookReceiver {
+    fn drain_into(
+        &mut self,
+        matcher: &mut HotkeyMatcher,
+        events: &mut Vec<PlatformHotkeyEvent>,
+        dispatch: &HookDispatchSlot,
+    ) {
+        let limit = self.capacity.max(1);
+        let mut overflowed =
+            self.needs_reset.swap(false, Ordering::AcqRel) || dispatch.take_dropped();
+
+        if !overflowed {
+            let mut processed = 0usize;
+            while processed < limit {
+                let Ok(raw) = self.rx.try_recv() else {
+                    break;
+                };
+                let out = match raw {
+                    RawWinEvent::KeyDown(Win32KeyInput::Key(k)) => matcher.on_key_down(k),
+                    RawWinEvent::KeyDown(Win32KeyInput::Modifier(m)) => matcher.on_modifier_down(m),
+                    RawWinEvent::KeyUp(Win32KeyInput::Key(k)) => matcher.on_key_up(k),
+                    RawWinEvent::KeyUp(Win32KeyInput::Modifier(m)) => matcher.on_modifier_up(m),
+                };
+                events.extend(out);
+                processed += 1;
+            }
+
+            if processed == limit && self.rx.try_recv().is_ok() {
+                overflowed = true;
+            }
+            if self.needs_reset.swap(false, Ordering::AcqRel) || dispatch.take_dropped() {
+                overflowed = true;
+            }
+        }
+
+        if overflowed {
+            // Discard stale buffered events whose matching KeyUp may have been dropped, then
+            // reset matcher state so no key or modifier remains stuck.
+            for _ in 0..limit {
+                if self.rx.try_recv().is_err() {
+                    break;
+                }
+            }
+            let _ = self.needs_reset.swap(false, Ordering::AcqRel);
+            let _ = dispatch.take_dropped();
+            events.extend(matcher.failsafe_reset());
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn raw_hook_channel(capacity: usize) -> (RawHookSender, RawHookReceiver) {
+    let cap = capacity.max(1);
+    let (tx, rx) = std::sync::mpsc::sync_channel(cap);
+    let needs_reset = Arc::new(AtomicBool::new(false));
+    (
+        RawHookSender {
+            tx,
+            needs_reset: Arc::clone(&needs_reset),
+        },
+        RawHookReceiver {
+            rx,
+            needs_reset,
+            capacity: cap,
+        },
+    )
+}
+
+#[cfg(any(target_os = "windows", test))]
 struct HookSenderSlot {
     generation: u64,
-    tx: Option<std::sync::mpsc::Sender<RawWinEvent>>,
+    tx: Option<RawHookSender>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+struct HookDispatchSlot {
+    slot: Mutex<HookSenderSlot>,
+    dropped_while_locked: AtomicBool,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl HookDispatchSlot {
+    const fn new() -> Self {
+        Self {
+            slot: Mutex::new(HookSenderSlot {
+                generation: 0,
+                tx: None,
+            }),
+            dropped_while_locked: AtomicBool::new(false),
+        }
+    }
+
+    fn install(&self, tx: RawHookSender) -> u64 {
+        let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        slot.generation = slot.generation.wrapping_add(1);
+        slot.tx = Some(tx);
+        self.dropped_while_locked.store(false, Ordering::Release);
+        slot.generation
+    }
+
+    fn uninstall(&self, generation: u64) {
+        let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.generation == generation {
+            slot.tx = None;
+        }
+    }
+
+    fn push(&self, event: RawWinEvent) {
+        match self.slot.try_lock() {
+            Ok(guard) => {
+                if let Some(tx) = guard.tx.as_ref() {
+                    tx.push(event);
+                }
+            }
+            Err(_) => {
+                // Never block inside the low-level hook; record the drop lock-free so the
+                // consumer resets stuck key/modifier state on the next drain.
+                self.dropped_while_locked.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    fn take_dropped(&self) -> bool {
+        self.dropped_while_locked.swap(false, Ordering::AcqRel)
+    }
 }
 
 #[cfg(target_os = "windows")]
-static HOOK_RAW_TX: OnceLock<Mutex<HookSenderSlot>> = OnceLock::new();
-
-#[cfg(target_os = "windows")]
-fn hook_sender_slot() -> &'static Mutex<HookSenderSlot> {
-    HOOK_RAW_TX.get_or_init(|| {
-        Mutex::new(HookSenderSlot {
-            generation: 0,
-            tx: None,
-        })
-    })
-}
+static HOOK_DISPATCH_SLOT: HookDispatchSlot = HookDispatchSlot::new();
 
 #[cfg(target_os = "windows")]
 fn push_raw_hook_event(event: RawWinEvent) {
-    if let Ok(guard) = hook_sender_slot().try_lock()
-        && let Some(tx) = guard.tx.as_ref()
-    {
-        let _ = tx.send(event);
-    }
+    HOOK_DISPATCH_SLOT.push(event);
 }
 
 #[cfg(target_os = "windows")]
@@ -454,23 +594,14 @@ struct WindowsShared {
     matcher: HotkeyMatcher,
     status: PlatformHotkeyBackendStatus,
     events: Vec<PlatformHotkeyEvent>,
-    raw_rx: std::sync::mpsc::Receiver<RawWinEvent>,
+    raw_rx: RawHookReceiver,
 }
 
 #[cfg(target_os = "windows")]
 impl WindowsShared {
     fn drain_raw_into_matcher(&mut self) {
-        while let Ok(raw) = self.raw_rx.try_recv() {
-            let out = match raw {
-                RawWinEvent::KeyDown(Win32KeyInput::Key(k)) => self.matcher.on_key_down(k),
-                RawWinEvent::KeyDown(Win32KeyInput::Modifier(m)) => {
-                    self.matcher.on_modifier_down(m)
-                }
-                RawWinEvent::KeyUp(Win32KeyInput::Key(k)) => self.matcher.on_key_up(k),
-                RawWinEvent::KeyUp(Win32KeyInput::Modifier(m)) => self.matcher.on_modifier_up(m),
-            };
-            self.events.extend(out);
-        }
+        self.raw_rx
+            .drain_into(&mut self.matcher, &mut self.events, &HOOK_DISPATCH_SLOT);
     }
 }
 
@@ -493,15 +624,8 @@ struct WindowsHotkeyBackend {
 #[cfg(target_os = "windows")]
 impl WindowsHotkeyBackend {
     fn try_new(config: PlatformHotkeysConfig) -> Option<Self> {
-        let (raw_tx, raw_rx) = std::sync::mpsc::channel();
-        let generation = {
-            let mut slot = hook_sender_slot()
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            slot.generation = slot.generation.wrapping_add(1);
-            slot.tx = Some(raw_tx);
-            slot.generation
-        };
+        let (raw_tx, raw_rx) = raw_hook_channel(RAW_HOOK_QUEUE_CAPACITY);
+        let generation = HOOK_DISPATCH_SLOT.install(raw_tx);
 
         let status = PlatformHotkeyBackendStatus::Active {
             backend: WINDOWS_BACKEND_NAME.to_string(),
@@ -523,12 +647,7 @@ impl WindowsHotkeyBackend {
         let Ok(worker) = crate::spawn_named("rudis-hotkeys-win", move || {
             run_windows_hook_loop(thread_shared, thread_tid, thread_stop, ready_tx, generation);
         }) else {
-            let mut slot = hook_sender_slot()
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if slot.generation == generation {
-                slot.tx = None;
-            }
+            HOOK_DISPATCH_SLOT.uninstall(generation);
             return None;
         };
 
@@ -653,12 +772,7 @@ fn run_windows_hook_loop(
         )
     };
     if kb_hook.is_null() {
-        let mut slot = hook_sender_slot()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if slot.generation == generation {
-            slot.tx = None;
-        }
+        HOOK_DISPATCH_SLOT.uninstall(generation);
         let _ = ready_tx.send(false);
         return;
     }
@@ -748,12 +862,7 @@ fn run_windows_hook_loop(
     unsafe {
         UnhookWindowsHookEx(kb_hook);
     }
-    let mut slot = hook_sender_slot()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    if slot.generation == generation {
-        slot.tx = None;
-    }
+    HOOK_DISPATCH_SLOT.uninstall(generation);
 }
 
 #[cfg(test)]
@@ -963,6 +1072,160 @@ mod tests {
         assert!(!matcher.is_ptt_active());
     }
 
+    #[test]
+    fn hook_dispatch_try_lock_contention_drops_key_up_without_sticking_modifiers_or_ptt() {
+        let dispatch = HookDispatchSlot::new();
+        let (tx, mut rx) = raw_hook_channel(RAW_HOOK_QUEUE_CAPACITY);
+        let generation = dispatch.install(tx);
+
+        let mut matcher = HotkeyMatcher::new(PlatformHotkeysConfig {
+            push_to_talk: Some(PlatformHotkeyBinding {
+                key: PlatformHotkeyKey::KeyV,
+                modifiers: PlatformModifierSet {
+                    ctrl: true,
+                    ..PlatformModifierSet::default()
+                },
+            }),
+            toggle_mute: Some(PlatformHotkeyBinding {
+                key: PlatformHotkeyKey::KeyM,
+                modifiers: PlatformModifierSet::default(),
+            }),
+            toggle_deafen: None,
+        });
+        let mut events = Vec::new();
+
+        dispatch.push(RawWinEvent::KeyDown(Win32KeyInput::Modifier(
+            ModifierKey::LeftCtrl,
+        )));
+        dispatch.push(RawWinEvent::KeyDown(Win32KeyInput::Key(
+            PlatformHotkeyKey::KeyV,
+        )));
+        rx.drain_into(&mut matcher, &mut events, &dispatch);
+        assert_eq!(
+            events,
+            vec![PlatformHotkeyEvent::Pressed(
+                PlatformHotkeyAction::PushToTalk
+            )]
+        );
+        assert!(matcher.is_ptt_active());
+        assert!(matcher.modifiers().ctrl);
+        events.clear();
+
+        // Simulate try_lock contention while KeyUp events arrive in the low-level hook.
+        {
+            let _held_lock = dispatch
+                .slot
+                .lock()
+                .expect("lock hook slot for contention test");
+            dispatch.push(RawWinEvent::KeyUp(Win32KeyInput::Key(
+                PlatformHotkeyKey::KeyV,
+            )));
+            dispatch.push(RawWinEvent::KeyUp(Win32KeyInput::Modifier(
+                ModifierKey::LeftCtrl,
+            )));
+        }
+
+        rx.drain_into(&mut matcher, &mut events, &dispatch);
+        assert_eq!(events, vec![PlatformHotkeyEvent::ForcePttRelease]);
+        assert!(!matcher.is_ptt_active());
+        assert!(matcher.modifiers().is_empty());
+        events.clear();
+
+        // Unmodified ToggleMute still triggers cleanly, proving LeftCtrl is not stuck.
+        dispatch.push(RawWinEvent::KeyDown(Win32KeyInput::Key(
+            PlatformHotkeyKey::KeyM,
+        )));
+        dispatch.push(RawWinEvent::KeyUp(Win32KeyInput::Key(
+            PlatformHotkeyKey::KeyM,
+        )));
+        rx.drain_into(&mut matcher, &mut events, &dispatch);
+        assert_eq!(
+            events,
+            vec![PlatformHotkeyEvent::Pressed(
+                PlatformHotkeyAction::ToggleMute
+            )]
+        );
+
+        dispatch.uninstall(generation);
+        let slot = dispatch.slot.lock().expect("lock after uninstall");
+        assert!(slot.tx.is_none());
+    }
+
+    #[test]
+    fn bounded_hook_queue_overflow_resets_stuck_keys_and_modifiers() {
+        let dispatch = HookDispatchSlot::new();
+        let (tx, mut rx) = raw_hook_channel(4);
+        let _generation = dispatch.install(tx);
+
+        let mut matcher = HotkeyMatcher::new(PlatformHotkeysConfig {
+            push_to_talk: Some(PlatformHotkeyBinding {
+                key: PlatformHotkeyKey::KeyV,
+                modifiers: PlatformModifierSet {
+                    ctrl: true,
+                    ..PlatformModifierSet::default()
+                },
+            }),
+            toggle_mute: Some(PlatformHotkeyBinding {
+                key: PlatformHotkeyKey::KeyM,
+                modifiers: PlatformModifierSet::default(),
+            }),
+            toggle_deafen: None,
+        });
+        let mut events = Vec::new();
+
+        // Activate PTT with Ctrl+V.
+        dispatch.push(RawWinEvent::KeyDown(Win32KeyInput::Modifier(
+            ModifierKey::LeftCtrl,
+        )));
+        dispatch.push(RawWinEvent::KeyDown(Win32KeyInput::Key(
+            PlatformHotkeyKey::KeyV,
+        )));
+        rx.drain_into(&mut matcher, &mut events, &dispatch);
+        assert_eq!(
+            events,
+            vec![PlatformHotkeyEvent::Pressed(
+                PlatformHotkeyAction::PushToTalk
+            )]
+        );
+        assert!(matcher.is_ptt_active());
+        assert!(matcher.modifiers().ctrl);
+        events.clear();
+
+        // Fill the bounded queue to capacity, then push KeyUp events that overflow and get dropped.
+        for _ in 0..4 {
+            dispatch.push(RawWinEvent::KeyDown(Win32KeyInput::Key(
+                PlatformHotkeyKey::KeyA,
+            )));
+        }
+        dispatch.push(RawWinEvent::KeyUp(Win32KeyInput::Key(
+            PlatformHotkeyKey::KeyV,
+        )));
+        dispatch.push(RawWinEvent::KeyUp(Win32KeyInput::Modifier(
+            ModifierKey::LeftCtrl,
+        )));
+
+        rx.drain_into(&mut matcher, &mut events, &dispatch);
+        assert_eq!(events, vec![PlatformHotkeyEvent::ForcePttRelease]);
+        assert!(!matcher.is_ptt_active());
+        assert!(matcher.modifiers().is_empty());
+        events.clear();
+
+        // Subsequent unmodified hotkey works, confirming neither KeyV/KeyA nor LeftCtrl is stuck.
+        dispatch.push(RawWinEvent::KeyDown(Win32KeyInput::Key(
+            PlatformHotkeyKey::KeyM,
+        )));
+        dispatch.push(RawWinEvent::KeyUp(Win32KeyInput::Key(
+            PlatformHotkeyKey::KeyM,
+        )));
+        rx.drain_into(&mut matcher, &mut events, &dispatch);
+        assert_eq!(
+            events,
+            vec![PlatformHotkeyEvent::Pressed(
+                PlatformHotkeyAction::ToggleMute
+            )]
+        );
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn windows_hotkey_backend_lifecycle_and_rapid_drop_no_deadlock() {
@@ -1072,7 +1335,8 @@ mod tests {
             "10 WindowsHotkeyBackend create/update/drop cycles took {:?}",
             start.elapsed()
         );
-        let slot = hook_sender_slot()
+        let slot = HOOK_DISPATCH_SLOT
+            .slot
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         assert!(

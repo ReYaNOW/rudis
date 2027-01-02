@@ -11,6 +11,7 @@ const MIN_WINDOW_HEIGHT: u32 = 360;
 const MAX_WINDOW_HEIGHT: u32 = 16384;
 const MIN_VALID_COORD: i32 = -16000;
 const MAX_VALID_COORD: i32 = 65536;
+const MIN_VISIBLE_OVERLAP_PX: i64 = 50;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct WindowState {
@@ -38,6 +39,46 @@ impl WindowState {
             self.y = None;
         }
         self
+    }
+
+    /// Sanitizes window dimensions and coordinates, clearing `(x, y)` when
+    /// `monitors` is non-empty and the window does not overlap any monitor by
+    /// at least `50x50` pixels.
+    ///
+    /// Each monitor entry is `(x, y, width, height)` in virtual screen coordinates.
+    pub fn sanitized_for_monitors(&self, monitors: &[(i32, i32, u32, u32)]) -> Self {
+        let mut state = self.clone().sanitized();
+        if monitors.is_empty() {
+            return state;
+        }
+        let (Some(win_x), Some(win_y)) = (state.x, state.y) else {
+            return state;
+        };
+
+        let win_left = i64::from(win_x);
+        let win_top = i64::from(win_y);
+        let win_right = win_left + i64::from(state.width);
+        let win_bottom = win_top + i64::from(state.height);
+
+        let visible_on_any = monitors.iter().any(|&(mon_x, mon_y, mon_w, mon_h)| {
+            if mon_w == 0 || mon_h == 0 {
+                return false;
+            }
+            let mon_left = i64::from(mon_x);
+            let mon_top = i64::from(mon_y);
+            let mon_right = mon_left + i64::from(mon_w);
+            let mon_bottom = mon_top + i64::from(mon_h);
+
+            let overlap_w = win_right.min(mon_right) - win_left.max(mon_left);
+            let overlap_h = win_bottom.min(mon_bottom) - win_top.max(mon_top);
+            overlap_w >= MIN_VISIBLE_OVERLAP_PX && overlap_h >= MIN_VISIBLE_OVERLAP_PX
+        });
+
+        if !visible_on_any {
+            state.x = None;
+            state.y = None;
+        }
+        state
     }
 }
 
@@ -132,5 +173,104 @@ mod tests {
                 maximized: true,
             }
         );
+    }
+
+    #[test]
+    fn sanitized_for_monitors_validates_visibility_across_layouts() {
+        let single = [(0, 0, 1920, 1080)];
+        let dual_right = [(0, 0, 1920, 1080), (1920, 0, 1920, 1080)];
+        let dual_left = [(-1920, 0, 1920, 1080), (0, 0, 1920, 1080)];
+
+        struct MonitorCase<'a> {
+            label: &'a str,
+            input: WindowState,
+            monitors: &'a [(i32, i32, u32, u32)],
+            expected_pos: Option<(i32, i32)>,
+        }
+
+        let cases = [
+            MonitorCase {
+                label: "off-screen right on single monitor resets position",
+                input: WindowState {
+                    x: Some(4000),
+                    y: Some(300),
+                    width: 1200,
+                    height: 800,
+                    maximized: false,
+                },
+                monitors: &single,
+                expected_pos: None,
+            },
+            MonitorCase {
+                label: "barely peeking corner (<50px) resets position",
+                input: WindowState {
+                    x: Some(1900),
+                    y: Some(1060),
+                    width: 1200,
+                    height: 800,
+                    maximized: false,
+                },
+                monitors: &single,
+                expected_pos: None,
+            },
+            MonitorCase {
+                label: "second monitor to the right is preserved",
+                input: WindowState {
+                    x: Some(2000),
+                    y: Some(100),
+                    width: 1200,
+                    height: 800,
+                    maximized: false,
+                },
+                monitors: &dual_right,
+                expected_pos: Some((2000, 100)),
+            },
+            MonitorCase {
+                label: "negative coordinates on left monitor are preserved",
+                input: WindowState {
+                    x: Some(-1800),
+                    y: Some(100),
+                    width: 1200,
+                    height: 800,
+                    maximized: false,
+                },
+                monitors: &dual_left,
+                expected_pos: Some((-1800, 100)),
+            },
+            MonitorCase {
+                label: "empty monitor list matches sanitized()",
+                input: WindowState {
+                    x: Some(4000),
+                    y: Some(300),
+                    width: 1200,
+                    height: 800,
+                    maximized: true,
+                },
+                monitors: &[],
+                expected_pos: Some((4000, 300)),
+            },
+        ];
+
+        for case in &cases {
+            let result = case.input.sanitized_for_monitors(case.monitors);
+            let sanitized = case.input.clone().sanitized();
+            assert_eq!(result.width, sanitized.width, "{}: width", case.label);
+            assert_eq!(result.height, sanitized.height, "{}: height", case.label);
+            assert_eq!(
+                result.maximized, sanitized.maximized,
+                "{}: maximized",
+                case.label
+            );
+            assert_eq!(
+                (result.x, result.y),
+                case.expected_pos
+                    .map_or((None, None), |(x, y)| (Some(x), Some(y))),
+                "{}: position",
+                case.label
+            );
+            if case.monitors.is_empty() {
+                assert_eq!(result, sanitized, "{}: empty monitors", case.label);
+            }
+        }
     }
 }

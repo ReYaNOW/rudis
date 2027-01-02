@@ -1007,7 +1007,9 @@ impl TextInput {
 
         match key {
             KeyCode::Enter => {
-                self.preedit = None;
+                if self.preedit.is_some() {
+                    return TextInputOutcome::Consumed;
+                }
                 if self.multiline && modifiers.shift {
                     self.insert_str("\n");
                     TextInputOutcome::Changed
@@ -1073,15 +1075,43 @@ impl TextInput {
             }
             KeyCode::Home => {
                 self.preedit = None;
-                self.cursor = 0;
+                self.cursor = if self.multiline {
+                    line_start_byte(&self.value, self.cursor)
+                } else {
+                    0
+                };
                 if !modifiers.shift {
-                    self.anchor = 0;
+                    self.anchor = self.cursor;
                 }
                 TextInputOutcome::Consumed
             }
             KeyCode::End => {
                 self.preedit = None;
-                self.cursor = self.value.len();
+                self.cursor = if self.multiline {
+                    line_end_byte(&self.value, self.cursor)
+                } else {
+                    self.value.len()
+                };
+                if !modifiers.shift {
+                    self.anchor = self.cursor;
+                }
+                TextInputOutcome::Consumed
+            }
+            KeyCode::Up if self.multiline => {
+                if self.preedit.is_some() {
+                    return TextInputOutcome::Consumed;
+                }
+                self.cursor = move_cursor_vertical(&self.value, self.cursor, -1);
+                if !modifiers.shift {
+                    self.anchor = self.cursor;
+                }
+                TextInputOutcome::Consumed
+            }
+            KeyCode::Down if self.multiline => {
+                if self.preedit.is_some() {
+                    return TextInputOutcome::Consumed;
+                }
+                self.cursor = move_cursor_vertical(&self.value, self.cursor, 1);
                 if !modifiers.shift {
                     self.anchor = self.cursor;
                 }
@@ -1550,4 +1580,416 @@ fn next_char_boundary(text: &str, byte: usize) -> usize {
         return text.len();
     };
     idx + ch.len_utf8()
+}
+
+fn line_start_byte(text: &str, byte: usize) -> usize {
+    let idx = clamp_char_boundary(text, byte);
+    text[..idx].rfind('\n').map_or(0, |pos| pos + 1)
+}
+
+fn line_end_byte(text: &str, byte: usize) -> usize {
+    let idx = clamp_char_boundary(text, byte);
+    text[idx..].find('\n').map_or(text.len(), |rel| idx + rel)
+}
+
+fn char_col_to_byte(line: &str, col_chars: usize) -> usize {
+    line.char_indices()
+        .nth(col_chars)
+        .map_or(line.len(), |(byte, _)| byte)
+}
+
+fn move_cursor_vertical(text: &str, byte: usize, delta_lines: isize) -> usize {
+    let idx = clamp_char_boundary(text, byte);
+    let cur_start = line_start_byte(text, idx);
+    let cur_end = line_end_byte(text, idx);
+    let col_chars = text[cur_start..idx].chars().count();
+
+    if delta_lines < 0 {
+        if cur_start == 0 {
+            return 0;
+        }
+        let prev_end = cur_start - 1;
+        let prev_start = line_start_byte(text, prev_end);
+        prev_start + char_col_to_byte(&text[prev_start..prev_end], col_chars)
+    } else if delta_lines > 0 {
+        if cur_end >= text.len() {
+            return text.len();
+        }
+        let next_start = cur_end + 1;
+        let next_end = line_end_byte(text, next_start);
+        next_start + char_col_to_byte(&text[next_start..next_end], col_chars)
+    } else {
+        idx
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn enter_event(shift: bool) -> UiInputEvent {
+        UiInputEvent::KeyDown {
+            key: KeyCode::Enter,
+            modifiers: Modifiers {
+                shift,
+                ..Modifiers::default()
+            },
+            physical_key: None,
+        }
+    }
+
+    #[test]
+    fn single_line_ime_enter_consumes_without_submitting_or_clearing_preedit() {
+        let mut ts = TextSystem::without_fallback();
+        let rect = Rect::new(0.0, 0.0, 320.0, 40.0);
+        let mut input = TextInput::single_line("placeholder");
+        input.set_focused(true);
+
+        let preedit = input.handle_event(
+            &UiInputEvent::ImePreedit {
+                text: "に".to_string(),
+                cursor: Some((0, "に".len())),
+            },
+            rect,
+            &mut ts,
+            1.0,
+        );
+        assert_eq!(preedit, TextInputOutcome::Consumed);
+        assert_eq!(input.preedit_text(), Some("に"));
+
+        let enter_during_ime = input.handle_event(&enter_event(false), rect, &mut ts, 1.0);
+        assert_eq!(enter_during_ime, TextInputOutcome::Consumed);
+        assert_eq!(input.preedit_text(), Some("に"));
+        assert!(input.value().is_empty());
+
+        let commit = input.handle_event(
+            &UiInputEvent::ImeCommit("日本".to_string()),
+            rect,
+            &mut ts,
+            1.0,
+        );
+        assert_eq!(commit, TextInputOutcome::Changed);
+        assert_eq!(input.preedit_text(), None);
+        assert_eq!(input.value(), "日本");
+
+        let enter_after_commit = input.handle_event(&enter_event(false), rect, &mut ts, 1.0);
+        assert_eq!(enter_after_commit, TextInputOutcome::Submitted);
+    }
+
+    #[test]
+    fn multiline_ime_enter_consumes_until_preedit_cleared() {
+        let mut ts = TextSystem::without_fallback();
+        let rect = Rect::new(0.0, 0.0, 320.0, 80.0);
+        let mut input = TextInput::multiline("message");
+        input.set_focused(true);
+
+        let preedit = input.handle_event(
+            &UiInputEvent::ImePreedit {
+                text: "に".to_string(),
+                cursor: Some((0, "に".len())),
+            },
+            rect,
+            &mut ts,
+            1.0,
+        );
+        assert_eq!(preedit, TextInputOutcome::Consumed);
+        assert_eq!(input.preedit_text(), Some("に"));
+
+        let enter_during_ime = input.handle_event(&enter_event(false), rect, &mut ts, 1.0);
+        assert_eq!(enter_during_ime, TextInputOutcome::Consumed);
+        assert_eq!(input.preedit_text(), Some("に"));
+
+        let shift_enter_during_ime = input.handle_event(&enter_event(true), rect, &mut ts, 1.0);
+        assert_eq!(shift_enter_during_ime, TextInputOutcome::Consumed);
+        assert_eq!(input.preedit_text(), Some("に"));
+        assert!(input.value().is_empty());
+
+        let clear = input.handle_event(
+            &UiInputEvent::ImePreedit {
+                text: String::new(),
+                cursor: None,
+            },
+            rect,
+            &mut ts,
+            1.0,
+        );
+        assert_eq!(clear, TextInputOutcome::Consumed);
+        assert_eq!(input.preedit_text(), None);
+
+        let enter_after_clear = input.handle_event(&enter_event(false), rect, &mut ts, 1.0);
+        assert_eq!(enter_after_clear, TextInputOutcome::Submitted);
+    }
+
+    fn key_event(key: KeyCode, shift: bool) -> UiInputEvent {
+        UiInputEvent::KeyDown {
+            key,
+            modifiers: Modifiers {
+                shift,
+                ..Modifiers::default()
+            },
+            physical_key: None,
+        }
+    }
+
+    #[test]
+    fn multiline_home_end_and_vertical_navigation_ascii_and_accented() {
+        let mut ts = TextSystem::without_fallback();
+        let rect = Rect::new(0.0, 0.0, 320.0, 120.0);
+        let mut input = TextInput::multiline("message").with_value("ab\ncd\né");
+        input.set_focused(true);
+        assert_eq!(input.cursor(), "ab\ncd\né".len());
+
+        // Home moves to start of current line ("é"), not byte 0.
+        assert_eq!(
+            input.handle_event(&key_event(KeyCode::Home, false), rect, &mut ts, 1.0),
+            TextInputOutcome::Consumed
+        );
+        assert_eq!(input.cursor(), "ab\ncd\n".len());
+        assert_eq!(input.selection_range(), None);
+
+        // End moves to end of current line ("é").
+        assert_eq!(
+            input.handle_event(&key_event(KeyCode::End, false), rect, &mut ts, 1.0),
+            TextInputOutcome::Consumed
+        );
+        assert_eq!(input.cursor(), "ab\ncd\né".len());
+
+        // Down on last line stays at end of last line.
+        assert_eq!(
+            input.handle_event(&key_event(KeyCode::Down, false), rect, &mut ts, 1.0),
+            TextInputOutcome::Consumed
+        );
+        assert_eq!(input.cursor(), "ab\ncd\né".len());
+
+        // Up from col 1 of "é" goes to col 1 of "cd" ("ab\nc|d\né").
+        assert_eq!(
+            input.handle_event(&key_event(KeyCode::Up, false), rect, &mut ts, 1.0),
+            TextInputOutcome::Consumed
+        );
+        assert_eq!(input.cursor(), "ab\nc".len());
+        assert!(input.value().is_char_boundary(input.cursor()));
+
+        // End on middle line goes to end of "cd", not end of whole value.
+        assert_eq!(
+            input.handle_event(&key_event(KeyCode::End, false), rect, &mut ts, 1.0),
+            TextInputOutcome::Consumed
+        );
+        assert_eq!(input.cursor(), "ab\ncd".len());
+
+        // Down from col 2 of "cd" clamps to end of 1-char "é" on UTF-8 boundary.
+        assert_eq!(
+            input.handle_event(&key_event(KeyCode::Down, false), rect, &mut ts, 1.0),
+            TextInputOutcome::Consumed
+        );
+        assert_eq!(input.cursor(), "ab\ncd\né".len());
+        assert!(input.value().is_char_boundary(input.cursor()));
+
+        // Up twice reaches col 1 of first line ("a|b"), third Up moves to byte 0.
+        assert_eq!(
+            input.handle_event(&key_event(KeyCode::Up, false), rect, &mut ts, 1.0),
+            TextInputOutcome::Consumed
+        );
+        assert_eq!(input.cursor(), "ab\nc".len());
+        assert_eq!(
+            input.handle_event(&key_event(KeyCode::Up, false), rect, &mut ts, 1.0),
+            TextInputOutcome::Consumed
+        );
+        assert_eq!(input.cursor(), "a".len());
+        assert_eq!(
+            input.handle_event(&key_event(KeyCode::Up, false), rect, &mut ts, 1.0),
+            TextInputOutcome::Consumed
+        );
+        assert_eq!(input.cursor(), 0);
+    }
+
+    #[test]
+    fn multiline_vertical_navigation_cyrillic_and_empty_lines() {
+        let mut ts = TextSystem::without_fallback();
+        let rect = Rect::new(0.0, 0.0, 320.0, 120.0);
+        let text = "привет\nмир\n!";
+        let mut input = TextInput::multiline("message").with_value(text);
+        input.set_focused(true);
+
+        // Start at end of "!", col 1 -> Up to col 1 of "мир" ("привет\nм|ир").
+        assert_eq!(
+            input.handle_event(&key_event(KeyCode::Up, false), rect, &mut ts, 1.0),
+            TextInputOutcome::Consumed
+        );
+        assert_eq!(input.cursor(), "привет\nм".len());
+        assert!(text.is_char_boundary(input.cursor()));
+
+        // Up to col 1 of "привет" ("п|ривет").
+        assert_eq!(
+            input.handle_event(&key_event(KeyCode::Up, false), rect, &mut ts, 1.0),
+            TextInputOutcome::Consumed
+        );
+        assert_eq!(input.cursor(), "п".len());
+        assert!(text.is_char_boundary(input.cursor()));
+
+        // End of "привет" (col 6) -> Down clamps to end of "мир" (col 3), then "!" (col 1).
+        assert_eq!(
+            input.handle_event(&key_event(KeyCode::End, false), rect, &mut ts, 1.0),
+            TextInputOutcome::Consumed
+        );
+        assert_eq!(input.cursor(), "привет".len());
+        assert_eq!(
+            input.handle_event(&key_event(KeyCode::Down, false), rect, &mut ts, 1.0),
+            TextInputOutcome::Consumed
+        );
+        assert_eq!(input.cursor(), "привет\nмир".len());
+        assert_eq!(
+            input.handle_event(&key_event(KeyCode::Down, false), rect, &mut ts, 1.0),
+            TextInputOutcome::Consumed
+        );
+        assert_eq!(input.cursor(), text.len());
+
+        // Empty middle line: "a\n\nb".
+        let mut empty_mid = TextInput::multiline("message").with_value("a\n\nb");
+        empty_mid.set_focused(true);
+        // Move to end of first line ("a|").
+        assert_eq!(
+            empty_mid.handle_event(&key_event(KeyCode::Up, false), rect, &mut ts, 1.0),
+            TextInputOutcome::Consumed
+        );
+        assert_eq!(empty_mid.cursor(), "a\n".len());
+        assert_eq!(
+            empty_mid.handle_event(&key_event(KeyCode::Home, false), rect, &mut ts, 1.0),
+            TextInputOutcome::Consumed
+        );
+        assert_eq!(empty_mid.cursor(), "a\n".len());
+        assert_eq!(
+            empty_mid.handle_event(&key_event(KeyCode::End, false), rect, &mut ts, 1.0),
+            TextInputOutcome::Consumed
+        );
+        assert_eq!(empty_mid.cursor(), "a\n".len());
+        // Down from empty middle line goes to start of "b".
+        assert_eq!(
+            empty_mid.handle_event(&key_event(KeyCode::Down, false), rect, &mut ts, 1.0),
+            TextInputOutcome::Consumed
+        );
+        assert_eq!(empty_mid.cursor(), "a\n\n".len());
+        // Up twice reaches start of "a".
+        assert_eq!(
+            empty_mid.handle_event(&key_event(KeyCode::Up, false), rect, &mut ts, 1.0),
+            TextInputOutcome::Consumed
+        );
+        assert_eq!(empty_mid.cursor(), "a\n".len());
+        assert_eq!(
+            empty_mid.handle_event(&key_event(KeyCode::Up, false), rect, &mut ts, 1.0),
+            TextInputOutcome::Consumed
+        );
+        assert_eq!(empty_mid.cursor(), 0);
+    }
+
+    #[test]
+    fn multiline_shift_navigation_selects_and_ime_preedit_is_preserved() {
+        let mut ts = TextSystem::without_fallback();
+        let rect = Rect::new(0.0, 0.0, 320.0, 120.0);
+        let text = "ab\ncd\né";
+        let mut input = TextInput::multiline("message").with_value(text);
+        input.set_focused(true);
+
+        // Shift+Home selects current line ("é").
+        assert_eq!(
+            input.handle_event(&key_event(KeyCode::Home, true), rect, &mut ts, 1.0),
+            TextInputOutcome::Consumed
+        );
+        assert_eq!(
+            input.selection_range(),
+            Some(("ab\ncd\n".len(), text.len()))
+        );
+
+        // Shift+Up extends selection to start of "cd".
+        assert_eq!(
+            input.handle_event(&key_event(KeyCode::Up, true), rect, &mut ts, 1.0),
+            TextInputOutcome::Consumed
+        );
+        assert_eq!(input.selection_range(), Some(("ab\n".len(), text.len())));
+
+        // Shift+Down shrinks selection back to start of "é".
+        assert_eq!(
+            input.handle_event(&key_event(KeyCode::Down, true), rect, &mut ts, 1.0),
+            TextInputOutcome::Consumed
+        );
+        assert_eq!(
+            input.selection_range(),
+            Some(("ab\ncd\n".len(), text.len()))
+        );
+
+        // Collapse to start of middle line, then Shift+End selects "cd".
+        assert_eq!(
+            input.handle_event(&key_event(KeyCode::Up, false), rect, &mut ts, 1.0),
+            TextInputOutcome::Consumed
+        );
+        assert_eq!(input.cursor(), "ab\n".len());
+        assert_eq!(input.selection_range(), None);
+        assert_eq!(
+            input.handle_event(&key_event(KeyCode::End, true), rect, &mut ts, 1.0),
+            TextInputOutcome::Consumed
+        );
+        assert_eq!(
+            input.selection_range(),
+            Some(("ab\n".len(), "ab\ncd".len()))
+        );
+
+        // While IME preedit is active, Up/Down are consumed without clearing preedit or moving cursor.
+        let cursor_before_ime = input.cursor();
+        assert_eq!(
+            input.handle_event(
+                &UiInputEvent::ImePreedit {
+                    text: "に".to_string(),
+                    cursor: Some((0, "に".len())),
+                },
+                rect,
+                &mut ts,
+                1.0,
+            ),
+            TextInputOutcome::Consumed
+        );
+        assert_eq!(
+            input.handle_event(&key_event(KeyCode::Up, false), rect, &mut ts, 1.0),
+            TextInputOutcome::Consumed
+        );
+        assert_eq!(input.preedit_text(), Some("に"));
+        assert_eq!(input.cursor(), cursor_before_ime);
+        assert_eq!(
+            input.handle_event(&key_event(KeyCode::Down, false), rect, &mut ts, 1.0),
+            TextInputOutcome::Consumed
+        );
+        assert_eq!(input.preedit_text(), Some("に"));
+        assert_eq!(input.cursor(), cursor_before_ime);
+    }
+
+    #[test]
+    fn single_line_home_end_and_vertical_keys() {
+        let mut ts = TextSystem::without_fallback();
+        let rect = Rect::new(0.0, 0.0, 320.0, 40.0);
+        let mut input = TextInput::single_line("search").with_value("привет");
+        input.set_focused(true);
+
+        // Single-line Up/Down are ignored.
+        assert_eq!(
+            input.handle_event(&key_event(KeyCode::Up, false), rect, &mut ts, 1.0),
+            TextInputOutcome::Ignored
+        );
+        assert_eq!(
+            input.handle_event(&key_event(KeyCode::Down, false), rect, &mut ts, 1.0),
+            TextInputOutcome::Ignored
+        );
+
+        // Home/End move to start/end of full value, Shift+Home selects all.
+        assert_eq!(
+            input.handle_event(&key_event(KeyCode::Home, true), rect, &mut ts, 1.0),
+            TextInputOutcome::Consumed
+        );
+        assert_eq!(input.cursor(), 0);
+        assert_eq!(input.selection_range(), Some((0, "привет".len())));
+
+        assert_eq!(
+            input.handle_event(&key_event(KeyCode::End, false), rect, &mut ts, 1.0),
+            TextInputOutcome::Consumed
+        );
+        assert_eq!(input.cursor(), "привет".len());
+        assert_eq!(input.selection_range(), None);
+    }
 }

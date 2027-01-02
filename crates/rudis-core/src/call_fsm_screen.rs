@@ -6,8 +6,7 @@ use uuid::Uuid;
 use crate::store::AppState;
 use crate::traits::{
     LocalScreenShareState, MediaEngine, MediaEvent, RemoteScreenState, ScreenAudioMode,
-    ScreenContentType, ScreenFrameRate, ScreenResolution, ScreenShareConfig, ScreenSourceKind,
-    VoiceMode,
+    ScreenContentType, ScreenFrameRate, ScreenResolution, ScreenShareConfig, VoiceMode,
 };
 use crate::ui_contract::{CallParticipantView, ConnectionQuality, CoreCommand};
 
@@ -21,7 +20,12 @@ impl CallFsm {
         media: &dyn MediaEngine,
         state: &mut AppState,
     ) {
-        if state.active_call.is_none() {
+        if state.active_call.as_ref().is_none_or(|active| {
+            active
+                .local_screen_share
+                .as_ref()
+                .is_some_and(|local| local.starting)
+        }) {
             return;
         }
         if let Err(err) = media.start_screen_share(config.clone()) {
@@ -239,8 +243,19 @@ impl CallFsm {
     }
 
     /// Handles screen-sharing [`MediaEvent`] variants.
-    pub(super) fn on_screen_media_event(&mut self, event: MediaEvent, state: &mut AppState) {
+    pub(super) fn on_screen_media_event(
+        &mut self,
+        event: MediaEvent,
+        media: &dyn MediaEngine,
+        state: &mut AppState,
+    ) {
         if state.active_call.is_none() {
+            if matches!(
+                event,
+                MediaEvent::ScreenShareStarted { .. } | MediaEvent::ScreenShareUpdated { .. }
+            ) {
+                let _ = media.stop_screen_share();
+            }
             return;
         }
         match event {
@@ -250,32 +265,19 @@ impl CallFsm {
                 fps,
                 audio_active,
             } => {
-                if let Some(active) = state.active_call.as_mut() {
-                    if let Some(local) = active.local_screen_share.as_mut() {
-                        local.width = width;
-                        local.height = height;
-                        local.fps = fps;
-                        local.audio_active = audio_active;
-                        local.starting = false;
-                    } else {
-                        active.local_screen_share = Some(LocalScreenShareState {
-                            config: ScreenShareConfig {
-                                source_id: String::new(),
-                                source_kind: ScreenSourceKind::Monitor,
-                                resolution: ScreenResolution::default(),
-                                fps: ScreenFrameRate::default(),
-                                content_type: ScreenContentType::default(),
-                                audio_mode: ScreenAudioMode::None,
-                            },
-                            width,
-                            height,
-                            fps,
-                            audio_active,
-                            audio_warning: None,
-                            starting: false,
-                        });
-                    }
+                if let Some(active) = state.active_call.as_mut()
+                    && let Some(local) = active.local_screen_share.as_mut()
+                {
+                    local.width = width;
+                    local.height = height;
+                    local.fps = fps;
+                    local.audio_active = audio_active;
+                    local.starting = false;
                     state.bump_revision();
+                } else {
+                    // Fail-closed: never allow an unexpected screen-share broadcast
+                    // without a visible local UI indicator and stop button.
+                    let _ = media.stop_screen_share();
                 }
             }
             MediaEvent::ScreenShareUpdated {
@@ -293,6 +295,8 @@ impl CallFsm {
                     local.audio_active = audio_active;
                     local.starting = false;
                     state.bump_revision();
+                } else {
+                    let _ = media.stop_screen_share();
                 }
             }
             MediaEvent::ScreenShareStopped { reason } => {

@@ -252,7 +252,7 @@ mod tests {
         let snap = AppStateSnapshot::default();
         assert_eq!(snap.auth_phase, AuthPhase::LoggedOut);
         assert_eq!(snap.ws_state, WsConnectionState::Disconnected);
-        assert!(snap.settings.minimize_to_tray);
+        assert!(!snap.settings.minimize_to_tray);
         assert!(snap.settings.notifications_enabled);
         assert!(snap.settings.sounds_enabled);
         assert!(!snap.settings.autoscroll_on_typing);

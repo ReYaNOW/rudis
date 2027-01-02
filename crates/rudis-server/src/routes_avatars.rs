@@ -19,7 +19,10 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::{AppError, AuthUser, UserRateScope};
-use crate::routes_attachments::{TempFileGuard, hex_encode, map_media_error};
+use crate::routes_attachments::{
+    IMAGE_TRANSCODE_ACQUIRE_TIMEOUT, TempFileGuard, acquire_transcode_permit, hex_encode,
+    map_media_error,
+};
 use crate::routes_auth::{broadcast_user_updated, row_to_user_dto};
 
 /// Maximum raw upload size accepted for a user avatar (8 MiB).
@@ -118,17 +121,9 @@ pub async fn put_my_avatar(
         ));
     }
 
-    let permit = state
-        .image_transcode_sem
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| {
-            AppError::new(
-                ErrorCode::ServiceUnavailable,
-                "image transcoder unavailable",
-            )
-        })?;
+    let permit =
+        acquire_transcode_permit(&state.image_transcode_sem, IMAGE_TRANSCODE_ACQUIRE_TIMEOUT)
+            .await?;
 
     let processed = tokio::task::spawn_blocking(move || {
         let _permit = permit;

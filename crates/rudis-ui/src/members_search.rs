@@ -367,6 +367,8 @@ impl MembersSearchState {
         self.modal = ActiveModal::CreateGroup;
         self.title_input.set_value("");
         self.title_input.set_focused(true);
+        self.user_filter_input.set_value("");
+        self.user_filter_input.set_focused(false);
         self.selected_member_ids.clear();
         self.modal_list_scroll.set_offset_dp(0.0, 1.0);
     }
@@ -557,6 +559,8 @@ impl MembersSearchState {
     ) -> Vec<UiAction> {
         let mut actions = Vec::new();
         if !self.panel_open || panel_rect.w <= 0.0 {
+            self.panel_layout = MembersPanelLayout::default();
+            self.hovered_panel_btn = None;
             return actions;
         }
         let s = safe_scale(scale);
@@ -1109,6 +1113,8 @@ impl MembersSearchState {
         scale: f32,
     ) {
         if !self.panel_open || panel_rect.w <= 0.0 {
+            self.panel_layout = MembersPanelLayout::default();
+            self.hovered_panel_btn = None;
             return;
         }
         let s = safe_scale(scale);
@@ -2072,5 +2078,50 @@ mod tests {
         // Even if server_results only contains stale/foreign entries, none leak into "бета".
         state.search_results = vec![stale_alpha, other_chat_beta];
         assert!(ui.effective_search_results(&state, "бета").is_empty());
+    }
+
+    #[test]
+    fn open_create_group_clears_stale_user_filter() {
+        let alice = rudis_proto::UserSummaryDto {
+            id: Uuid::new_v4(),
+            username: Some("alice".to_string()),
+            display_name: "Alice".to_string(),
+            kind: UserKind::Registered,
+            online: true,
+            last_seen_at: None,
+            avatar_hash: None,
+        };
+        let bob = rudis_proto::UserSummaryDto {
+            id: Uuid::new_v4(),
+            username: Some("bob".to_string()),
+            display_name: "Bob".to_string(),
+            kind: UserKind::Registered,
+            online: false,
+            last_seen_at: None,
+            avatar_hash: None,
+        };
+        let state = AppStateSnapshot {
+            directory_users: vec![alice.clone(), bob.clone()],
+            ..AppStateSnapshot::default()
+        };
+
+        let mut ui = MembersSearchState::new();
+        ui.open_create_dm();
+        ui.user_filter_input.set_value("alice");
+        assert_eq!(ui.modal_candidate_users(&state).len(), 1);
+        assert_eq!(ui.modal_candidate_users(&state)[0].id, alice.id);
+
+        ui.close_modal();
+        ui.open_create_group();
+
+        assert!(ui.user_filter_input.value().is_empty());
+        assert!(!ui.user_filter_input.is_focused());
+        assert!(ui.title_input.is_focused());
+        let candidate_ids: Vec<Uuid> = ui
+            .modal_candidate_users(&state)
+            .into_iter()
+            .map(|u| u.id)
+            .collect();
+        assert_eq!(candidate_ids, vec![alice.id, bob.id]);
     }
 }

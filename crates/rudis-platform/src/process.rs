@@ -6,12 +6,13 @@ use std::process::{
     Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const DROP_GRACE_PERIOD: Duration = Duration::from_millis(200);
+const PIPE_READER_GRACE_PERIOD: Duration = Duration::from_secs(2);
 const PROCESS_OUTPUT_CHANNEL_CAPACITY: usize = 256;
 const PROCESS_OUTPUT_LINE_LIMIT: usize = 16 * 1024;
 
@@ -36,7 +37,7 @@ pub struct ManagedChild {
 impl ManagedChild {
     pub fn spawn(command: &mut Command) -> io::Result<Self> {
         configure_managed_command(command);
-        let mut child = command.spawn()?;
+        let mut child = spawn_with_etxtbsy_retry(command)?;
         let tree = match ProcessTree::attach_std_child(&child) {
             Ok(tree) => tree,
             Err(error) => {
@@ -199,9 +200,8 @@ impl ProcessTree {
         if !self.active {
             return;
         }
-        if self.terminate_forcefully().is_ok() {
-            self.active = false;
-        }
+        let _ = self.terminate_forcefully();
+        self.active = false;
     }
 }
 
@@ -336,7 +336,7 @@ pub fn spawn_detached_with_stdin(command: &mut Command, stdin: Stdio) -> io::Res
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
-        let child = command.spawn()?;
+        let child = spawn_with_etxtbsy_retry(command)?;
         Ok(child.id())
     }
 
@@ -350,11 +350,11 @@ pub fn spawn_detached_with_stdin(command: &mut Command, stdin: Stdio) -> io::Res
 
         let base_flags = CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS;
         command.creation_flags(base_flags | CREATE_BREAKAWAY_FROM_JOB);
-        match command.spawn() {
+        match spawn_with_etxtbsy_retry(command) {
             Ok(child) => Ok(child.id()),
             Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
                 command.creation_flags(base_flags);
-                let child = command.spawn()?;
+                let child = spawn_with_etxtbsy_retry(command)?;
                 Ok(child.id())
             }
             Err(error) => Err(error),
@@ -363,7 +363,7 @@ pub fn spawn_detached_with_stdin(command: &mut Command, stdin: Stdio) -> io::Res
 
     #[cfg(not(any(unix, windows)))]
     {
-        let child = command.spawn()?;
+        let child = spawn_with_etxtbsy_retry(command)?;
         Ok(child.id())
     }
 }
@@ -371,6 +371,29 @@ pub fn spawn_detached_with_stdin(command: &mut Command, stdin: Stdio) -> io::Res
 /// Spawns a detached child process with null stdin, stdout, and stderr.
 pub fn spawn_detached(command: &mut Command) -> io::Result<u32> {
     spawn_detached_with_stdin(command, Stdio::null())
+}
+
+#[cfg(unix)]
+fn spawn_with_etxtbsy_retry(command: &mut Command) -> io::Result<Child> {
+    const RETRY_DELAYS_MS: [u64; 6] = [5, 10, 20, 40, 80, 120];
+    for delay_ms in RETRY_DELAYS_MS {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(error)
+                if error.kind() == io::ErrorKind::ExecutableFileBusy
+                    || error.raw_os_error() == Some(libc::ETXTBSY) =>
+            {
+                thread::sleep(Duration::from_millis(delay_ms));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    command.spawn()
+}
+
+#[cfg(not(unix))]
+fn spawn_with_etxtbsy_retry(command: &mut Command) -> io::Result<Child> {
+    command.spawn()
 }
 
 fn configure_managed_command(command: &mut Command) {
@@ -502,7 +525,10 @@ where
         Ok(reader) => reader,
         Err(error) => {
             let _ = child.terminate(DROP_GRACE_PERIOD);
-            let _ = join_line_reader(stdout_reader);
+            wait_for_reader_until(&stdout_reader, Instant::now() + PIPE_READER_GRACE_PERIOD);
+            if stdout_reader.is_finished() {
+                let _ = join_line_reader(stdout_reader);
+            }
             return Err(error);
         }
     };
@@ -536,13 +562,26 @@ where
         }
     };
 
-    while !stdout_reader.is_finished() || !stderr_reader.is_finished() {
+    let reader_deadline = Instant::now() + PIPE_READER_GRACE_PERIOD;
+    while (!stdout_reader.is_finished() || !stderr_reader.is_finished())
+        && Instant::now() < reader_deadline
+    {
         drain_process_lines(&rx, &mut on_line);
         thread::sleep(Duration::from_millis(1));
     }
     drain_process_lines(&rx, &mut on_line);
-    let stdout_result = join_line_reader(stdout_reader);
-    let stderr_result = join_line_reader(stderr_reader);
+    let stdout_result = if stdout_reader.is_finished() {
+        join_line_reader(stdout_reader)
+    } else {
+        drop(stdout_reader);
+        Ok(())
+    };
+    let stderr_result = if stderr_reader.is_finished() {
+        join_line_reader(stderr_reader)
+    } else {
+        drop(stderr_reader);
+        Ok(())
+    };
     stdout_result?;
     stderr_result?;
     result
@@ -632,12 +671,18 @@ where
         .take_stderr()
         .ok_or_else(|| io::Error::other("child stderr was not piped"))?;
     let stdout_reader = crate::spawn_named("rudis-process-stdout", move || read_stdout(stdout))?;
-    let stderr_reader = match crate::spawn_named("rudis-process-stderr", move || read_pipe(stderr))
-    {
+    let stderr_buffer = Arc::new(Mutex::new(Vec::new()));
+    let stderr_buffer_reader = Arc::clone(&stderr_buffer);
+    let stderr_reader = match crate::spawn_named("rudis-process-stderr", move || {
+        read_pipe_shared(stderr, stderr_buffer_reader)
+    }) {
         Ok(reader) => reader,
         Err(error) => {
             let _ = child.terminate(DROP_GRACE_PERIOD);
-            let _ = join_pipe_reader(stdout_reader);
+            wait_for_reader_until(&stdout_reader, Instant::now() + PIPE_READER_GRACE_PERIOD);
+            if stdout_reader.is_finished() {
+                let _ = join_pipe_reader(stdout_reader);
+            }
             return Err(error);
         }
     };
@@ -646,8 +691,7 @@ where
     let status = loop {
         if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
             let _ = child.terminate(DROP_GRACE_PERIOD);
-            let _ = stdout_reader.join();
-            let _ = stderr_reader.join();
+            detach_or_join_readers(stdout_reader, stderr_reader);
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "process was cancelled",
@@ -658,8 +702,7 @@ where
         }
         if Instant::now() >= deadline {
             let _ = child.terminate(DROP_GRACE_PERIOD);
-            let _ = stdout_reader.join();
-            let _ = stderr_reader.join();
+            detach_or_join_readers(stdout_reader, stderr_reader);
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("process exceeded timeout of {} ms", timeout.as_millis()),
@@ -670,8 +713,27 @@ where
         );
     };
 
-    let stdout = join_pipe_reader(stdout_reader)?;
-    let stderr = join_pipe_reader(stderr_reader)?;
+    wait_for_readers_until(
+        &stdout_reader,
+        &stderr_reader,
+        Instant::now() + PIPE_READER_GRACE_PERIOD,
+    );
+    let stdout = if stdout_reader.is_finished() {
+        join_pipe_reader(stdout_reader)?
+    } else {
+        drop(stdout_reader);
+        drop(stderr_reader);
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "process stdout reader did not reach EOF after child exit",
+        ));
+    };
+    if stderr_reader.is_finished() {
+        join_pipe_reader(stderr_reader)?;
+    } else {
+        drop(stderr_reader);
+    }
+    let stderr = take_shared_bytes(&stderr_buffer);
     Ok(StreamedOutput {
         status,
         stdout,
@@ -683,6 +745,61 @@ fn read_pipe(mut pipe: impl Read) -> io::Result<Vec<u8>> {
     let mut data = Vec::new();
     pipe.read_to_end(&mut data)?;
     Ok(data)
+}
+
+fn read_pipe_shared(mut pipe: impl Read, buffer: Arc<Mutex<Vec<u8>>>) -> io::Result<()> {
+    let mut chunk = [0u8; 4096];
+    loop {
+        let read = pipe.read(&mut chunk)?;
+        if read == 0 {
+            return Ok(());
+        }
+        if let Ok(mut guard) = buffer.lock() {
+            guard.extend_from_slice(&chunk[..read]);
+        }
+    }
+}
+
+fn take_shared_bytes(buffer: &Mutex<Vec<u8>>) -> Vec<u8> {
+    match buffer.lock() {
+        Ok(mut guard) => std::mem::take(&mut *guard),
+        Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+    }
+}
+
+fn wait_for_reader_until<T>(reader: &thread::JoinHandle<T>, deadline: Instant) {
+    while !reader.is_finished() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn wait_for_readers_until<T, U>(
+    stdout_reader: &thread::JoinHandle<T>,
+    stderr_reader: &thread::JoinHandle<U>,
+    deadline: Instant,
+) {
+    while (!stdout_reader.is_finished() || !stderr_reader.is_finished())
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn detach_or_join_readers<T, U>(
+    stdout_reader: thread::JoinHandle<T>,
+    stderr_reader: thread::JoinHandle<U>,
+) {
+    wait_for_readers_until(
+        &stdout_reader,
+        &stderr_reader,
+        Instant::now() + PIPE_READER_GRACE_PERIOD,
+    );
+    if stdout_reader.is_finished() {
+        let _ = stdout_reader.join();
+    }
+    if stderr_reader.is_finished() {
+        let _ = stderr_reader.join();
+    }
 }
 
 fn join_pipe_reader<T>(handle: thread::JoinHandle<io::Result<T>>) -> io::Result<T> {
@@ -819,7 +936,7 @@ mod tests {
         let mut child = ManagedChild::spawn(&mut command).unwrap();
         assert!(
             child
-                .wait_timeout(Duration::from_secs(1))
+                .wait_timeout(Duration::from_secs(5))
                 .unwrap()
                 .is_some()
         );
@@ -948,10 +1065,10 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(unix, target_os = "windows"))]
     struct TempDirGuard(PathBuf);
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(unix, target_os = "windows"))]
     impl TempDirGuard {
         fn new(prefix: &str) -> Self {
             let dir = std::env::temp_dir().join(format!("{prefix}-{}", crate::next_operation_id()));
@@ -964,7 +1081,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(unix, target_os = "windows"))]
     impl Drop for TempDirGuard {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
@@ -1241,6 +1358,230 @@ mod tests {
                 .expect("read marker output after EOF")
                 .trim(),
             "rudis-win-eof-marker"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn concurrent_script_creation_and_spawn_retries_etxtbsy() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{Arc, Barrier};
+
+        const THREADS: usize = 8;
+        const ITERATIONS: usize = 16;
+
+        let root = Arc::new(std::env::temp_dir().join(format!(
+            "rudis-platform-etxtbsy-{}",
+            crate::next_operation_id()
+        )));
+        std::fs::create_dir_all(root.as_ref()).expect("create temp test dir");
+        let barrier = Arc::new(Barrier::new(THREADS));
+
+        let mut handles = Vec::with_capacity(THREADS);
+        for thread_idx in 0..THREADS {
+            let root = Arc::clone(&root);
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                for iter in 0..ITERATIONS {
+                    let script_path = root.join(format!("script-{thread_idx}-{iter}.sh"));
+                    std::fs::write(&script_path, b"#!/bin/sh\nprintf ok\n")
+                        .expect("write temp script");
+                    let perms = std::fs::Permissions::from_mode(0o755);
+                    std::fs::set_permissions(&script_path, perms).expect("chmod temp script");
+
+                    let mut command = Command::new(&script_path);
+                    let output = run_command_output(&mut command, Duration::from_secs(5))
+                        .unwrap_or_else(|error| {
+                            panic!(
+                                "thread {thread_idx} iter {iter} failed ({:?}): {error}",
+                                error.kind()
+                            )
+                        });
+                    assert!(
+                        output.status.success(),
+                        "temp script exited with {:?}",
+                        output.status.code()
+                    );
+                    assert_eq!(output.stdout, b"ok");
+                }
+            }));
+        }
+
+        for handle in handles {
+            handle.join().expect("worker thread panicked");
+        }
+        let _ = std::fs::remove_dir_all(root.as_ref());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_process_tree_disarms_active_unconditionally_after_owner_exit() {
+        let mut command = sh_command();
+        command
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = ManagedChild::spawn(&mut command).expect("spawn short-lived child");
+        let status = child
+            .wait_timeout(Duration::from_secs(5))
+            .expect("wait_timeout")
+            .expect("child should exit promptly");
+        assert!(status.success());
+        assert!(
+            !child.tree.active,
+            "ProcessTree must disarm active after owner exit"
+        );
+
+        let mut synthetic = ProcessTree {
+            process_group: i32::MAX,
+            active: true,
+        };
+        synthetic.finish_after_owner_exit();
+        assert!(
+            !synthetic.active,
+            "finish_after_owner_exit must clear active unconditionally"
+        );
+
+        // Verify that dropping a disarmed ProcessTree does not kill a live process with that PGID.
+        let mut sleeper_cmd = sh_command();
+        sleeper_cmd
+            .args(["-c", "sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut sleeper = ManagedChild::spawn(&mut sleeper_cmd).expect("spawn sleeper");
+        let sleeper_pgid = i32::try_from(sleeper.child.id()).expect("pid fits i32");
+        let disarmed = ProcessTree {
+            process_group: sleeper_pgid,
+            active: false,
+        };
+        drop(disarmed);
+        assert!(
+            sleeper.try_wait().expect("try_wait sleeper").is_none(),
+            "dropping a disarmed ProcessTree must not signal a reused PGID"
+        );
+        sleeper
+            .terminate(Duration::from_millis(200))
+            .expect("terminate sleeper");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore]
+    fn unix_detached_stderr_grandchild_helper() {
+        use std::io::Write;
+
+        let Some(pid_path) = std::env::var_os("RUDIS_TEST_DETACHED_STDERR_PID_PATH") else {
+            return;
+        };
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            unsafe {
+                let _ = libc::setsid();
+                let _ = libc::close(libc::STDOUT_FILENO);
+                libc::sleep(30);
+                libc::_exit(0);
+            }
+        }
+        std::fs::write(&pid_path, pid.to_string()).expect("write grandchild pid");
+        let mut stdout = io::stdout();
+        stdout
+            .write_all(b"rudis-detached-stderr-ok\n")
+            .expect("write stdout marker");
+        stdout.flush().expect("flush stdout");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_run_command_returns_promptly_when_detached_grandchild_holds_stderr() {
+        struct PidKillGuard(Option<i32>);
+
+        impl Drop for PidKillGuard {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0 {
+                    unsafe {
+                        let _ = libc::kill(pid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+
+        let dir = TempDirGuard::new("rudis-unix-detached-stderr");
+
+        // 1. run_command_output must return within the reader grace timeout (<5s).
+        let pid_file_out = dir.path().join("grandchild-out.pid");
+        let mut cmd_out = Command::new(std::env::current_exe().expect("current_exe"));
+        cmd_out
+            .args([
+                "--exact",
+                "process::tests::unix_detached_stderr_grandchild_helper",
+                "--ignored",
+                "--nocapture",
+                "--quiet",
+            ])
+            .env("RUDIS_TEST_DETACHED_STDERR_PID_PATH", &pid_file_out);
+        let started = Instant::now();
+        let output_res = run_command_output(&mut cmd_out, Duration::from_secs(10));
+        let _guard_out = PidKillGuard(
+            std::fs::read_to_string(&pid_file_out)
+                .ok()
+                .and_then(|text| text.trim().parse::<i32>().ok()),
+        );
+        let output = output_res.expect("run_command_output should not hang on inherited stderr");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "run_command_output took {:?}, expected < 5s",
+            started.elapsed()
+        );
+        assert!(output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("rudis-detached-stderr-ok"),
+            "stdout marker missing: {:?}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+
+        // 2. run_command_streaming_cancelable must also return within <5s.
+        let pid_file_stream = dir.path().join("grandchild-stream.pid");
+        let mut cmd_stream = Command::new(std::env::current_exe().expect("current_exe"));
+        cmd_stream
+            .args([
+                "--exact",
+                "process::tests::unix_detached_stderr_grandchild_helper",
+                "--ignored",
+                "--nocapture",
+                "--quiet",
+            ])
+            .env("RUDIS_TEST_DETACHED_STDERR_PID_PATH", &pid_file_stream);
+        let cancel = AtomicBool::new(false);
+        let mut lines = Vec::new();
+        let started = Instant::now();
+        let status_res = run_command_streaming_cancelable(
+            &mut cmd_stream,
+            Duration::from_secs(10),
+            &cancel,
+            |stream, line| lines.push((stream, line)),
+        );
+        let _guard_stream = PidKillGuard(
+            std::fs::read_to_string(&pid_file_stream)
+                .ok()
+                .and_then(|text| text.trim().parse::<i32>().ok()),
+        );
+        let status = status_res
+            .expect("run_command_streaming_cancelable should not hang on inherited stderr");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "run_command_streaming_cancelable took {:?}, expected < 5s",
+            started.elapsed()
+        );
+        assert!(status.success());
+        assert!(
+            lines.iter().any(|(stream, line)| {
+                *stream == ProcessOutputStream::Stdout && line == "rudis-detached-stderr-ok"
+            }),
+            "streaming stdout marker missing: {lines:?}"
         );
     }
 }

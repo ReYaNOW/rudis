@@ -526,6 +526,7 @@ impl SidebarState {
                         }
                         TextInputOutcome::Changed => {
                             self.scroll.set_offset_dp(0.0, s);
+                            self.compute_layout(snapshot, panel_rect, s);
                         }
                         _ => {}
                     }
@@ -1353,3 +1354,7 @@ pub(crate) fn draw_icon_pill_sized(
 pub(crate) fn format_short_time(dt: DateTime<Utc>) -> String {
     dt.format("%H:%M").to_string()
 }
+
+#[cfg(test)]
+#[path = "sidebar_tests.rs"]
+mod tests;

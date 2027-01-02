@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rudis_media::DecodedRgba;
 use rudis_proto::FavoriteGifDto;
@@ -22,12 +23,49 @@ pub const MAX_AVATAR_IMAGE_COUNT: usize = 128;
 /// In-memory budget for decoded user avatars (32 MiB).
 pub const MAX_AVATAR_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 
+#[derive(Debug)]
+struct AccessTick(AtomicU64);
+
+impl AccessTick {
+    fn new(value: u64) -> Self {
+        Self(AtomicU64::new(value))
+    }
+
+    fn load(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    fn store(&self, value: u64) {
+        self.0.store(value, Ordering::Relaxed);
+    }
+
+    fn fetch_next(&self) -> u64 {
+        let mut prev = self.0.load(Ordering::Relaxed);
+        loop {
+            let next = prev.saturating_add(1);
+            match self
+                .0
+                .compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return next,
+                Err(actual) => prev = actual,
+            }
+        }
+    }
+}
+
+impl Clone for AccessTick {
+    fn clone(&self) -> Self {
+        Self::new(self.load())
+    }
+}
+
 #[derive(Clone, Debug)]
 struct CompactPreviewEntry {
     compressed_bytes: Arc<Vec<u8>>,
     first_frame: Arc<DecodedRgba>,
     is_animated: bool,
-    last_access: u64,
+    last_access: AccessTick,
 }
 
 impl CompactPreviewEntry {
@@ -58,10 +96,10 @@ enum TransientPreviewStatus {
 pub struct GifPreviewCache {
     compact: HashMap<String, CompactPreviewEntry>,
     compact_bytes: usize,
-    animated: HashMap<String, (Arc<DecodedRgba>, u64)>,
+    animated: HashMap<String, (Arc<DecodedRgba>, AccessTick)>,
     animated_bytes: usize,
     transient: HashMap<String, (TransientPreviewStatus, u64)>,
-    clock: u64,
+    clock: AccessTick,
     max_compact_count: usize,
     max_compact_bytes: usize,
     max_animated_count: usize,
@@ -100,7 +138,7 @@ impl GifPreviewCache {
             animated: HashMap::new(),
             animated_bytes: 0,
             transient: HashMap::new(),
-            clock: 0,
+            clock: AccessTick::new(0),
             max_compact_count,
             max_compact_bytes,
             max_animated_count,
@@ -120,9 +158,8 @@ impl GifPreviewCache {
         self.animated_bytes = 0;
     }
 
-    fn next_tick(&mut self) -> u64 {
-        self.clock = self.clock.saturating_add(1);
-        self.clock
+    fn next_tick(&self) -> u64 {
+        self.clock.fetch_next()
     }
 
     fn insert_transient(&mut self, key: String, status: TransientPreviewStatus) {
@@ -191,7 +228,7 @@ impl GifPreviewCache {
                 compressed_bytes,
                 first_frame,
                 is_animated,
-                last_access: tick,
+                last_access: AccessTick::new(tick),
             },
         );
         self.compact_bytes = self.compact_bytes.saturating_add(entry_bytes);
@@ -203,7 +240,7 @@ impl GifPreviewCache {
                 .compact
                 .iter()
                 .filter(|(k, _)| k.as_str() != key.as_str())
-                .min_by_key(|(_, entry)| entry.last_access)
+                .min_by_key(|(_, entry)| entry.last_access.load())
                 .map(|(k, _)| k.clone());
             let Some(evict_key) = oldest else {
                 break;
@@ -236,10 +273,11 @@ impl GifPreviewCache {
         }
 
         let tick = self.next_tick();
-        if let Some(compact_entry) = self.compact.get_mut(&key) {
-            compact_entry.last_access = tick;
+        if let Some(compact_entry) = self.compact.get(&key) {
+            compact_entry.last_access.store(tick);
         }
-        self.animated.insert(key.clone(), (decoded, tick));
+        self.animated
+            .insert(key.clone(), (decoded, AccessTick::new(tick)));
         self.animated_bytes = self.animated_bytes.saturating_add(size);
 
         while self.animated.len() > self.max_animated_count
@@ -249,7 +287,7 @@ impl GifPreviewCache {
                 .animated
                 .iter()
                 .filter(|(k, _)| k.as_str() != key.as_str())
-                .min_by_key(|(_, (_, t))| *t)
+                .min_by_key(|(_, (_, t))| t.load())
                 .map(|(k, _)| k.clone());
             let Some(evict_key) = oldest else {
                 break;
@@ -263,18 +301,25 @@ impl GifPreviewCache {
     /// Returns the Level 1 compressed bytes for `key`, if cached.
     #[must_use]
     pub fn get_compressed(&self, key: &str) -> Option<Arc<Vec<u8>>> {
-        self.compact
-            .get(key)
-            .map(|entry| Arc::clone(&entry.compressed_bytes))
+        self.compact.get(key).map(|entry| {
+            entry.last_access.store(self.next_tick());
+            Arc::clone(&entry.compressed_bytes)
+        })
     }
 
     /// Returns the current [`GifPreviewState`] for `key`.
     #[must_use]
     pub fn state(&self, key: &str) -> GifPreviewState {
-        if let Some((decoded, _)) = self.animated.get(key) {
+        if let Some((decoded, last_access)) = self.animated.get(key) {
+            let tick = self.next_tick();
+            last_access.store(tick);
+            if let Some(entry) = self.compact.get(key) {
+                entry.last_access.store(tick);
+            }
             return GifPreviewState::ReadyAnimated(Arc::clone(decoded));
         }
         if let Some(entry) = self.compact.get(key) {
+            entry.last_access.store(self.next_tick());
             return GifPreviewState::ReadyStatic {
                 first_frame: Arc::clone(&entry.first_frame),
                 is_animated: entry.is_animated,
@@ -800,5 +845,79 @@ mod tests {
         assert!(!is_valid_avatar_hash("abc/def"));
         assert!(!is_valid_avatar_hash("abc\\def"));
         assert!(!is_valid_avatar_hash("not-hex!"));
+    }
+
+    #[test]
+    fn gif_preview_cache_lru_updates_on_get_compressed_and_state() {
+        // Level 1 LRU: reading `a` via `get_compressed` keeps `a` alive and evicts `b`.
+        let mut cache = GifPreviewCache::new();
+        cache.max_compact_count = 2;
+        cache.insert_compact(
+            "a".to_string(),
+            Arc::new(vec![1; 16]),
+            make_frame_rgba(8),
+            true,
+        );
+        cache.insert_compact(
+            "b".to_string(),
+            Arc::new(vec![2; 16]),
+            make_frame_rgba(8),
+            true,
+        );
+
+        assert!(cache.get_compressed("a").is_some());
+
+        cache.insert_compact(
+            "c".to_string(),
+            Arc::new(vec![3; 16]),
+            make_frame_rgba(8),
+            true,
+        );
+        assert!(
+            cache.get_compressed("a").is_some(),
+            "`a` must survive LRU eviction"
+        );
+        assert!(cache.get_compressed("c").is_some(), "`c` must be cached");
+        assert!(
+            cache.get_compressed("b").is_none(),
+            "`b` must be evicted as LRU"
+        );
+        assert_eq!(cache.state("b"), GifPreviewState::Idle);
+
+        // Level 2 LRU: reading `a` via `state` keeps `a` animated and degrades `b` to static.
+        let mut anim_cache = GifPreviewCache::new();
+        anim_cache.max_animated_count = 2;
+        for key in ["a", "b", "c"] {
+            anim_cache.insert_compact(
+                key.to_string(),
+                Arc::new(vec![0; 16]),
+                make_frame_rgba(8),
+                true,
+            );
+        }
+        anim_cache.insert_animated("a".to_string(), make_animated_rgba(8));
+        anim_cache.insert_animated("b".to_string(), make_animated_rgba(8));
+
+        assert!(anim_cache.state("a").is_animated_ready());
+
+        anim_cache.insert_animated("c".to_string(), make_animated_rgba(8));
+        assert!(
+            anim_cache.state("a").is_animated_ready(),
+            "`a` must stay animated"
+        );
+        assert!(
+            anim_cache.state("c").is_animated_ready(),
+            "`c` must be animated"
+        );
+        assert!(
+            matches!(
+                anim_cache.state("b"),
+                GifPreviewState::ReadyStatic {
+                    is_animated: true,
+                    ..
+                }
+            ),
+            "`b` must be evicted from Level 2 to ReadyStatic"
+        );
     }
 }

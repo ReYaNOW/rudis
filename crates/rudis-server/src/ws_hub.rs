@@ -34,12 +34,20 @@ use crate::routes_chats::compute_unread_count;
 pub const WS_TICKET_TTL_SECS: u64 = 30;
 /// Maximum number of active WS tickets kept in memory.
 const WS_TICKET_MAX_ENTRIES: usize = 50_000;
+/// Maximum number of active WS tickets kept per user.
+const WS_TICKET_MAX_PER_USER: usize = 32;
 /// Maximum number of persistent `chat_events` replayed inline per chat on reconnect.
 pub const MAX_REPLAY_EVENTS_PER_CHAT: i64 = 500;
 /// Outbound per-connection channel capacity.
 const CONN_CHANNEL_CAPACITY: usize = 512;
 /// Minimum interval between inbound `CallPeerTelemetry` frames per session.
 const CALL_TELEMETRY_MIN_INTERVAL: Duration = Duration::from_millis(1500);
+/// Maximum number of per-session call telemetry throttle entries kept in memory.
+const CALL_TELEMETRY_MAX_ENTRIES: usize = 50_000;
+/// Minimum interval between inbound `Typing` frames per `(user_id, chat_id)`.
+const TYPING_MIN_INTERVAL: Duration = Duration::from_millis(1500);
+/// Maximum number of per-`(user_id, chat_id)` typing throttle entries kept in memory.
+const TYPING_THROTTLE_MAX_ENTRIES: usize = 50_000;
 
 /// Timing configuration for [`WsHub`] (defaults match Stage 1 spec).
 #[derive(Clone, Copy, Debug)]
@@ -111,6 +119,7 @@ struct TicketEntry {
     user_id: Uuid,
     session_id: Uuid,
     expires_at: Instant,
+    seq: u64,
 }
 
 #[derive(Debug)]
@@ -132,6 +141,55 @@ struct PresenceEntry {
     grace_gen: u64,
 }
 
+#[derive(Debug)]
+struct ThrottleState<K> {
+    entries: HashMap<K, Instant>,
+    last_prune_at: Option<Instant>,
+}
+
+impl<K> Default for ThrottleState<K> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            last_prune_at: None,
+        }
+    }
+}
+
+impl<K: Copy + Eq + std::hash::Hash> ThrottleState<K> {
+    fn allow(&mut self, key: K, now: Instant, min_interval: Duration, max_entries: usize) -> bool {
+        if let Some(&prev) = self.entries.get(&key)
+            && now.saturating_duration_since(prev) < min_interval
+        {
+            return false;
+        }
+
+        let max_entries = max_entries.max(1);
+        let should_prune = self.entries.len() >= max_entries
+            || self
+                .last_prune_at
+                .is_none_or(|last| now.saturating_duration_since(last) >= min_interval);
+        if should_prune {
+            self.entries
+                .retain(|_, prev| now.saturating_duration_since(*prev) < min_interval);
+            self.last_prune_at = Some(now);
+        }
+
+        if self.entries.len() >= max_entries {
+            let oldest_key = self
+                .entries
+                .iter()
+                .min_by_key(|(_, prev)| **prev)
+                .map(|(k, _)| *k);
+            if let Some(oldest_key) = oldest_key {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(key, now);
+        true
+    }
+}
+
 #[derive(Debug, Default)]
 struct HubInner {
     connections: HashMap<u64, ConnEntry>,
@@ -139,7 +197,6 @@ struct HubInner {
     session_conns: HashMap<Uuid, HashSet<u64>>,
     chat_conns: HashMap<Uuid, HashSet<u64>>,
     presence: HashMap<Uuid, PresenceEntry>,
-    call_telemetry_last_at: HashMap<Uuid, Instant>,
 }
 
 /// Real in-memory WebSocket fan-out hub, ticket store, and presence tracker.
@@ -148,7 +205,10 @@ pub struct WsHub {
     pool: PgPool,
     config: WsHubConfig,
     next_conn_id: AtomicU64,
+    next_ticket_seq: AtomicU64,
     tickets: Mutex<HashMap<[u8; 32], TicketEntry>>,
+    call_telemetry_throttle: Mutex<ThrottleState<Uuid>>,
+    typing_throttle: Mutex<ThrottleState<(Uuid, Uuid)>>,
     inner: Mutex<HubInner>,
 }
 
@@ -173,30 +233,93 @@ impl WsHub {
             pool,
             config,
             next_conn_id: AtomicU64::new(1),
+            next_ticket_seq: AtomicU64::new(1),
             tickets: Mutex::new(HashMap::new()),
+            call_telemetry_throttle: Mutex::new(ThrottleState::default()),
+            typing_throttle: Mutex::new(ThrottleState::default()),
             inner: Mutex::new(HubInner::default()),
         }
     }
 
     /// Issues a single-use WS ticket valid for 30 seconds.
     pub fn issue_ticket(&self, user_id: Uuid, session_id: Uuid) -> Result<String, AppError> {
+        self.issue_ticket_with_limits(
+            user_id,
+            session_id,
+            Instant::now(),
+            WS_TICKET_MAX_ENTRIES,
+            WS_TICKET_MAX_PER_USER,
+        )
+    }
+
+    fn issue_ticket_with_limits(
+        &self,
+        user_id: Uuid,
+        session_id: Uuid,
+        now: Instant,
+        max_entries: usize,
+        max_per_user: usize,
+    ) -> Result<String, AppError> {
+        let max_entries = max_entries.max(1);
+        let max_per_user = max_per_user.clamp(1, max_entries);
+
         let mut raw = [0u8; 32];
         OsRng.fill_bytes(&mut raw);
         let ticket = URL_SAFE_NO_PAD.encode(raw);
         let hash = sha256_bytes(&ticket);
-        let now = Instant::now();
         let expires_at = now + Duration::from_secs(WS_TICKET_TTL_SECS);
+        let seq = self.next_ticket_seq.fetch_add(1, Ordering::Relaxed);
 
         let mut guard = self
             .tickets
             .lock()
             .map_err(|_| AppError::new(ErrorCode::InternalError, "ticket store unavailable"))?;
 
-        if guard.len() >= WS_TICKET_MAX_ENTRIES {
-            guard.retain(|_, entry| entry.expires_at > now);
-            if guard.len() >= WS_TICKET_MAX_ENTRIES {
-                guard.clear();
+        let user_ticket_count = guard
+            .values()
+            .filter(|entry| entry.user_id == user_id)
+            .count();
+
+        if guard.len() >= max_entries || user_ticket_count >= max_per_user {
+            guard.retain(|_, entry| entry.expires_at >= now);
+        }
+
+        loop {
+            let mut user_count = 0usize;
+            let mut oldest_for_user: Option<([u8; 32], Instant, u64)> = None;
+            for (&key, entry) in guard.iter() {
+                if entry.user_id == user_id {
+                    user_count += 1;
+                    let order = (entry.expires_at, entry.seq);
+                    if oldest_for_user.is_none_or(|(_, exp, s)| order < (exp, s)) {
+                        oldest_for_user = Some((key, entry.expires_at, entry.seq));
+                    }
+                }
             }
+            if user_count < max_per_user {
+                break;
+            }
+            let Some((evict_key, _, _)) = oldest_for_user else {
+                break;
+            };
+            guard.remove(&evict_key);
+        }
+
+        while guard.len() >= max_entries {
+            let evict_key = guard
+                .iter()
+                .filter(|(_, entry)| entry.user_id == user_id)
+                .min_by_key(|(_, entry)| (entry.expires_at, entry.seq))
+                .or_else(|| {
+                    guard
+                        .iter()
+                        .min_by_key(|(_, entry)| (entry.expires_at, entry.seq))
+                })
+                .map(|(&key, _)| key);
+            let Some(evict_key) = evict_key else {
+                break;
+            };
+            guard.remove(&evict_key);
         }
 
         guard.insert(
@@ -205,6 +328,7 @@ impl WsHub {
                 user_id,
                 session_id,
                 expires_at,
+                seq,
             },
         );
         Ok(ticket)
@@ -213,6 +337,11 @@ impl WsHub {
     /// Atomically consumes a single-use WS ticket, returning `(user_id, session_id)` if valid.
     #[must_use]
     pub fn consume_ticket(&self, raw_ticket: &str) -> Option<(Uuid, Uuid)> {
+        self.consume_ticket_at(raw_ticket, Instant::now())
+    }
+
+    #[must_use]
+    fn consume_ticket_at(&self, raw_ticket: &str, now: Instant) -> Option<(Uuid, Uuid)> {
         if raw_ticket.is_empty() || raw_ticket.len() > 128 {
             return None;
         }
@@ -221,7 +350,7 @@ impl WsHub {
             let mut guard = self.tickets.lock().ok()?;
             guard.remove(&hash)?
         };
-        if Instant::now() <= entry.expires_at {
+        if now <= entry.expires_at {
             Some((entry.user_id, entry.session_id))
         } else {
             None
@@ -324,17 +453,36 @@ impl WsHub {
     /// belonging to that session.
     #[must_use]
     pub fn allow_call_peer_telemetry(&self, session_id: Uuid, now: Instant) -> bool {
-        let Ok(mut guard) = self.inner.lock() else {
+        let Ok(mut guard) = self.call_telemetry_throttle.lock() else {
             return false;
         };
-        guard
-            .call_telemetry_last_at
-            .retain(|_, prev| now.saturating_duration_since(*prev) < CALL_TELEMETRY_MIN_INTERVAL);
-        if guard.call_telemetry_last_at.contains_key(&session_id) {
+        guard.allow(
+            session_id,
+            now,
+            CALL_TELEMETRY_MIN_INTERVAL,
+            CALL_TELEMETRY_MAX_ENTRIES,
+        )
+    }
+
+    /// Enforces [`TYPING_MIN_INTERVAL`] per `(user_id, chat_id)` across all WS connections
+    /// belonging to that user, pruning expired entries lazily and bounding map size.
+    #[must_use]
+    pub fn allow_typing(&self, user_id: Uuid, chat_id: Uuid, now: Instant) -> bool {
+        self.allow_typing_with_limit(user_id, chat_id, now, TYPING_THROTTLE_MAX_ENTRIES)
+    }
+
+    #[must_use]
+    fn allow_typing_with_limit(
+        &self,
+        user_id: Uuid,
+        chat_id: Uuid,
+        now: Instant,
+        max_entries: usize,
+    ) -> bool {
+        let Ok(mut guard) = self.typing_throttle.lock() else {
             return false;
-        }
-        guard.call_telemetry_last_at.insert(session_id, now);
-        true
+        };
+        guard.allow((user_id, chat_id), now, TYPING_MIN_INTERVAL, max_entries)
     }
 
     /// Sends an ephemeral frame best-effort only to connections belonging to `session_id`
@@ -1467,11 +1615,13 @@ async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
                             Ok(ClientWsFrame::Typing { chat_id }) => {
                                 // Enforce active membership before broadcasting typing.
                                 if hub.is_conn_in_chat(conn_id, chat_id) {
-                                    hub.publish_chat_frame_inner(
-                                        chat_id,
-                                        ServerWsFrame::Typing { chat_id, user_id },
-                                        Some(user_id),
-                                    );
+                                    if hub.allow_typing(user_id, chat_id, Instant::now()) {
+                                        hub.publish_chat_frame_inner(
+                                            chat_id,
+                                            ServerWsFrame::Typing { chat_id, user_id },
+                                            Some(user_id),
+                                        );
+                                    }
                                 } else {
                                     let _ = send_ws_frame(
                                         &mut socket,
@@ -1481,7 +1631,8 @@ async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
                                                 "not an active member of this chat",
                                             ),
                                         },
-                                    ).await;
+                                    )
+                                    .await;
                                 }
                             }
                             Ok(ClientWsFrame::CallPeerTelemetry {
@@ -1961,10 +2112,10 @@ mod tests {
         // Closing one of two connections keeps the throttle entry active for the remaining conn.
         hub.unregister_connection(conn_1);
         assert!(
-            hub.inner
+            hub.call_telemetry_throttle
                 .lock()
                 .unwrap()
-                .call_telemetry_last_at
+                .entries
                 .contains_key(&session_id)
         );
         assert!(!hub.allow_call_peer_telemetry(session_id, t1 + Duration::from_millis(100)));
@@ -1972,10 +2123,10 @@ mod tests {
         // Closing the second (last) connection does NOT reset the throttle window.
         hub.unregister_connection(conn_2);
         assert!(
-            hub.inner
+            hub.call_telemetry_throttle
                 .lock()
                 .unwrap()
-                .call_telemetry_last_at
+                .entries
                 .contains_key(&session_id)
         );
 
@@ -1990,12 +2141,292 @@ mod tests {
         let t2 = t1 + CALL_TELEMETRY_MIN_INTERVAL;
         assert!(hub.allow_call_peer_telemetry(session_id, t2));
         {
-            let guard = hub.inner.lock().unwrap();
-            assert!(guard.call_telemetry_last_at.contains_key(&session_id));
-            assert!(!guard.call_telemetry_last_at.contains_key(&other_session_id));
+            let guard = hub.call_telemetry_throttle.lock().unwrap();
+            assert!(guard.entries.contains_key(&session_id));
+            assert!(!guard.entries.contains_key(&other_session_id));
         }
 
         hub.unregister_connection(conn_reconnected);
         hub.unregister_connection(other_conn);
+    }
+
+    #[tokio::test]
+    async fn typing_throttle_bounds_rate_per_user_chat_and_caps_memory() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1:1/unused")
+            .unwrap();
+        let hub = WsHub::new(pool);
+        let user_a = Uuid::new_v4();
+        let user_b = Uuid::new_v4();
+        let chat_1 = Uuid::new_v4();
+        let chat_2 = Uuid::new_v4();
+
+        let t0 = Instant::now();
+        let mut allowed = 0usize;
+        for i in 0..30u64 {
+            if hub.allow_typing(user_a, chat_1, t0 + Duration::from_millis(i * 10)) {
+                allowed += 1;
+            }
+        }
+        assert_eq!(allowed, 1, "30 rapid typing frames must allow only 1");
+
+        // Independent per-chat and per-user windows remain open.
+        assert!(hub.allow_typing(user_a, chat_2, t0 + Duration::from_millis(50)));
+        assert!(hub.allow_typing(user_b, chat_1, t0 + Duration::from_millis(50)));
+
+        // Still throttled right before TYPING_MIN_INTERVAL elapses.
+        assert!(!hub.allow_typing(
+            user_a,
+            chat_1,
+            t0 + TYPING_MIN_INTERVAL - Duration::from_millis(1)
+        ));
+
+        // Window reopens at TYPING_MIN_INTERVAL and prunes expired entries.
+        let t1 = t0 + TYPING_MIN_INTERVAL + Duration::from_millis(100);
+        assert!(hub.allow_typing(user_a, chat_1, t1));
+        {
+            let guard = hub.typing_throttle.lock().unwrap();
+            assert!(guard.entries.contains_key(&(user_a, chat_1)));
+            assert!(!guard.entries.contains_key(&(user_a, chat_2)));
+            assert!(!guard.entries.contains_key(&(user_b, chat_1)));
+        }
+
+        // Memory cap evicts oldest entry so map size never exceeds max_entries.
+        for i in 0..6u64 {
+            assert!(hub.allow_typing_with_limit(
+                Uuid::new_v4(),
+                chat_1,
+                t1 + Duration::from_millis(i + 1),
+                3,
+            ));
+        }
+        assert_eq!(hub.typing_throttle.lock().unwrap().entries.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn typing_and_telemetry_throttle_fast_reject_without_hub_inner_contention() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1:1/unused")
+            .unwrap();
+        let hub = WsHub::new(pool);
+        let user_a = Uuid::new_v4();
+        let user_b = Uuid::new_v4();
+        let chat_1 = Uuid::new_v4();
+        let sess_a = Uuid::new_v4();
+        let sess_b = Uuid::new_v4();
+
+        // Holding HubInner must not block typing or call-telemetry throttling.
+        let _hub_inner_guard = hub.inner.lock().unwrap();
+
+        let t0 = Instant::now();
+        assert!(hub.allow_typing(user_b, chat_1, t0));
+        assert!(hub.allow_typing(user_a, chat_1, t0 + Duration::from_millis(1000)));
+
+        // At t0 + 1600ms, user_b is expired while user_a is still within TYPING_MIN_INTERVAL.
+        // A rejected frame for user_a must O(1) fast-reject without scanning/pruning the map.
+        assert!(!hub.allow_typing(user_a, chat_1, t0 + Duration::from_millis(1600)));
+        assert!(
+            hub.typing_throttle
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(&(user_b, chat_1)),
+            "fast-rejected typing frame must not run O(N) retain prune"
+        );
+
+        // Same invariant for call_telemetry_throttle.
+        assert!(hub.allow_call_peer_telemetry(sess_b, t0));
+        assert!(hub.allow_call_peer_telemetry(sess_a, t0 + Duration::from_millis(1000)));
+        assert!(!hub.allow_call_peer_telemetry(sess_a, t0 + Duration::from_millis(1600)));
+        assert!(
+            hub.call_telemetry_throttle
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(&sess_b),
+            "fast-rejected telemetry frame must not run O(N) retain prune"
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_ticket_overflow_does_not_invalidate_other_users_live_tickets() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1:1/unused")
+            .unwrap();
+        let hub = WsHub::new(pool);
+
+        let t0 = Instant::now();
+        let (user_a, sess_a) = (Uuid::new_v4(), Uuid::new_v4());
+        let (user_b, sess_b) = (Uuid::new_v4(), Uuid::new_v4());
+        let (user_c, sess_c) = (Uuid::new_v4(), Uuid::new_v4());
+        let (attacker, sess_attacker) = (Uuid::new_v4(), Uuid::new_v4());
+
+        let ticket_a = hub
+            .issue_ticket_with_limits(user_a, sess_a, t0, 4, 2)
+            .unwrap();
+        let ticket_b = hub
+            .issue_ticket_with_limits(user_b, sess_b, t0 + Duration::from_millis(1), 4, 2)
+            .unwrap();
+        let ticket_c = hub
+            .issue_ticket_with_limits(user_c, sess_c, t0 + Duration::from_millis(2), 4, 2)
+            .unwrap();
+        let _attacker_initial = hub
+            .issue_ticket_with_limits(attacker, sess_attacker, t0 + Duration::from_millis(3), 4, 2)
+            .unwrap();
+
+        // Attacker floods past the global ceiling; other users' live tickets must stay valid.
+        for i in 0..5u64 {
+            let _ = hub
+                .issue_ticket_with_limits(
+                    attacker,
+                    sess_attacker,
+                    t0 + Duration::from_millis(4 + i),
+                    4,
+                    2,
+                )
+                .unwrap();
+            assert!(hub.tickets.lock().unwrap().len() <= 4);
+        }
+
+        let check_at = t0 + Duration::from_millis(10);
+        assert_eq!(
+            hub.consume_ticket_at(&ticket_a, check_at),
+            Some((user_a, sess_a))
+        );
+        assert_eq!(
+            hub.consume_ticket_at(&ticket_b, check_at),
+            Some((user_b, sess_b))
+        );
+        assert_eq!(
+            hub.consume_ticket_at(&ticket_c, check_at),
+            Some((user_c, sess_c))
+        );
+
+        // When distinct users fill the ceiling, a new user only evicts the single oldest ticket.
+        let pool2 = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1:1/unused")
+            .unwrap();
+        let hub2 = WsHub::new(pool2);
+        let mut issued = Vec::new();
+        for i in 0..4u64 {
+            let (uid, sid) = (Uuid::new_v4(), Uuid::new_v4());
+            let tok = hub2
+                .issue_ticket_with_limits(uid, sid, t0 + Duration::from_millis(i), 4, 2)
+                .unwrap();
+            issued.push((uid, sid, tok));
+        }
+        let (new_uid, new_sid) = (Uuid::new_v4(), Uuid::new_v4());
+        let new_tok = hub2
+            .issue_ticket_with_limits(new_uid, new_sid, t0 + Duration::from_millis(5), 4, 2)
+            .unwrap();
+        assert_eq!(hub2.tickets.lock().unwrap().len(), 4);
+
+        let verify_at = t0 + Duration::from_millis(6);
+        assert_eq!(hub2.consume_ticket_at(&issued[0].2, verify_at), None);
+        for (uid, sid, tok) in &issued[1..] {
+            assert_eq!(hub2.consume_ticket_at(tok, verify_at), Some((*uid, *sid)));
+        }
+        assert_eq!(
+            hub2.consume_ticket_at(&new_tok, verify_at),
+            Some((new_uid, new_sid))
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_ticket_per_user_limit_evicts_expired_and_oldest_within_ceiling() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1:1/unused")
+            .unwrap();
+        let hub = WsHub::new(pool);
+
+        let t0 = Instant::now();
+        let (user_a, sess_a) = (Uuid::new_v4(), Uuid::new_v4());
+        let (user_b, sess_b) = (Uuid::new_v4(), Uuid::new_v4());
+        let (user_c, sess_c) = (Uuid::new_v4(), Uuid::new_v4());
+
+        let t1 = hub
+            .issue_ticket_with_limits(user_a, sess_a, t0, 5, 2)
+            .unwrap();
+        let t2 = hub
+            .issue_ticket_with_limits(user_a, sess_a, t0 + Duration::from_secs(1), 5, 2)
+            .unwrap();
+        let tb = hub
+            .issue_ticket_with_limits(user_b, sess_b, t0 + Duration::from_secs(1), 5, 2)
+            .unwrap();
+
+        // Third live ticket for user_a evicts only user_a's oldest ticket (t1).
+        let t3 = hub
+            .issue_ticket_with_limits(user_a, sess_a, t0 + Duration::from_secs(2), 5, 2)
+            .unwrap();
+        assert_eq!(hub.tickets.lock().unwrap().len(), 3);
+        assert_eq!(
+            hub.consume_ticket_at(&t1, t0 + Duration::from_secs(2)),
+            None
+        );
+
+        // Issue a fresh ticket for user_c that stays live past t2/t3/tb expiration.
+        let tc_issued_at = t0 + Duration::from_secs(WS_TICKET_TTL_SECS);
+        let tc = hub
+            .issue_ticket_with_limits(user_c, sess_c, tc_issued_at, 5, 2)
+            .unwrap();
+
+        // Once t2, t3, and tb have expired, issuing a new ticket for user_a prunes expired
+        // entries first and keeps user_c's live ticket intact.
+        let after_expiry = t0 + Duration::from_secs(WS_TICKET_TTL_SECS + 5);
+        let t4 = hub
+            .issue_ticket_with_limits(user_a, sess_a, after_expiry, 5, 2)
+            .unwrap();
+        assert_eq!(hub.tickets.lock().unwrap().len(), 2);
+        assert_eq!(hub.consume_ticket_at(&t2, after_expiry), None);
+        assert_eq!(hub.consume_ticket_at(&t3, after_expiry), None);
+        assert_eq!(hub.consume_ticket_at(&tb, after_expiry), None);
+        assert_eq!(
+            hub.consume_ticket_at(&tc, after_expiry),
+            Some((user_c, sess_c))
+        );
+        assert_eq!(
+            hub.consume_ticket_at(&t4, after_expiry),
+            Some((user_a, sess_a))
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_ticket_consume_negative_cases_reuse_expired_and_unknown() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1:1/unused")
+            .unwrap();
+        let hub = WsHub::new(pool);
+
+        let (user_id, session_id) = (Uuid::new_v4(), Uuid::new_v4());
+        let ticket = hub.issue_ticket(user_id, session_id).unwrap();
+
+        // Single-use: first consume succeeds, second returns None.
+        assert_eq!(hub.consume_ticket(&ticket), Some((user_id, session_id)));
+        assert_eq!(hub.consume_ticket(&ticket), None);
+
+        // Unknown, empty, and overlong tickets return None.
+        assert_eq!(hub.consume_ticket("nonexistent-ticket"), None);
+        assert_eq!(hub.consume_ticket(""), None);
+        assert_eq!(hub.consume_ticket(&"a".repeat(129)), None);
+
+        // Expired ticket returns None and is removed from storage.
+        let t0 = Instant::now();
+        let expired_ticket = hub
+            .issue_ticket_with_limits(
+                user_id,
+                session_id,
+                t0,
+                WS_TICKET_MAX_ENTRIES,
+                WS_TICKET_MAX_PER_USER,
+            )
+            .unwrap();
+        assert_eq!(
+            hub.consume_ticket_at(
+                &expired_ticket,
+                t0 + Duration::from_secs(WS_TICKET_TTL_SECS + 1),
+            ),
+            None
+        );
+        assert!(hub.tickets.lock().unwrap().is_empty());
     }
 }

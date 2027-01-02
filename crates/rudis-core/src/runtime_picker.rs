@@ -23,7 +23,7 @@ use super::CoreWorker;
 const DEFAULT_GIF_PER_PAGE: u32 = 24;
 const DEFAULT_GIF_LOCALE: &str = "ru_RU";
 const MAX_CATALOG_ITEMS: usize = 400;
-const MAX_CONCURRENT_GIF_PREVIEWS: usize = 4;
+const MAX_CONCURRENT_GIF_PREVIEWS: usize = 10;
 const MAX_CONCURRENT_AVATARS: usize = 4;
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -185,6 +185,9 @@ impl CoreWorker {
         self.picker.gif_request_seq = self.picker.gif_request_seq.saturating_add(1);
         let request_seq = self.picker.gif_request_seq;
         let session_epoch = self.session_epoch;
+        if self.state.gif_query != query || self.state.gif_active_query != query {
+            self.state.gif_items.clear();
+        }
         self.state.gif_loading = true;
         self.state.gif_loading_more = false;
         self.state.gif_has_next = false;
@@ -392,7 +395,7 @@ impl CoreWorker {
         let is_sticker_key = key.starts_with("sticker:");
 
         tokio::spawn(async move {
-            let Ok(_permit) = sem.acquire_owned().await else {
+            let Ok(permit) = sem.acquire_owned().await else {
                 return;
             };
             let fetched = if let Some(preview_url) = url {
@@ -421,6 +424,9 @@ impl CoreWorker {
             } else {
                 Err("missing preview source".to_string())
             };
+            // Release the network concurrency slot before CPU decoding so decoding
+            // one preview never stalls downloading other previews.
+            drop(permit);
 
             let bytes = match fetched {
                 Ok(b) => Arc::new(b),
@@ -1501,5 +1507,32 @@ mod tests {
         let before_reset = worker.picker.gif_categories_seq;
         worker.picker.reset_for_session();
         assert_eq!(worker.picker.gif_categories_seq, before_reset + 1);
+    }
+
+    #[tokio::test]
+    async fn spawn_gif_catalog_clears_stale_items_on_query_change() {
+        let (mut worker, _snap_rx) = make_test_worker();
+        let http = worker.http.clone().expect("http client");
+
+        worker.state.gif_query = String::new();
+        worker.state.gif_active_query = String::new();
+        worker.state.gif_items = vec![sample_gif("trend-1")];
+        worker.state.gif_has_next = true;
+        worker.state.gif_next_page = 2;
+
+        // Switching from Trending ("") to a category/search query must clear stale items immediately.
+        worker.spawn_gif_catalog(http.clone(), "cats".to_string());
+        assert!(worker.state.gif_items.is_empty());
+        assert!(worker.state.gif_loading);
+        assert_eq!(worker.state.gif_query, "cats");
+        assert_eq!(worker.state.gif_active_query, "cats");
+        assert!(!worker.state.gif_has_next);
+        assert_eq!(worker.state.gif_next_page, 0);
+
+        // Refreshing the same query preserves existing items while loading.
+        worker.state.gif_items = vec![sample_gif("cat-1")];
+        worker.spawn_gif_catalog(http, "cats".to_string());
+        assert_eq!(worker.state.gif_items.len(), 1);
+        assert!(worker.state.gif_loading);
     }
 }

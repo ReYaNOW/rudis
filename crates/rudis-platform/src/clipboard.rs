@@ -310,14 +310,14 @@ mod png_encode_tests {
             let mut calls = 0usize;
             let start = Instant::now();
             let result: Result<(), ClipboardError> =
-                clipboard_retry_with_attempts(5, Duration::from_millis(50), || {
+                clipboard_retry_with_attempts(5, Duration::from_secs(5), || {
                     calls += 1;
                     Err(err_kind.clone())
                 });
             assert_eq!(result, Err(err_kind));
             assert_eq!(calls, 1, "non-transient error must not retry");
             assert!(
-                start.elapsed() < Duration::from_millis(40),
+                start.elapsed() < Duration::from_secs(2),
                 "non-transient error must not sleep between attempts"
             );
         }

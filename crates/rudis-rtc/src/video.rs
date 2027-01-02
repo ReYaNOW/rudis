@@ -409,15 +409,20 @@ struct UiFrontEntry {
     updated: bool,
 }
 
+struct UiFrontState {
+    entries: Vec<UiFrontEntry>,
+    generation: u64,
+}
+
 /// Per-slot double-buffered premultiplied RGBA8 video store.
 ///
 /// - Producers write into `back` (reusing `Arc<[u8]>` in-place via `Arc::get_mut` whenever the UI
 ///   is not holding an extra clone) and swap `back` ↔ `ready` under a brief lock.
-/// - The UI thread calls [`Self::poll`] which swaps `ready` ↔ `ui_front` under the brief lock,
-///   releases the lock, and invokes [`FrameSink::on_frame`] with zero heap allocations in steady state.
+/// - The UI thread calls [`Self::poll`] which swaps `ready` ↔ `ui_front` under brief locks,
+///   releases all locks, and invokes [`FrameSink::on_frame`] with zero heap allocations in steady state.
 pub struct VideoFrameDoubleBuffer {
     slots: Mutex<Vec<SlotEntry>>,
-    ui_front: Mutex<Vec<UiFrontEntry>>,
+    ui_front: Mutex<UiFrontState>,
 }
 
 impl Default for VideoFrameDoubleBuffer {
@@ -431,7 +436,10 @@ impl VideoFrameDoubleBuffer {
     pub fn new() -> Self {
         Self {
             slots: Mutex::new(Vec::with_capacity(8)),
-            ui_front: Mutex::new(Vec::with_capacity(8)),
+            ui_front: Mutex::new(UiFrontState {
+                entries: Vec::with_capacity(8),
+                generation: 0,
+            }),
         }
     }
 
@@ -531,13 +539,20 @@ impl VideoFrameDoubleBuffer {
         })
     }
 
-    /// Poll updated frames onto `sink` on the UI thread without holding `slots` during callback
-    /// and without heap allocations once buffers are primed.
+    /// Poll updated frames onto `sink` on the UI thread without holding `slots` or `ui_front`
+    /// during callback and without heap allocations once buffers are primed.
     pub fn poll(&self, sink: &mut dyn FrameSink) {
-        let Ok(mut front_guard) = self.ui_front.lock() else {
-            return;
+        let (mut front_entries, poll_gen) = {
+            let Ok(mut front_guard) = self.ui_front.lock() else {
+                return;
+            };
+            (
+                std::mem::take(&mut front_guard.entries),
+                front_guard.generation,
+            )
         };
-        for entry in front_guard.iter_mut() {
+
+        for entry in &mut front_entries {
             entry.updated = false;
         }
 
@@ -553,14 +568,14 @@ impl VideoFrameDoubleBuffer {
                 slot_entry.dirty = false;
 
                 if let Some(front_entry) =
-                    front_guard.iter_mut().find(|f| f.slot == slot_entry.slot)
+                    front_entries.iter_mut().find(|f| f.slot == slot_entry.slot)
                 {
                     std::mem::swap(&mut front_entry.frame, &mut incoming);
                     front_entry.updated = true;
                     // Return the old front buffer to `slot_entry.back` for zero-alloc reuse.
                     slot_entry.back = Some(incoming);
                 } else {
-                    front_guard.push(UiFrontEntry {
+                    front_entries.push(UiFrontEntry {
                         slot: slot_entry.slot,
                         frame: incoming,
                         updated: true,
@@ -569,9 +584,27 @@ impl VideoFrameDoubleBuffer {
             }
         }
 
-        for entry in front_guard.iter() {
+        for entry in &front_entries {
             if entry.updated {
                 sink.on_frame(&entry.frame);
+            }
+        }
+
+        if let Ok(mut front_guard) = self.ui_front.lock()
+            && front_guard.generation == poll_gen
+        {
+            if front_guard.entries.is_empty() {
+                front_guard.entries = front_entries;
+            } else {
+                for entry in front_entries {
+                    if !front_guard.entries.iter().any(|e| e.slot == entry.slot) {
+                        front_guard.entries.push(UiFrontEntry {
+                            slot: entry.slot,
+                            frame: entry.frame,
+                            updated: false,
+                        });
+                    }
+                }
             }
         }
     }
@@ -582,7 +615,8 @@ impl VideoFrameDoubleBuffer {
             slots_guard.clear();
         }
         if let Ok(mut front_guard) = self.ui_front.lock() {
-            front_guard.clear();
+            front_guard.entries.clear();
+            front_guard.generation = front_guard.generation.wrapping_add(1);
         }
     }
 
@@ -685,5 +719,562 @@ impl CameraPreviewSession {
 impl Drop for CameraPreviewSession {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct CountingSink {
+        versions: Vec<u64>,
+        ptrs: Vec<usize>,
+    }
+
+    impl FrameSink for CountingSink {
+        fn on_frame(&mut self, frame: &UiVideoFrame) {
+            self.versions.push(frame.version);
+            self.ptrs.push(frame.premul_rgba.as_ptr() as usize);
+        }
+    }
+
+    struct ReentrantClearSink {
+        db: Arc<VideoFrameDoubleBuffer>,
+        seen_versions: Vec<u64>,
+        nested_poll_frames: usize,
+    }
+
+    impl FrameSink for ReentrantClearSink {
+        fn on_frame(&mut self, frame: &UiVideoFrame) {
+            self.seen_versions.push(frame.version);
+            self.db.clear();
+            let mut nested = CountingSink::default();
+            self.db.poll(&mut nested);
+            self.nested_poll_frames += nested.versions.len();
+        }
+    }
+
+    struct ReentrantPollSink {
+        db: Arc<VideoFrameDoubleBuffer>,
+        slot: VideoSlot,
+        outer_versions: Vec<u64>,
+        inner_versions: Vec<u64>,
+    }
+
+    impl FrameSink for ReentrantPollSink {
+        fn on_frame(&mut self, frame: &UiVideoFrame) {
+            self.outer_versions.push(frame.version);
+            let next_rgba = [0_u8, 255, 0, 255].repeat(4);
+            let _ = self.db.write_premul_rgba(self.slot, 2, 2, &next_rgba);
+            let mut inner = CountingSink::default();
+            self.db.poll(&mut inner);
+            self.inner_versions.extend(inner.versions);
+        }
+    }
+
+    #[test]
+    fn poll_reentrant_clear_does_not_deadlock_or_resurrect_frame() {
+        let db = Arc::new(VideoFrameDoubleBuffer::new());
+        let rgba = [255_u8, 0, 0, 255].repeat(4);
+        let ver = db
+            .write_premul_rgba(VideoSlot::LocalPreview, 2, 2, &rgba)
+            .expect("write initial frame");
+        assert_eq!(ver, 1);
+
+        let (tx, rx) = mpsc::channel();
+        let db_thread = Arc::clone(&db);
+        let handle = thread::spawn(move || {
+            let mut sink = ReentrantClearSink {
+                db: Arc::clone(&db_thread),
+                seen_versions: Vec::new(),
+                nested_poll_frames: 0,
+            };
+            db_thread.poll(&mut sink);
+            let _ = tx.send((sink.seen_versions, sink.nested_poll_frames));
+        });
+
+        let (seen_versions, nested_poll_frames) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("poll with reentrant clear must not deadlock");
+        handle.join().expect("worker thread join");
+
+        assert_eq!(seen_versions, vec![1]);
+        assert_eq!(nested_poll_frames, 0);
+        assert_eq!(db.slot_count(), 0);
+        assert!(
+            db.ui_front
+                .lock()
+                .expect("lock ui_front")
+                .entries
+                .is_empty(),
+            "clear() during on_frame must not resurrect the cleared frame"
+        );
+
+        let mut after_clear = CountingSink::default();
+        db.poll(&mut after_clear);
+        assert!(after_clear.versions.is_empty());
+
+        let ver_after = db
+            .write_premul_rgba(VideoSlot::LocalPreview, 2, 2, &rgba)
+            .expect("write after clear");
+        assert_eq!(ver_after, 1);
+        db.poll(&mut after_clear);
+        assert_eq!(after_clear.versions, vec![1]);
+    }
+
+    #[test]
+    fn poll_reentrant_poll_does_not_deadlock_and_keeps_latest_front() {
+        let db = Arc::new(VideoFrameDoubleBuffer::new());
+        let slot = VideoSlot::LocalPreview;
+        let rgba = [255_u8, 0, 0, 255].repeat(4);
+        assert_eq!(db.write_premul_rgba(slot, 2, 2, &rgba), Some(1));
+
+        let (tx, rx) = mpsc::channel();
+        let db_thread = Arc::clone(&db);
+        let handle = thread::spawn(move || {
+            let mut sink = ReentrantPollSink {
+                db: Arc::clone(&db_thread),
+                slot,
+                outer_versions: Vec::new(),
+                inner_versions: Vec::new(),
+            };
+            db_thread.poll(&mut sink);
+            let _ = tx.send((sink.outer_versions, sink.inner_versions));
+        });
+
+        let (outer_versions, inner_versions) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reentrant poll must not deadlock");
+        handle.join().expect("worker thread join");
+
+        assert_eq!(outer_versions, vec![1]);
+        assert_eq!(inner_versions, vec![2]);
+
+        let front_guard = db.ui_front.lock().expect("lock ui_front");
+        assert_eq!(front_guard.entries.len(), 1);
+        assert_eq!(front_guard.entries[0].frame.version, 2);
+        drop(front_guard);
+
+        let mut idle = CountingSink::default();
+        db.poll(&mut idle);
+        assert!(idle.versions.is_empty());
+    }
+
+    #[test]
+    fn poll_preserves_zero_alloc_buffer_reuse() {
+        let db = VideoFrameDoubleBuffer::new();
+        let slot = VideoSlot::LocalScreen;
+        let frame_a = [10_u8, 20, 30, 255].repeat(16);
+        let frame_b = [40_u8, 50, 60, 255].repeat(16);
+
+        let mut sink = CountingSink::default();
+        assert_eq!(db.write_premul_rgba(slot, 4, 4, &frame_a), Some(1));
+        db.poll(&mut sink);
+        assert_eq!(db.write_premul_rgba(slot, 4, 4, &frame_b), Some(2));
+        db.poll(&mut sink);
+        assert_eq!(db.write_premul_rgba(slot, 4, 4, &frame_a), Some(3));
+        db.poll(&mut sink);
+
+        assert_eq!(sink.versions, vec![1, 2, 3]);
+        assert_ne!(sink.ptrs[0], sink.ptrs[1]);
+        assert_eq!(
+            sink.ptrs[2], sink.ptrs[0],
+            "steady-state poll must return front buffer to back for zero-alloc reuse"
+        );
+    }
+
+    #[test]
+    fn converters_odd_dimensions_table() {
+        let dims = [(1_u32, 1_u32), (3, 3), (5, 7), (101, 51)];
+        let mut y = Vec::new();
+        let mut u = Vec::new();
+        let mut v = Vec::new();
+        let mut synth_rgb = Vec::new();
+
+        for (w, h) in dims {
+            let rgba_len = checked_rgba_len(w, h).expect("valid odd dimensions");
+            assert_eq!(rgba_len, (w as usize) * (h as usize) * 4);
+
+            let pixel_count = (w as usize) * (h as usize);
+            let mut rgb = Vec::with_capacity(pixel_count * 3);
+            for _ in 0..pixel_count {
+                rgb.extend_from_slice(&[255_u8, 0, 0]);
+            }
+
+            let mut direct_rgba = vec![0_u8; rgba_len];
+            assert!(rgb24_to_premul_rgba(&rgb, w, h, &mut direct_rgba));
+            for &px in direct_rgba.as_chunks::<4>().0 {
+                assert_eq!(px, [255, 0, 0, 255], "rgb24_to_premul_rgba at {w}x{h}");
+            }
+
+            assert!(rgb24_to_i420(&rgb, w, h, &mut y, &mut u, &mut v));
+            let cw = (w as usize).div_ceil(2);
+            let ch = (h as usize).div_ceil(2);
+            assert_eq!(y.len(), pixel_count);
+            assert_eq!(u.len(), cw * ch);
+            assert_eq!(v.len(), cw * ch);
+
+            let planes = I420Planes {
+                width: w,
+                height: h,
+                y: &y,
+                stride_y: w as usize,
+                u: &u,
+                stride_u: cw,
+                v: &v,
+                stride_v: cw,
+            };
+            let mut roundtrip_rgba = vec![0_u8; rgba_len];
+            assert!(i420_to_premul_rgba(&planes, &mut roundtrip_rgba));
+            for &px in roundtrip_rgba.as_chunks::<4>().0 {
+                assert!(px[0].abs_diff(255) <= 2, "R mismatch at {w}x{h}: {px:?}");
+                assert!(px[1].abs_diff(0) <= 2, "G mismatch at {w}x{h}: {px:?}");
+                assert!(px[2].abs_diff(0) <= 2, "B mismatch at {w}x{h}: {px:?}");
+                assert_eq!(px[3], 255, "A must be opaque at {w}x{h}");
+            }
+
+            generate_synthetic_rgb24_frame(w, h, 0, &mut synth_rgb);
+            assert_eq!(synth_rgb.len(), pixel_count * 3);
+            let mut synth_rgba = vec![0_u8; rgba_len];
+            assert!(rgb24_to_premul_rgba(&synth_rgb, w, h, &mut synth_rgba));
+            assert_eq!(
+                is_synthetic_color_bars_premul_rgba(w, h, &synth_rgba),
+                w >= 4 && h > 24,
+                "synthetic bar detection at {w}x{h}"
+            );
+        }
+    }
+
+    #[test]
+    fn i420_to_premul_rgba_non_standard_strides_ignore_padding() {
+        let cases = [
+            (4_u32, 4_u32, 4_usize, 2_usize, 2_usize),
+            (5, 7, 11, 5, 7),
+            (1, 1, 16, 8, 8),
+            (101, 51, 27, 13, 19),
+        ];
+
+        for (w, h, pad_y, pad_u, pad_v) in cases {
+            let wu = w as usize;
+            let hu = h as usize;
+            let cw = wu.div_ceil(2);
+            let ch = hu.div_ceil(2);
+
+            let stride_y = wu + pad_y;
+            let stride_u = cw + pad_u;
+            let stride_v = cw + pad_v;
+
+            // Exact minimum required buffer length: no padding bytes after the final row.
+            let y_len = (hu - 1) * stride_y + wu;
+            let u_len = (ch - 1) * stride_u + cw;
+            let v_len = (ch - 1) * stride_v + cw;
+
+            let mut y = vec![0x00_u8; y_len];
+            let mut u = vec![0xFF_u8; u_len];
+            let mut v = vec![0x00_u8; v_len];
+
+            for row in 0..hu {
+                let start = row * stride_y;
+                y[start..start + wu].fill(235);
+            }
+            for row in 0..ch {
+                let u_start = row * stride_u;
+                let v_start = row * stride_v;
+                u[u_start..u_start + cw].fill(128);
+                v[v_start..v_start + cw].fill(128);
+            }
+
+            let planes = I420Planes {
+                width: w,
+                height: h,
+                y: &y,
+                stride_y,
+                u: &u,
+                stride_u,
+                v: &v,
+                stride_v,
+            };
+            let mut rgba = vec![0_u8; wu * hu * 4];
+            assert!(
+                i420_to_premul_rgba(&planes, &mut rgba),
+                "strided conversion must succeed for {w}x{h}"
+            );
+            for &px in rgba.as_chunks::<4>().0 {
+                assert_eq!(
+                    px,
+                    [255, 255, 255, 255],
+                    "padding bytes leaked into pixel at {w}x{h}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn converters_zero_and_oversized_dimensions_rejected() {
+        let invalid_dims = [
+            (0_u32, 0_u32),
+            (0, 10),
+            (10, 0),
+            (MAX_VIDEO_WIDTH + 1, 1),
+            (1, MAX_VIDEO_HEIGHT + 1),
+        ];
+
+        let mut y = Vec::new();
+        let mut u = Vec::new();
+        let mut v = Vec::new();
+        let mut rgba = vec![0_u8; 64];
+        let dummy = [0_u8; 64];
+
+        for (w, h) in invalid_dims {
+            assert_eq!(checked_rgba_len(w, h), None, "checked_rgba_len({w}, {h})");
+            assert!(!rgb24_to_i420(&dummy, w, h, &mut y, &mut u, &mut v));
+            assert!(!rgb24_to_premul_rgba(&dummy, w, h, &mut rgba));
+            assert!(!is_synthetic_color_bars_premul_rgba(w, h, &rgba));
+
+            let planes = I420Planes {
+                width: w,
+                height: h,
+                y: &dummy,
+                stride_y: 16,
+                u: &dummy,
+                stride_u: 16,
+                v: &dummy,
+                stride_v: 16,
+            };
+            assert!(!i420_to_premul_rgba(&planes, &mut rgba));
+
+            let mut synth = vec![1_u8, 2, 3];
+            generate_synthetic_rgb24_frame(w, h, 0, &mut synth);
+            assert!(synth.is_empty(), "invalid dims must clear output buffer");
+        }
+    }
+
+    #[test]
+    fn converters_truncated_and_invalid_stride_buffers_rejected() {
+        let cases = [(4_u32, 4_u32), (5, 7)];
+        let mut y_out = Vec::new();
+        let mut u_out = Vec::new();
+        let mut v_out = Vec::new();
+
+        for (w, h) in cases {
+            let wu = w as usize;
+            let hu = h as usize;
+            let cw = wu.div_ceil(2);
+            let ch = hu.div_ceil(2);
+            let rgb_len = wu * hu * 3;
+            let rgba_len = wu * hu * 4;
+
+            let short_rgb = vec![128_u8; rgb_len - 1];
+            let valid_rgb = vec![128_u8; rgb_len];
+            let mut valid_rgba = vec![0_u8; rgba_len];
+            let mut short_rgba = vec![0_u8; rgba_len - 1];
+
+            assert!(!rgb24_to_i420(
+                &short_rgb, w, h, &mut y_out, &mut u_out, &mut v_out
+            ));
+            assert!(!rgb24_to_premul_rgba(&short_rgb, w, h, &mut valid_rgba));
+            assert!(!rgb24_to_premul_rgba(&valid_rgb, w, h, &mut short_rgba));
+
+            let valid_y = vec![128_u8; wu * hu];
+            let valid_u = vec![128_u8; cw * ch];
+            let valid_v = vec![128_u8; cw * ch];
+
+            // Stride smaller than plane width.
+            assert!(!i420_to_premul_rgba(
+                &I420Planes {
+                    width: w,
+                    height: h,
+                    y: &valid_y,
+                    stride_y: wu - 1,
+                    u: &valid_u,
+                    stride_u: cw,
+                    v: &valid_v,
+                    stride_v: cw,
+                },
+                &mut valid_rgba,
+            ));
+            assert!(!i420_to_premul_rgba(
+                &I420Planes {
+                    width: w,
+                    height: h,
+                    y: &valid_y,
+                    stride_y: wu,
+                    u: &valid_u,
+                    stride_u: cw - 1,
+                    v: &valid_v,
+                    stride_v: cw,
+                },
+                &mut valid_rgba,
+            ));
+            assert!(!i420_to_premul_rgba(
+                &I420Planes {
+                    width: w,
+                    height: h,
+                    y: &valid_y,
+                    stride_y: wu,
+                    u: &valid_u,
+                    stride_u: cw,
+                    v: &valid_v,
+                    stride_v: cw - 1,
+                },
+                &mut valid_rgba,
+            ));
+
+            // Truncated plane slices and truncated destination buffer.
+            assert!(!i420_to_premul_rgba(
+                &I420Planes {
+                    width: w,
+                    height: h,
+                    y: &valid_y[..valid_y.len() - 1],
+                    stride_y: wu,
+                    u: &valid_u,
+                    stride_u: cw,
+                    v: &valid_v,
+                    stride_v: cw,
+                },
+                &mut valid_rgba,
+            ));
+            assert!(!i420_to_premul_rgba(
+                &I420Planes {
+                    width: w,
+                    height: h,
+                    y: &valid_y,
+                    stride_y: wu,
+                    u: &valid_u[..valid_u.len() - 1],
+                    stride_u: cw,
+                    v: &valid_v,
+                    stride_v: cw,
+                },
+                &mut valid_rgba,
+            ));
+            assert!(!i420_to_premul_rgba(
+                &I420Planes {
+                    width: w,
+                    height: h,
+                    y: &valid_y,
+                    stride_y: wu,
+                    u: &valid_u,
+                    stride_u: cw,
+                    v: &valid_v[..valid_v.len() - 1],
+                    stride_v: cw,
+                },
+                &mut valid_rgba,
+            ));
+            assert!(!i420_to_premul_rgba(
+                &I420Planes {
+                    width: w,
+                    height: h,
+                    y: &valid_y,
+                    stride_y: wu,
+                    u: &valid_u,
+                    stride_u: cw,
+                    v: &valid_v,
+                    stride_v: cw,
+                },
+                &mut short_rgba,
+            ));
+            assert!(!i420_to_premul_rgba(
+                &I420Planes {
+                    width: w,
+                    height: h,
+                    y: &[],
+                    stride_y: wu,
+                    u: &[],
+                    stride_u: cw,
+                    v: &[],
+                    stride_v: cw,
+                },
+                &mut valid_rgba,
+            ));
+
+            let db = VideoFrameDoubleBuffer::new();
+            assert_eq!(
+                db.write_premul_rgba(VideoSlot::LocalPreview, w, h, &short_rgba),
+                None
+            );
+            assert_eq!(
+                db.write_premul_rgba(VideoSlot::LocalPreview, 0, h, &valid_rgba),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn converters_color_correctness_table() {
+        // (name, input RGB, expected BT.601 YUV, max per-channel round-trip tolerance)
+        let palette = [
+            ("black", [0_u8, 0, 0], [16_u8, 128, 128], 0_u8),
+            ("white", [255, 255, 255], [235, 128, 128], 0),
+            ("red", [255, 0, 0], [82, 90, 240], 2),
+            ("green", [0, 255, 0], [144, 54, 34], 2),
+            ("blue", [0, 0, 255], [41, 240, 110], 0),
+        ];
+
+        let (w, h) = (4_u32, 4_u32);
+        let mut y = Vec::new();
+        let mut u = Vec::new();
+        let mut v = Vec::new();
+        let mut rgba = vec![0_u8; (w * h * 4) as usize];
+
+        for (name, rgb_px, expected_yuv, tol) in palette {
+            let rgb = rgb_px.repeat((w * h) as usize);
+            assert!(
+                rgb24_to_premul_rgba(&rgb, w, h, &mut rgba),
+                "rgb24_to_premul_rgba({name})"
+            );
+            for &px in rgba.as_chunks::<4>().0 {
+                assert_eq!(
+                    px,
+                    [rgb_px[0], rgb_px[1], rgb_px[2], 255],
+                    "direct RGBA mismatch for {name}"
+                );
+            }
+
+            assert!(
+                rgb24_to_i420(&rgb, w, h, &mut y, &mut u, &mut v),
+                "rgb24_to_i420({name})"
+            );
+            assert!(
+                y.iter().all(|&b| b == expected_yuv[0]),
+                "Y mismatch for {name}"
+            );
+            assert!(
+                u.iter().all(|&b| b == expected_yuv[1]),
+                "U mismatch for {name}"
+            );
+            assert!(
+                v.iter().all(|&b| b == expected_yuv[2]),
+                "V mismatch for {name}"
+            );
+
+            let planes = I420Planes {
+                width: w,
+                height: h,
+                y: &y,
+                stride_y: w as usize,
+                u: &u,
+                stride_u: (w / 2) as usize,
+                v: &v,
+                stride_v: (w / 2) as usize,
+            };
+            rgba.fill(0);
+            assert!(
+                i420_to_premul_rgba(&planes, &mut rgba),
+                "i420_to_premul_rgba({name})"
+            );
+            for &px in rgba.as_chunks::<4>().0 {
+                assert!(
+                    px[0].abs_diff(rgb_px[0]) <= tol
+                        && px[1].abs_diff(rgb_px[1]) <= tol
+                        && px[2].abs_diff(rgb_px[2]) <= tol
+                        && px[3] == 255,
+                    "round-trip RGBA mismatch for {name}: got {px:?}, expected {rgb_px:?} (±{tol})"
+                );
+            }
+        }
     }
 }

@@ -646,3 +646,260 @@ fn encode_clipboard_image_event_formats_size_limit_error_in_human_units() {
     assert!(err.contains("10 Б"), "expected human limit: {err}");
     assert!(!err.contains("байт"), "unexpected raw bytes suffix: {err}");
 }
+
+#[test]
+fn tray_hide_strategy_drops_window_on_wayland_and_hides_elsewhere() {
+    assert_eq!(tray_hide_strategy(true), TrayHideStrategy::DropWindow);
+    assert_eq!(tray_hide_strategy(false), TrayHideStrategy::HideWindow);
+}
+
+#[test]
+fn resumed_does_not_recreate_window_while_hidden_to_tray() {
+    // Cold start: no runtime and not hidden -> create window.
+    assert!(should_create_window_on_resume(false, false));
+    // Already running with a live window -> do not recreate.
+    assert!(!should_create_window_on_resume(true, false));
+    // Wayland hidden to tray (window dropped) -> stay hidden on resumed.
+    assert!(!should_create_window_on_resume(false, true));
+    // X11/Windows/macOS hidden to tray (window invisible) -> do not recreate.
+    assert!(!should_create_window_on_resume(true, true));
+}
+
+#[test]
+fn tray_restore_recreates_dropped_window_or_reveals_existing() {
+    assert_eq!(
+        decide_tray_restore_action(false),
+        TrayRestoreAction::RecreateWindow
+    );
+    assert_eq!(
+        decide_tray_restore_action(true),
+        TrayRestoreAction::RevealExisting
+    );
+}
+
+#[test]
+fn copy_attachment_to_dest_saves_cached_file_to_destination() {
+    let dir = std::env::temp_dir().join(format!("rudis-save-copy-ok-{}", Uuid::new_v4()));
+    let storage_root = dir.join("storage");
+    let dest_path = dir.join("exported").join("photo.bin");
+    let storage = PlatformStateStorage::new(storage_root);
+
+    storage
+        .write_file("attachments/att-1.bin", b"payload-bytes")
+        .unwrap();
+    copy_attachment_to_dest(&storage, "attachments/att-1.bin", &dest_path).unwrap();
+
+    assert_eq!(std::fs::read(&dest_path).unwrap(), b"payload-bytes");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn copy_attachment_to_dest_errors_when_source_missing_or_unreadable() {
+    let dir = std::env::temp_dir().join(format!("rudis-save-copy-src-err-{}", Uuid::new_v4()));
+    let storage_root = dir.join("storage");
+    let storage = PlatformStateStorage::new(storage_root.clone());
+
+    let dest_missing = dir.join("missing.bin");
+    let missing_err =
+        copy_attachment_to_dest(&storage, "attachments/does-not-exist.bin", &dest_missing)
+            .expect_err("missing cached file must return Err");
+    assert!(
+        missing_err.contains("отсутствует"),
+        "unexpected missing source error: {missing_err}"
+    );
+    assert!(
+        !dest_missing.exists(),
+        "destination must not be created when source is missing"
+    );
+
+    let dir_entry = storage_root.join("attachments").join("is-dir");
+    std::fs::create_dir_all(&dir_entry).unwrap();
+    let dest_read_err = dir.join("read-err.bin");
+    let read_err = copy_attachment_to_dest(&storage, "attachments/is-dir", &dest_read_err)
+        .expect_err("reading a directory from storage must return Err");
+    assert!(
+        read_err.contains("Не удалось прочитать вложение"),
+        "unexpected storage read error: {read_err}"
+    );
+    assert!(
+        !dest_read_err.exists(),
+        "destination must not be created on storage read error"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn copy_attachment_to_dest_errors_when_destination_is_not_writable_file() {
+    let dir = std::env::temp_dir().join(format!("rudis-save-copy-dst-err-{}", Uuid::new_v4()));
+    let storage_root = dir.join("storage");
+    let storage = PlatformStateStorage::new(storage_root);
+    storage
+        .write_file("attachments/att-2.bin", b"data")
+        .unwrap();
+
+    let dest_dir = dir.join("existing-dir");
+    std::fs::create_dir_all(&dest_dir).unwrap();
+    let dir_err = copy_attachment_to_dest(&storage, "attachments/att-2.bin", &dest_dir)
+        .expect_err("writing onto an existing directory must return Err");
+    assert!(
+        dir_err.contains("Не удалось сохранить вложение"),
+        "unexpected directory destination error: {dir_err}"
+    );
+    assert!(dest_dir.is_dir(), "existing directory must remain intact");
+
+    let blocker_file = dir.join("not-a-dir");
+    std::fs::write(&blocker_file, b"file").unwrap();
+    let invalid_dest = blocker_file.join("out.bin");
+    let parent_err = copy_attachment_to_dest(&storage, "attachments/att-2.bin", &invalid_dest)
+        .expect_err("writing under a regular file parent must return Err");
+    assert!(
+        parent_err.contains("Не удалось сохранить вложение"),
+        "unexpected invalid parent destination error: {parent_err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn classify_file_drop_covers_all_acceptance_and_chat_combinations() {
+    let chat_id = Uuid::new_v4();
+    let cases = [
+        (false, None, FileDropDecision::Ignore),
+        (false, Some(chat_id), FileDropDecision::Ignore),
+        (
+            true,
+            None,
+            FileDropDecision::RejectNoActiveChat(DROP_NO_ACTIVE_CHAT_ERROR),
+        ),
+        (true, Some(chat_id), FileDropDecision::Accept(chat_id)),
+    ];
+
+    for (can_accept, active_chat_id, expected) in cases {
+        assert_eq!(
+            classify_file_drop(can_accept, active_chat_id),
+            expected,
+            "unexpected decision for can_accept={can_accept}, active_chat_id={active_chat_id:?}"
+        );
+    }
+}
+
+#[test]
+fn window_close_action_always_exits_except_during_update_lock() {
+    let verifying = UpdateUiState::Verifying {
+        info: sample_offer(false),
+    };
+    let installing = UpdateUiState::Installing {
+        info: sample_offer(true),
+    };
+    let downloading = UpdateUiState::Downloading {
+        info: sample_offer(false),
+        downloaded_bytes: 512,
+        total_bytes: 1024,
+    };
+    let ready = UpdateUiState::ReadyToRestart {
+        info: sample_offer(true),
+    };
+    let failed = UpdateUiState::Failed {
+        info: sample_offer(false),
+        message: "checksum mismatch".to_string(),
+    };
+    let available = UpdateUiState::Available {
+        info: sample_offer(false),
+        dismissed: false,
+    };
+
+    for locked in [&verifying, &installing] {
+        assert_eq!(decide_window_close_action(locked), CloseAction::Ignore);
+    }
+    for unlocked in [
+        &UpdateUiState::Idle,
+        &downloading,
+        &ready,
+        &failed,
+        &available,
+    ] {
+        assert_eq!(decide_window_close_action(unlocked), CloseAction::Exit);
+    }
+}
+
+#[test]
+fn client_settings_default_disables_minimize_to_tray() {
+    assert!(!rudis_core::ui_contract::ClientSettingsView::default().minimize_to_tray);
+}
+
+#[test]
+fn dispatch_hotkey_command_reports_closed_channel_for_ptt_release_and_hotkeys() {
+    let (tx, rx) = mpsc::channel();
+    assert!(dispatch_hotkey_command(
+        CoreCommand::ForcePttRelease,
+        |cmd| { tx.send(cmd).is_ok() }
+    ));
+    assert!(matches!(rx.try_recv(), Ok(CoreCommand::ForcePttRelease)));
+
+    drop(rx);
+    assert!(!dispatch_hotkey_command(
+        CoreCommand::ForcePttRelease,
+        |cmd| { tx.send(cmd).is_ok() }
+    ));
+    assert!(!dispatch_hotkey_command(
+        CoreCommand::SetPttActive(false),
+        |cmd| tx.send(cmd).is_ok()
+    ));
+    assert!(!dispatch_hotkey_command(
+        CoreCommand::SetMuted(true),
+        |cmd| { tx.send(cmd).is_ok() }
+    ));
+}
+
+#[test]
+fn pending_saves_are_cleared_on_logout_and_account_switch() {
+    use rudis_core::ui_contract::AttachmentLoadState;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use uuid::Uuid;
+
+    let user_a = Uuid::new_v4();
+    let user_b = Uuid::new_v4();
+    let att_id = Uuid::new_v4();
+    let dest_a = PathBuf::from("/tmp/account-a-save.bin");
+
+    // 1. Account A queues a save, then logs out (current_user_id = None): pending save must drop.
+    let mut pending = HashMap::new();
+    assert_eq!(
+        register_pending_save(&mut pending, att_id, Some(user_a), dest_a.clone(), None),
+        SaveRegistrationOutcome::NeedDownload
+    );
+    assert_eq!(pending.len(), 1);
+
+    let mut ready_states = HashMap::new();
+    ready_states.insert(
+        att_id,
+        AttachmentLoadState::Ready {
+            local_path: Some("cache/account-b/file.bin".to_string()),
+        },
+    );
+    assert!(
+        collect_completed_attachment_saves(&mut pending, None, &ready_states).is_empty(),
+        "logout must not complete any pending attachment save"
+    );
+    assert!(
+        pending.is_empty(),
+        "logout must clear all pending attachment saves"
+    );
+
+    // 2. Account A queues a save, then session switches directly to Account B:
+    //    Account B's Ready attachment with the same ID must never copy to Account A's destination.
+    assert_eq!(
+        register_pending_save(&mut pending, att_id, Some(user_a), dest_a, None),
+        SaveRegistrationOutcome::NeedDownload
+    );
+    assert!(
+        collect_completed_attachment_saves(&mut pending, Some(user_b), &ready_states).is_empty(),
+        "account switch must drop previous user's pending save"
+    );
+    assert!(
+        pending.is_empty(),
+        "previous user's pending save must be removed on account switch"
+    );
+}

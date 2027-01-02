@@ -642,7 +642,7 @@ impl RateLimiter {
     pub fn check_auth_ip_at(&self, ip: IpAddr, now: Instant) -> Result<(), AppError> {
         let allowed = match self.ip_auth.lock() {
             Ok(mut guard) => guard.allow(ip, self.auth_rpm, RATE_LIMIT_WINDOW, now),
-            Err(_) => true,
+            Err(_) => false,
         };
         if allowed {
             Ok(())
@@ -671,7 +671,7 @@ impl RateLimiter {
             IpRateScope::UpdateManifest => {
                 let allowed = match self.ip_update_manifest.lock() {
                     Ok(mut guard) => guard.allow(ip, UPDATE_MANIFEST_RPM, RATE_LIMIT_WINDOW, now),
-                    Err(_) => true,
+                    Err(_) => false,
                 };
                 if allowed {
                     Ok(())
@@ -685,7 +685,7 @@ impl RateLimiter {
             IpRateScope::UpdateArtifact => {
                 let allowed = match self.ip_update_artifact.lock() {
                     Ok(mut guard) => guard.allow(ip, UPDATE_ARTIFACT_RPM, RATE_LIMIT_WINDOW, now),
-                    Err(_) => true,
+                    Err(_) => false,
                 };
                 if allowed {
                     Ok(())
@@ -711,7 +711,7 @@ impl RateLimiter {
         };
         let allowed = match self.user_buckets.lock() {
             Ok(mut guard) => guard.allow((user_id, scope), rpm, RATE_LIMIT_WINDOW, Instant::now()),
-            Err(_) => true,
+            Err(_) => false,
         };
         if allowed {
             Ok(())
@@ -746,7 +746,7 @@ impl RateLimiter {
                 REMOTE_AUDIO_CONTROL_WINDOW,
                 now,
             ),
-            Err(_) => true,
+            Err(_) => false,
         };
         if allowed {
             Ok(())
@@ -877,6 +877,69 @@ mod tests {
         );
         let len = limiter.remote_audio_control.lock().unwrap().map.len();
         assert!(len <= 3);
+    }
+
+    #[test]
+    fn rate_limiter_fails_closed_on_poisoned_mutex() {
+        fn poison_mutex<T>(mutex: &Mutex<T>) {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = mutex.lock().unwrap();
+                panic!("intentional mutex poison");
+            }));
+            assert!(mutex.is_poisoned());
+        }
+
+        let limiter = RateLimiter::new(8, AUTH_MUTATION_RPM);
+        let t0 = Instant::now();
+        let ip: IpAddr = "203.0.113.10".parse().unwrap();
+        let actor = Uuid::new_v4();
+        let target = Uuid::new_v4();
+
+        poison_mutex(&limiter.ip_auth);
+        assert_eq!(
+            limiter.check_auth_ip_at(ip, t0).unwrap_err().0.code,
+            ErrorCode::RateLimited
+        );
+
+        poison_mutex(&limiter.ip_update_manifest);
+        assert_eq!(
+            limiter
+                .check_ip_scope_at(ip, IpRateScope::UpdateManifest, t0)
+                .unwrap_err()
+                .0
+                .code,
+            ErrorCode::RateLimited
+        );
+
+        poison_mutex(&limiter.ip_update_artifact);
+        assert_eq!(
+            limiter
+                .check_ip_scope_at(ip, IpRateScope::UpdateArtifact, t0)
+                .unwrap_err()
+                .0
+                .code,
+            ErrorCode::RateLimited
+        );
+
+        poison_mutex(&limiter.user_buckets);
+        assert_eq!(
+            limiter
+                .check_user(actor, UserRateScope::WsTicket)
+                .unwrap_err()
+                .0
+                .code,
+            ErrorCode::RateLimited
+        );
+
+        poison_mutex(&limiter.remote_audio_control);
+        assert_eq!(
+            limiter
+                .check_remote_audio_control_at(actor, target, t0)
+                .unwrap_err()
+                .0
+                .code,
+            ErrorCode::RateLimited
+        );
     }
 
     #[test]

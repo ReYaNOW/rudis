@@ -951,12 +951,38 @@ pub fn atomic_write_secret(path: &Path, bytes: &[u8]) -> io::Result<()> {
     atomic_write_impl(path, bytes, true)
 }
 
+fn ensure_no_symlink_for_secret(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if metadata_is_link(&meta) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to write secret through symlink: {}",
+                path.display()
+            ),
+        )),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 fn atomic_write_impl(path: &Path, bytes: &[u8], secret: bool) -> io::Result<()> {
-    let resolved_path = fs::symlink_metadata(path)
-        .ok()
-        .filter(metadata_is_link)
-        .map(|_| fs::canonicalize(path))
-        .transpose()?;
+    let resolved_path = if secret {
+        ensure_no_symlink_for_secret(path)?;
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            ensure_no_symlink_for_secret(parent)?;
+        }
+        None
+    } else {
+        fs::symlink_metadata(path)
+            .ok()
+            .filter(metadata_is_link)
+            .map(|_| fs::canonicalize(path))
+            .transpose()?
+    };
     let path = resolved_path.as_deref().unwrap_or(path);
     let parent = path.parent().filter(|path| !path.as_os_str().is_empty());
     if let Some(parent) = parent {
@@ -1060,7 +1086,7 @@ fn temporary_sibling_path(path: &Path) -> PathBuf {
 }
 
 fn replace_file_with_retry(temp_path: &Path, target_path: &Path) -> io::Result<()> {
-    let attempts = if cfg!(windows) { 5 } else { 1 };
+    let attempts = if cfg!(windows) { 20 } else { 1 };
     let mut last_error = None;
     for attempt in 0..attempts {
         match replace_file(temp_path, target_path) {
@@ -1071,11 +1097,24 @@ fn replace_file_with_retry(temp_path: &Path, target_path: &Path) -> io::Result<(
                 if !retry || attempt + 1 == attempts {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(12 * (attempt as u64 + 1)));
+                std::thread::sleep(retry_backoff_delay(attempt));
             }
         }
     }
     Err(last_error.unwrap_or_else(|| io::Error::other("atomic file replace failed")))
+}
+
+fn retry_backoff_delay(attempt: usize) -> Duration {
+    static JITTER_COUNTER: AtomicU64 = AtomicU64::new(1);
+    let base_ms = (5u64 << attempt.min(5)).min(100);
+    let seed = JITTER_COUNTER
+        .fetch_add(1, Ordering::Relaxed)
+        .wrapping_add(attempt as u64);
+    let mut mixed = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    let jitter_ms = (mixed ^ (mixed >> 31)) % (base_ms / 2 + 1);
+    Duration::from_millis(base_ms + jitter_ms)
 }
 
 fn should_retry_replace(error: &io::Error) -> bool {
@@ -1092,31 +1131,30 @@ fn should_retry_replace(error: &io::Error) -> bool {
 
 #[cfg(windows)]
 fn replace_file(temp_path: &Path, target_path: &Path) -> io::Result<()> {
+    // Prefer `std::fs::rename`, which on Windows 10/11 NTFS uses
+    // `SetFileInformationByHandle(FileRenameInfoEx)` with POSIX replace
+    // semantics so concurrent readers with `FILE_SHARE_DELETE` do not block
+    // writers and `target_path` never disappears mid-replace. Fall back to
+    // `MoveFileExW` only when the underlying filesystem/path rejects the
+    // rename-info call; never use `ReplaceFileW`, which is multi-step and can
+    // consume `temp_path` while still returning an error.
+    match fs::rename(temp_path, target_path) {
+        Ok(()) => Ok(()),
+        Err(error) if matches!(error.raw_os_error(), Some(1 | 50 | 87 | 206)) => {
+            move_file_ex_replace(temp_path, target_path)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(windows)]
+fn move_file_ex_replace(temp_path: &Path, target_path: &Path) -> io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::{
         MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-        REPLACEFILE_IGNORE_MERGE_ERRORS, REPLACEFILE_WRITE_THROUGH, ReplaceFileW,
     };
 
     let temp = windows_wide_path(temp_path);
     let target = windows_wide_path(target_path);
-    let replaced = if path_entry_exists(target_path) {
-        unsafe {
-            ReplaceFileW(
-                target.as_ptr(),
-                temp.as_ptr(),
-                std::ptr::null(),
-                REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_WRITE_THROUGH,
-                std::ptr::null(),
-                std::ptr::null(),
-            )
-        }
-    } else {
-        0
-    };
-    if replaced != 0 {
-        return Ok(());
-    }
-
     let moved = unsafe {
         MoveFileExW(
             temp.as_ptr(),

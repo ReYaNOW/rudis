@@ -28,8 +28,9 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{ApiJson, AppError, AuthUser, UserRateScope};
 use crate::routes_attachments::{
-    MAX_GIF_UPLOAD_DIM, MAX_GIF_UPLOAD_PIXELS, TARGET_IMAGE_MAX_DIM, TempFileGuard, hex_encode,
-    map_media_error, storage_relative_path,
+    IMAGE_TRANSCODE_ACQUIRE_TIMEOUT, MAX_GIF_UPLOAD_DIM, MAX_GIF_UPLOAD_PIXELS,
+    TARGET_IMAGE_MAX_DIM, TempFileGuard, acquire_transcode_permit, hex_encode, map_media_error,
+    storage_relative_path,
 };
 use crate::routes_chats::require_active_member;
 use crate::routes_gifs::{
@@ -881,17 +882,9 @@ pub async fn import_sticker(
         }
     };
 
-    let permit = state
-        .image_transcode_sem
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| {
-            AppError::new(
-                ErrorCode::ServiceUnavailable,
-                "image transcoder unavailable",
-            )
-        })?;
+    let permit =
+        acquire_transcode_permit(&state.image_transcode_sem, IMAGE_TRANSCODE_ACQUIRE_TIMEOUT)
+            .await?;
 
     let (ext, mime_type, out_bytes, width, height, thumbhash) = match detected_fmt {
         ImageFormat::Gif => {

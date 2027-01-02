@@ -8,6 +8,7 @@ use std::ffi::OsString;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 struct TempDirGuard(PathBuf);
@@ -34,17 +35,26 @@ impl Drop for TempDirGuard {
     }
 }
 
-struct PathEnvGuard(Option<OsString>);
+static PATH_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct PathEnvGuard {
+    original: Option<OsString>,
+    _lock: MutexGuard<'static, ()>,
+}
 
 impl PathEnvGuard {
     fn capture() -> Self {
-        Self(std::env::var_os("PATH"))
+        let lock = PATH_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        Self {
+            original: std::env::var_os("PATH"),
+            _lock: lock,
+        }
     }
 }
 
 impl Drop for PathEnvGuard {
     fn drop(&mut self) {
-        match &self.0 {
+        match &self.original {
             Some(original) => unsafe {
                 std::env::set_var("PATH", original);
             },

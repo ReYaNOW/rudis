@@ -25,9 +25,11 @@ jobs:
           POSTGRES_USER: rudis
           POSTGRES_PASSWORD: rudis_ci_password
           POSTGRES_DB: rudis_test
+          POSTGRES_INITDB_ARGS: "--nosync"
         ports:
           - 5432:5432
         options: >-
+          --tmpfs /var/lib/postgresql/data:rw,size=1g
           --health-cmd="pg_isready -U rudis -d rudis_test"
           --health-interval=5s
           --health-timeout=5s
@@ -36,6 +38,7 @@ jobs:
       CC: clang-21
       CXX: clang++-21
       LIBCLANG_PATH: /usr/lib/llvm-21/lib
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
       DATABASE_URL: postgres://rudis:rudis_ci_password@127.0.0.1:5432/rudis_test
     steps:
       - name: Checkout repository
@@ -44,21 +47,22 @@ jobs:
       - name: Install Linux system dependencies and LLVM 21
         run: |
           set -euo pipefail
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-21.list >/dev/null
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            ca-certificates curl gnupg lsb-release software-properties-common \
-            pkg-config cmake ninja-build \
+            ca-certificates curl pkg-config cmake ninja-build mold \
+            clang-21 libclang-21-dev \
             libv4l-dev libasound2-dev libglib2.0-dev \
             libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri libgbm-dev \
             libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
             libxcomposite-dev libxdamage-dev libxfixes-dev libxext-dev libxtst-dev \
             libpipewire-0.3-dev libspa-0.2-dev \
-            libssl-dev libdbus-1-dev xvfb xauth
-          curl -fsSL https://apt.llvm.org/llvm.sh -o /tmp/llvm.sh
-          chmod +x /tmp/llvm.sh
-          sudo /tmp/llvm.sh 21
-          sudo apt-get install -y --no-install-recommends libclang-21-dev
+            libssl-dev libdbus-1-dev xvfb xauth postgresql-client
           clang-21 --version
+          mold --version
 
       - name: Install Rust toolchain (>= 1.92)
         uses: dtolnay/rust-toolchain@stable
@@ -67,6 +71,8 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ hashFiles('Cargo.toml') }}
 
       - name: Cache webrtc-sys-build / LiveKit prebuilt
         uses: actions/cache@v4
@@ -82,34 +88,43 @@ jobs:
       - name: Check formatting
         run: make fmt-check
 
-      - name: Check workspace
-        run: make check
-
-      - name: Run Clippy
+      - name: Run Clippy (checks all targets)
         run: cargo clippy --workspace --all-targets -- -D clippy::all
 
-      - name: Run workspace tests
-        run: make test
-
-      - name: Linux X11 screen capture test under Xvfb
-        run: xvfb-run -a -s "-screen 0 1280x720x24" env RUDIS_CI_XVFB=1 LIBGL_ALWAYS_SOFTWARE=1 cargo test -p rudis-rtc --lib screen_capture::linux_x11
-
-      - name: Run rudis-media progressive JXL TOC tests
-        run: cargo test -p rudis-media --features toc
+      - name: Run workspace tests (with Xvfb X11 screen capture)
+        run: xvfb-run -a -s "-screen 0 1280x720x24 -noreset" env RUDIS_CI_XVFB=1 LIBGL_ALWAYS_SOFTWARE=1 make test
 
       - name: Run server DB integration tests
-        run: make test-server-db
+        run: |
+          set -euo pipefail
+          test -n "$DATABASE_URL"
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET synchronous_commit = 'off';" \
+            -c "ALTER SYSTEM SET checkpoint_timeout = '1h';" \
+            -c "ALTER SYSTEM SET max_wal_size = '2GB';" \
+            -c "SELECT pg_reload_conf();"
+          cargo test -p rudis-server -- --ignored
 
       - name: Run headless smoke render (software Mesa)
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
-        run: make headless-smoke
+        run: |
+          set -euo pipefail
+          if [ -x target/debug/rudis-headless ]; then
+            ./target/debug/rudis-headless /tmp/rudis-stage0-smoke.png
+          else
+            make headless-smoke
+          fi
 
-      - name: Self-test packaging scripts
+      - name: Run rudis-media progressive JXL TOC tests
+        run: cargo test -p rudis-media --features toc
+
+      - name: Self-test packaging and ops scripts
         run: |
           python3 scripts/build_macos.py --self-test
           python3 scripts/build_windows.py --self-test
           python3 scripts/build_manifest.py --self-test
+          python3 scripts/homesrv_deploy.py --self-test
+          python3 -m unittest discover -s scripts -p "test_homesrv_ops.py"
 
   desktop-os:
     name: ${{ matrix.name }} (${{ matrix.os }})
@@ -133,6 +148,8 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ hashFiles('Cargo.toml') }}
 
       - name: Cache webrtc-sys-build / LiveKit prebuilt
         uses: actions/cache@v4
@@ -145,10 +162,35 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-webrtc-sys-
 
-      - name: Check workspace
-        run: cargo check --workspace --all-targets
+      - name: Configure lld-link on Windows
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          LLD_LINK=""
+          if command -v lld-link.exe >/dev/null 2>&1; then
+            LLD_LINK="$(command -v lld-link.exe)"
+          else
+            for candidate in \
+              "/c/Program Files/LLVM/bin/lld-link.exe" \
+              "/c/Program Files/Microsoft Visual Studio/2026/Enterprise/VC/Tools/Llvm/x64/bin/lld-link.exe" \
+              "/c/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/Llvm/x64/bin/lld-link.exe"; do
+              if [ -x "$candidate" ]; then
+                LLD_LINK="$candidate"
+                break
+              fi
+            done
+          fi
+          if [ -n "$LLD_LINK" ]; then
+            WIN_LLD="$(cygpath -w "$LLD_LINK")"
+            echo "Using lld-link: $WIN_LLD"
+            "$LLD_LINK" --version || true
+            echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$WIN_LLD" >> "$GITHUB_ENV"
+          else
+            echo "lld-link not found; falling back to MSVC link.exe"
+          fi
 
-      - name: Run Clippy
+      - name: Run Clippy (checks all targets)
         run: cargo clippy --workspace --all-targets -- -D clippy::all
 
       - name: Setup temporary unlocked macOS keychain
@@ -178,9 +220,6 @@ jobs:
 
       - name: Run workspace tests
         run: cargo test --workspace
-
-      - name: Run rudis-media progressive JXL TOC tests
-        run: cargo test -p rudis-media --features toc
 
       - name: Cleanup temporary macOS keychain
         if: always() && matrix.os == 'macos-latest'

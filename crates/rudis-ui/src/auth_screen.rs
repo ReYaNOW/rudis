@@ -1322,4 +1322,144 @@ mod tests {
             "clicking scrolled submit button must emit CoreCommand::Register, got {actions:?}"
         );
     }
+
+    fn server_info(require_invite: bool, allow_guest: bool) -> rudis_proto::ServerInfoDto {
+        rudis_proto::ServerInfoDto {
+            server_name: "Test Server".to_string(),
+            require_invite_code: require_invite,
+            allow_guest_join: allow_guest,
+            max_attachment_bytes: 50 * 1024 * 1024,
+            proto_version: 1,
+        }
+    }
+
+    #[test]
+    fn guest_submit_when_server_info_missing_allows_optional_invite() {
+        let mut screen = AuthScreenState::new();
+        screen.set_tab(AuthTab::Guest);
+        screen.server_url.set_value("  https://chat.example.com/  ");
+        screen.display_name.set_value("  Сергей  ");
+
+        let snapshot = AppStateSnapshot::default();
+        assert!(snapshot.server_info.is_none());
+        assert!(screen.invite_field_visible(&snapshot));
+
+        // Empty invite is permitted while server_info is unknown so open servers work.
+        let cmd = screen.validate_and_build_submit(&snapshot);
+        assert_eq!(
+            cmd,
+            Some(CoreCommand::GuestLogin {
+                server_url: "https://chat.example.com".to_string(),
+                display_name: "Сергей".to_string(),
+                invite_code: None,
+            })
+        );
+        assert!(screen.local_error.is_none());
+
+        // Non-empty invite is trimmed and forwarded.
+        screen.invite_code.set_value("  RUDIS-2026  ");
+        let cmd_with_invite = screen.validate_and_build_submit(&snapshot);
+        assert_eq!(
+            cmd_with_invite,
+            Some(CoreCommand::GuestLogin {
+                server_url: "https://chat.example.com".to_string(),
+                display_name: "Сергей".to_string(),
+                invite_code: Some("RUDIS-2026".to_string()),
+            })
+        );
+    }
+
+    #[test]
+    fn guest_and_register_validation_respects_server_info_flags() {
+        let mut screen = AuthScreenState::new();
+        screen.server_url.set_value("https://chat.example.com");
+        screen.display_name.set_value("Tester");
+        screen.username.set_value("tester");
+        screen.password.set_value("secret");
+
+        // Guest disabled on server -> rejected with local_error.
+        let no_guest_snap = AppStateSnapshot {
+            server_info: Some(server_info(false, false)),
+            ..AppStateSnapshot::default()
+        };
+        screen.set_tab(AuthTab::Guest);
+        assert!(screen.validate_and_build_submit(&no_guest_snap).is_none());
+        assert!(screen.local_error.is_some());
+
+        // Invite required -> whitespace-only invite rejected on Guest and Register.
+        let invite_req_snap = AppStateSnapshot {
+            server_info: Some(server_info(true, true)),
+            ..AppStateSnapshot::default()
+        };
+        screen.invite_code.set_value("   ");
+        assert!(screen.validate_and_build_submit(&invite_req_snap).is_none());
+        assert!(screen.local_error.is_some());
+
+        screen.set_tab(AuthTab::Register);
+        assert!(screen.validate_and_build_submit(&invite_req_snap).is_none());
+        assert!(screen.local_error.is_some());
+
+        // Invite not required -> hidden field does not leak stale invite_code.
+        let open_snap = AppStateSnapshot {
+            server_info: Some(server_info(false, true)),
+            ..AppStateSnapshot::default()
+        };
+        screen.invite_code.set_value("STALE-CODE");
+        assert!(!screen.invite_field_visible(&open_snap));
+        assert_eq!(
+            screen.validate_and_build_submit(&open_snap),
+            Some(CoreCommand::Register {
+                server_url: "https://chat.example.com".to_string(),
+                username: "tester".to_string(),
+                display_name: "Tester".to_string(),
+                password: "secret".to_string(),
+                invite_code: None,
+            })
+        );
+    }
+
+    #[test]
+    fn login_and_url_validation_reject_invalid_inputs_and_busy_phase() {
+        let mut screen = AuthScreenState::new();
+        screen.set_tab(AuthTab::Login);
+        let snapshot = AppStateSnapshot::default();
+
+        // Non-HTTP(S) URL rejected.
+        screen.server_url.set_value("ftp://chat.example.com");
+        screen.username.set_value("alice");
+        screen.password.set_value("pass");
+        assert!(screen.validate_and_build_submit(&snapshot).is_none());
+        assert!(screen.local_error.is_some());
+
+        // Whitespace-only username rejected.
+        screen.server_url.set_value("http://localhost:8080/");
+        screen.username.set_value("   ");
+        assert!(screen.validate_and_build_submit(&snapshot).is_none());
+        assert!(screen.local_error.is_some());
+
+        // Empty password rejected.
+        screen.username.set_value("  alice  ");
+        screen.password.set_value("");
+        assert!(screen.validate_and_build_submit(&snapshot).is_none());
+        assert!(screen.local_error.is_some());
+
+        // Valid login trims username and preserves password verbatim (including spaces).
+        screen.password.set_value("  p@ss  ");
+        assert_eq!(
+            screen.validate_and_build_submit(&snapshot),
+            Some(CoreCommand::Login {
+                server_url: "http://localhost:8080".to_string(),
+                username: "alice".to_string(),
+                password: "  p@ss  ".to_string(),
+            })
+        );
+        assert!(screen.local_error.is_none());
+
+        // Authenticating phase suppresses duplicate submit.
+        let busy_snap = AppStateSnapshot {
+            auth_phase: AuthPhase::Authenticating,
+            ..AppStateSnapshot::default()
+        };
+        assert!(screen.validate_and_build_submit(&busy_snap).is_none());
+    }
 }

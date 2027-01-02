@@ -1428,3 +1428,93 @@ async fn test_logout_cancels_in_flight_download_without_writing_cache_or_save_pa
         "Cancelled download must not write save_path after Logout"
     );
 }
+
+#[tokio::test]
+async fn test_clear_contents_keeps_cache_usable_until_logout_clear() {
+    let storage = Arc::new(DiskCountingStorage::new("f1-clear-contents"));
+    let cache = AttachmentCache::new(
+        Arc::clone(&storage) as Arc<dyn StateStorage>,
+        "https://chat.example.test",
+        Uuid::new_v4(),
+    );
+
+    let put_id_before = Uuid::new_v4();
+    let stream_id_before = Uuid::new_v4();
+    cache
+        .put(put_id_before, b"before-put")
+        .expect("initial put");
+    let temp_before = cache
+        .temp_download_path(stream_id_before)
+        .expect("temp path before");
+    std::fs::create_dir_all(temp_before.parent().expect("parent dir")).expect("mkdir");
+    std::fs::write(&temp_before, b"before-stream").expect("write temp before");
+    cache
+        .commit_streamed_file(stream_id_before, &temp_before)
+        .expect("initial commit_streamed_file");
+    assert!(cache.has_cached(put_id_before));
+    assert!(cache.has_cached(stream_id_before));
+
+    cache.clear_contents().expect("clear_contents");
+    assert!(!cache.has_cached(put_id_before));
+    assert!(!cache.has_cached(stream_id_before));
+    assert_eq!(cache.get(put_id_before).expect("get after clear"), None);
+    assert_eq!(
+        cache
+            .get(stream_id_before)
+            .expect("get streamed after clear"),
+        None
+    );
+
+    // Subsequent writes and reads in the same session must still succeed.
+    let put_id_after = Uuid::new_v4();
+    let stream_id_after = Uuid::new_v4();
+    cache
+        .put(put_id_after, b"after-put")
+        .expect("put after clear_contents");
+    let temp_after = cache
+        .temp_download_path(stream_id_after)
+        .expect("temp path after");
+    std::fs::create_dir_all(temp_after.parent().expect("parent dir")).expect("mkdir");
+    std::fs::write(&temp_after, b"after-stream").expect("write temp after");
+    cache
+        .commit_streamed_file(stream_id_after, &temp_after)
+        .expect("commit_streamed_file after clear_contents");
+    assert!(cache.has_cached(put_id_after));
+    assert!(cache.has_cached(stream_id_after));
+    assert_eq!(
+        cache.get(put_id_after).expect("get put after"),
+        Some(b"after-put".to_vec())
+    );
+    assert_eq!(
+        cache.get(stream_id_after).expect("get stream after"),
+        Some(b"after-stream".to_vec())
+    );
+
+    // Background variant also keeps cache usable.
+    cache
+        .clear_contents_background()
+        .await
+        .expect("clear_contents_background");
+    assert!(!cache.has_cached(put_id_after));
+    cache
+        .put(put_id_after, b"after-bg-clear")
+        .expect("put after clear_contents_background");
+    assert_eq!(
+        cache.get(put_id_after).expect("get after bg clear"),
+        Some(b"after-bg-clear".to_vec())
+    );
+
+    // Logout clear() permanently disables the cache instance, and clear_contents() does not undo it.
+    cache.clear().expect("logout clear");
+    assert!(
+        cache.put(Uuid::new_v4(), b"after-logout").is_err(),
+        "put must fail after logout clear()"
+    );
+    cache
+        .clear_contents()
+        .expect("clear_contents after logout must be no-op Ok");
+    assert!(
+        cache.put(Uuid::new_v4(), b"still-logged-out").is_err(),
+        "clear_contents must not reset cleared flag after logout clear()"
+    );
+}
