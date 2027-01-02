@@ -743,3 +743,72 @@ fn mobile_call_survival_shows_badge_and_screen_audio_toggle_while_normal_is_clea
         out.commands
     );
 }
+
+#[test]
+fn mobile_call_sheet_background_tap_does_not_dismiss_while_scrim_does() {
+    let (mut snap, _chat_id, _me_id, _peer_id) = make_call_snapshot(false, false, false);
+    snap.audio_outputs = vec![MediaDevice {
+        id: "speaker".to_owned(),
+        name: "Динамик".to_owned(),
+        is_default: true,
+    }];
+
+    let mut ui = MobileUi::new();
+    let _ = render_frame(&mut ui, &snap, &[], (824, 1830), 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Call);
+    let _ = render_frame(&mut ui, &snap, &[], (824, 1830), 2_000_000);
+
+    // 1. CallMore sheet: tap inside sheet background keeps it open; tap on scrim closes it.
+    let more_rect = ui.call().layout().dock_more_rect;
+    tap_rect(&mut ui, more_rect, 2.0, 10_000_000);
+    let _ = render_frame(&mut ui, &snap, &[], (824, 1830), 40_000_000);
+    assert!(ui.stack().has_interactive_overlay());
+    let sr = ui
+        .call()
+        .layout()
+        .sheet_rect
+        .expect("CallMore sheet_rect must be set");
+
+    let inside_bg = Rect::new(sr.x + 8.0, sr.y + 8.0, 4.0, 4.0);
+    tap_rect(&mut ui, inside_bg, 2.0, 600_000_000);
+    let _ = render_frame(&mut ui, &snap, &[], (824, 1830), 640_000_000);
+    assert!(
+        ui.stack().has_interactive_overlay(),
+        "tapping empty background inside CallMore sheet must not dismiss it"
+    );
+
+    let scrim_rect = Rect::new(20.0, (sr.y * 0.5).max(10.0), 4.0, 4.0);
+    tap_rect(&mut ui, scrim_rect, 2.0, 700_000_000);
+    let _ = render_frame(&mut ui, &snap, &[], (824, 1830), 740_000_000);
+    assert!(
+        !ui.stack().has_interactive_overlay(),
+        "tapping scrim outside CallMore sheet must dismiss it"
+    );
+
+    // 2. AudioOutputPicker sheet: tap inside sheet background keeps it open; tap on scrim closes it.
+    let audio_rect = ui.call().layout().audio_output_rect;
+    tap_rect(&mut ui, audio_rect, 2.0, 800_000_000);
+    let _ = render_frame(&mut ui, &snap, &[], (824, 1830), 840_000_000);
+    assert!(ui.stack().has_interactive_overlay());
+    let audio_sr = ui
+        .call()
+        .layout()
+        .sheet_rect
+        .expect("AudioOutputPicker sheet_rect must be set");
+
+    let audio_inside_bg = Rect::new(audio_sr.x + 8.0, audio_sr.y + 8.0, 4.0, 4.0);
+    tap_rect(&mut ui, audio_inside_bg, 2.0, 1_400_000_000);
+    let _ = render_frame(&mut ui, &snap, &[], (824, 1830), 1_440_000_000);
+    assert!(
+        ui.stack().has_interactive_overlay(),
+        "tapping empty background inside AudioOutputPicker sheet must not dismiss it"
+    );
+
+    let audio_scrim = Rect::new(20.0, (audio_sr.y * 0.5).max(10.0), 4.0, 4.0);
+    tap_rect(&mut ui, audio_scrim, 2.0, 1_500_000_000);
+    let _ = render_frame(&mut ui, &snap, &[], (824, 1830), 1_540_000_000);
+    assert!(
+        !ui.stack().has_interactive_overlay(),
+        "tapping scrim outside AudioOutputPicker sheet must dismiss it"
+    );
+}

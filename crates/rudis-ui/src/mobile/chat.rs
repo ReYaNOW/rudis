@@ -558,6 +558,8 @@ impl MobileChatScreen {
                 let trimmed = raw.trim();
                 let att_ids = std::mem::take(&mut self.pending_upload_ids);
                 if !trimmed.is_empty() || !att_ids.is_empty() {
+                    self.dismissed_pending_uploads
+                        .extend(att_ids.iter().copied());
                     out.commands.push(CoreCommand::SendMessage {
                         chat_id,
                         body: trimmed.to_owned(),

@@ -9,9 +9,10 @@ use crate::call_context_menu::{format_route_breakdown_line, format_self_rtt_line
 use crate::widgets::snap_rect;
 
 use super::{
-    CallSheetHitAction, CallTapOutcome, MobileCallScreen, NODE_CALL_SHEET_DYNAMIC_BASE,
-    NODE_CALL_SHEET_NET_AUTO, NODE_CALL_SHEET_NET_LOWBW, NODE_CALL_SHEET_NET_NORMAL,
-    NODE_CALL_SHEET_SCRIM, NODE_CALL_SHEET_SETTINGS, draw_centered_text, draw_left_text,
+    CallSheetHitAction, CallTapOutcome, MobileCallScreen, NODE_CALL_SHEET_BODY,
+    NODE_CALL_SHEET_DYNAMIC_BASE, NODE_CALL_SHEET_NET_AUTO, NODE_CALL_SHEET_NET_LOWBW,
+    NODE_CALL_SHEET_NET_NORMAL, NODE_CALL_SHEET_SCRIM, NODE_CALL_SHEET_SETTINGS,
+    draw_centered_text, draw_left_text,
 };
 use crate::mobile::gesture::GestureNodeId;
 use crate::mobile::stack::ScreenId;
@@ -41,6 +42,7 @@ impl MobileCallScreen {
         let mut out = CallTapOutcome::default();
         match action {
             CallSheetHitAction::ScrimTap => out.dismiss_sheet_scrim = true,
+            CallSheetHitAction::ConsumeSheetTap => {}
             CallSheetHitAction::OpenSettings => {
                 out.close_sheet = true;
                 out.push_screen = Some(ScreenId::Settings);
@@ -97,6 +99,11 @@ impl MobileCallScreen {
         self.layout.sheet_rect = Some(sr);
         list.rounded_rect(sr, [16.0, 16.0, 0.0, 0.0], palette::BG_PANEL);
         list.rounded_rect_border(sr, [16.0, 16.0, 0.0, 0.0], 1.0, palette::BORDER);
+        self.sheet_hits.push((
+            NODE_CALL_SHEET_BODY,
+            sr,
+            CallSheetHitAction::ConsumeSheetTap,
+        ));
 
         let handle = snap_rect(
             Rect::new(((vw - 36.0) * 0.5).round(), sy + 10.0, 36.0, 4.0),
@@ -351,6 +358,11 @@ impl MobileCallScreen {
         self.layout.sheet_rect = Some(sr);
         list.rounded_rect(sr, [16.0, 16.0, 0.0, 0.0], palette::BG_PANEL);
         list.rounded_rect_border(sr, [16.0, 16.0, 0.0, 0.0], 1.0, palette::BORDER);
+        self.sheet_hits.push((
+            NODE_CALL_SHEET_BODY,
+            sr,
+            CallSheetHitAction::ConsumeSheetTap,
+        ));
 
         let pad = 16.0;
         let iw = (vw - pad * 2.0).max(120.0);

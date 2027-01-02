@@ -83,3 +83,25 @@
 19. **Low-bw `spawn_upload_attachment_from_path_lowbw` читает весь файл в RAM перед чанкованной загрузкой** (`crates/rudis-core/src/runtime_lowbw.rs:930-946`)
     - **Поведение:** несмотря на чанкованную загрузку на сервер, файл сначала целиком загружается в память (`tokio::fs::read`), что при крупных файлах (до 1 GiB) грозит OOM на мобильных устройствах.
     - **Вопрос:** перевести `upload_attachment_resumable` на потоковое чтение чанков с диска (по `offset`) без загрузки всего файла в RAM?
+
+## Windows, macOS и Android (Волна 6 `evo-tests`)
+
+20. **Тумблер «Отключить аппаратный H.264 (MFT)» не действует на уже идущий screen share и не выставляет `LK_DISABLE_MF`** (`crates/rudis-rtc/src/bin/media_worker.rs:537-538`, `crates/rudis-rtc/src/screen_share_remote.rs:689-716`, `vendor/webrtc-sys/src/mf/mf_encoder_factory.cpp:367-390`)
+    - **Поведение:** переключение тумблера в настройках не перезапускает активный screen share и не пробрасывает `LK_DISABLE_MF` в процесс `media_worker`/MFT-фабрику энкодеров.
+    - **Вопрос:** должен ли тумблер сразу пересоздавать энкодер/перезапускать screen share с `LK_DISABLE_MF`, или явно предупреждать о применении со следующего запуска демки/звонка?
+
+21. **macOS `DisplayExcludingRudis` использует `excludingWindows` вместо `excludingApplications`** (`crates/rudis-rtc/src/screen_capture/macos.rs:85,958-968`)
+    - **Поведение:** при старте захвата дисплея исключается фиксированный список текущих окон Rudis (`excludingWindows`), поэтому новые окна и попапы Rudis, открытые после старта захвата, попадают в трансляцию.
+    - **Вопрос:** перейти на `excludingApplications` для процесса Rudis (исключая все будущие окна/попапы автоматически), или оставить снимок `excludingWindows`?
+
+22. **Android `POST_NOTIFICATIONS` при отказе на входе в сессию повторно запрашивается при первом звонке** (`android/app/src/main/java/dev/rudis/app/MainActivity.kt:175-178,700-706`)
+    - **Поведение:** флаг `CallPermissionGate.askedNotificationsOnce` хранится только в памяти и не сверяется с `SharedPreferences`, из-за чего после отказа при входе в сессию приложение снова показывает системный запрос при первом звонке.
+    - **Вопрос:** синхронизировать `askedNotificationsOnce` с `SharedPreferences` (не спрашивать повторно после отказа на входе), или повторный запрос при первом звонке желателен как контекстное напоминание?
+
+23. **Android: кнопка скрепки (`OpenAttach`) открывает только `OpenPhotoPicker`, а не общий выбор файлов** (`crates/rudis-ui/src/mobile/chat.rs:541-543`, `crates/rudis-android/src/ui_session.rs`, `android/app/src/main/java/dev/rudis/app/MainActivity.kt:753-778`)
+    - **Поведение:** `OpenFilePicker` и `open_file` уже реализованы в Kotlin, но `OpenAttach` в мобильном UI/сессии эмитит только `OpenPhotoPicker`, не давая прикрепить произвольный файл.
+    - **Вопрос:** показывать меню выбора («Фото/видео» / «Файл») по скрепке, или оставить по умолчанию `OpenPhotoPicker`?
+
+24. **Android: `selection_start`/`selection_end` из `Fields.kt` игнорируются при вставке эмодзи** (`crates/rudis-android/src/ui_session.rs:647-651`)
+    - **Поведение:** передаваемые из Android-поля ввода позиции курсора/выделения не применяются в `ui_session.rs`, поэтому вставка эмодзи из встроенного пикера всегда дописывает символ в конец строки.
+    - **Вопрос:** вставлять эмодзи в текущую позицию курсора/выделения (синхронизируя `selection_start`/`selection_end` обратно в `Fields.kt`), или текущее дописывание в конец временно допустимо?

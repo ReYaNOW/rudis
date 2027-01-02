@@ -1212,9 +1212,7 @@ impl ChatFeedState {
         });
         self.last_viewport_attachments = current_set;
 
-        if snapshot.effective_network_mode == EffectiveNetworkMode::Survival {
-            return;
-        }
+        let is_survival = snapshot.effective_network_mode == EffectiveNetworkMode::Survival;
 
         for att in candidates {
             let att_id = att.id;
@@ -1232,6 +1230,9 @@ impl ChatFeedState {
                 .unwrap_or(0);
             match snapshot.decoded_images.get(&att_id) {
                 None => {
+                    if is_survival {
+                        continue;
+                    }
                     if matches!(st, Some(AttachmentLoadState::Failed(_))) {
                         if self.acknowledged_failed_attachments.contains(&att_id) {
                             continue;
@@ -5362,5 +5363,166 @@ mod tests {
                 .iter()
                 .any(|(id, _, _)| *id == file_over_id)
         );
+    }
+
+    #[test]
+    fn chat_feed_survival_promotes_degraded_gif_after_chat_switch_a_b_a() {
+        let chat_a = Uuid::from_u128(0x31);
+        let chat_b = Uuid::from_u128(0x32);
+        let me_id = Uuid::from_u128(0x01);
+        let peer_id = Uuid::from_u128(0x02);
+        let degraded_gif_id = Uuid::from_u128(0xB1);
+        let unloaded_gif_id = Uuid::from_u128(0xB2);
+        let now = chrono::Utc::now();
+
+        let make_chat = |id: Uuid, title: &str| ChatSummaryView {
+            id,
+            kind: rudis_proto::ChatKind::Dm,
+            title: title.to_string(),
+            raw_title: None,
+            member_count: 2,
+            unread_count: 0,
+            last_msg_seq: 1,
+            last_read_seq: 1,
+            last_message_preview: None,
+            last_message_at: None,
+            muted_until: None,
+            peer_user_id: Some(peer_id),
+            peer_online: true,
+            active_call_id: None,
+            my_role: Some(ChatMemberRole::Member),
+        };
+
+        let mut snap = AppStateSnapshot {
+            me: Some(rudis_proto::UserDto {
+                id: me_id,
+                username: Some("me".to_string()),
+                display_name: "Сергей".to_string(),
+                kind: rudis_proto::UserKind::Registered,
+                is_admin: false,
+                disabled_at: None,
+                created_at: now,
+                last_seen_at: None,
+                avatar_hash: None,
+            }),
+            selected_chat_id: Some(chat_a),
+            effective_network_mode: EffectiveNetworkMode::Survival,
+            ..AppStateSnapshot::default()
+        };
+        snap.chats.push(make_chat(chat_a, "Чат A"));
+        snap.chats.push(make_chat(chat_b, "Чат B"));
+        snap.messages.push(rudis_proto::MessageDto {
+            id: Uuid::from_u128(0xC1),
+            chat_id: chat_a,
+            seq: 1,
+            sender_id: peer_id,
+            client_msg_id: Uuid::from_u128(0xC101),
+            reply_to_id: None,
+            body: String::new(),
+            attachments: vec![
+                AttachmentDto {
+                    id: degraded_gif_id,
+                    chat_id: chat_a,
+                    uploader_id: peer_id,
+                    kind: AttachmentKind::Image,
+                    mime_type: "image/gif".to_string(),
+                    original_filename: "degraded.gif".to_string(),
+                    size_bytes: 256_000,
+                    width: Some(320),
+                    height: Some(240),
+                    thumbhash: None,
+                    sha256: None,
+                    source_gif_key: None,
+                    created_at: now,
+                },
+                AttachmentDto {
+                    id: unloaded_gif_id,
+                    chat_id: chat_a,
+                    uploader_id: peer_id,
+                    kind: AttachmentKind::Image,
+                    mime_type: "image/gif".to_string(),
+                    original_filename: "unloaded.gif".to_string(),
+                    size_bytes: 512_000,
+                    width: Some(320),
+                    height: Some(240),
+                    thumbhash: None,
+                    sha256: None,
+                    source_gif_key: None,
+                    created_at: now,
+                },
+            ],
+            reactions: vec![],
+            created_at: now,
+            edited_at: None,
+            deleted_at: None,
+        });
+        snap.decoded_images.insert(
+            degraded_gif_id,
+            Arc::new(DecodedRgba {
+                w: 2,
+                h: 2,
+                has_alpha: false,
+                rgba: vec![255; 16],
+                frames: Vec::new(),
+            }),
+        );
+        snap.attachment_states.insert(
+            degraded_gif_id,
+            AttachmentLoadState::Ready { local_path: None },
+        );
+
+        let mut feed = ChatFeedState::new();
+        let vp = Viewport::new(2560, 1440, 1.333);
+        let area = Rect::new(260.0, 0.0, 1200.0, 900.0);
+        let mut ts = TextSystem::without_fallback();
+        let mut icons = IconRasterizer::new(vp.scale);
+        let mut avatars = crate::avatar_cache::AvatarTextureCache::new();
+
+        let render_once =
+            |feed: &mut ChatFeedState,
+             snap: &AppStateSnapshot,
+             ts: &mut TextSystem,
+             icons: &mut IconRasterizer,
+             avatars: &mut crate::avatar_cache::AvatarTextureCache| {
+                let mut list = DrawList::new();
+                list.begin(vp.width_px, vp.height_px, vp.scale, None);
+                ts.begin_frame(&mut list);
+                let mut ctx = RenderCtx {
+                    list: &mut list,
+                    ts,
+                    icons,
+                    avatars,
+                };
+                feed.render(&mut ctx, snap, area, vp);
+                feed.drain_pending_commands()
+            };
+
+        // Chat A: degraded GIF emits PromoteStatic, unloaded GIF is NOT auto-requested.
+        let cmds_a1 = render_once(&mut feed, &snap, &mut ts, &mut icons, &mut avatars);
+        assert!(cmds_a1.contains(&CoreCommand::RequestImagePreview {
+            attachment_id: degraded_gif_id,
+            user_initiated: false,
+        }));
+        assert!(!cmds_a1.iter().any(|c| matches!(
+            c,
+            CoreCommand::RequestImagePreview { attachment_id, .. } if *attachment_id == unloaded_gif_id
+        )));
+
+        // Switch to Chat B.
+        snap.selected_chat_id = Some(chat_b);
+        let cmds_b = render_once(&mut feed, &snap, &mut ts, &mut icons, &mut avatars);
+        assert!(cmds_b.is_empty());
+
+        // Return to Chat A with GIF still degraded -> PromoteStatic must trigger again.
+        snap.selected_chat_id = Some(chat_a);
+        let cmds_a2 = render_once(&mut feed, &snap, &mut ts, &mut icons, &mut avatars);
+        assert!(cmds_a2.contains(&CoreCommand::RequestImagePreview {
+            attachment_id: degraded_gif_id,
+            user_initiated: false,
+        }));
+        assert!(!cmds_a2.iter().any(|c| matches!(
+            c,
+            CoreCommand::RequestImagePreview { attachment_id, .. } if *attachment_id == unloaded_gif_id
+        )));
     }
 }

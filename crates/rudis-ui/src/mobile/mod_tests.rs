@@ -2159,3 +2159,58 @@ fn test_empty_background_tap_clears_ime_focus_on_auth_and_settings() {
     });
     assert_eq!(ui.ime().focused_field(), None);
 }
+
+#[test]
+fn test_replace_root_chat_switch_clears_draft_and_reply() {
+    let chat_a = Uuid::new_v4();
+    let chat_b = Uuid::new_v4();
+    let reply_a = Uuid::new_v4();
+    let reply_b = Uuid::new_v4();
+    let snap = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        ..AppStateSnapshot::default()
+    };
+
+    let mut ui = MobileUi::new();
+    let _ = render_test_frame(&mut ui, &snap, (824, 1830), 2.0, 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Chat(chat_a));
+    let _ = render_test_frame(&mut ui, &snap, (824, 1830), 2.0, 2_000_000);
+
+    ui.on_ime_text(ImeFieldId::ChatComposer, "черновик для чата A".to_owned());
+    ui.chat_mut().set_reply_to(Some(reply_a));
+    assert_eq!(ui.ime_text(ImeFieldId::ChatComposer), "черновик для чата A");
+    assert_eq!(ui.chat().reply_to_id(), Some(reply_a));
+
+    // Simulate notification deep-link: replace_root(Chats) + push_screen(Chat(B)).
+    ui.stack_mut().replace_root(ScreenId::Chats);
+    ui.stack_mut().push_screen(ScreenId::Chat(chat_b));
+    let out = render_test_frame(&mut ui, &snap, (824, 1830), 2.0, 3_000_000);
+
+    assert_eq!(ui.stack().current_screen(), ScreenId::Chat(chat_b));
+    assert_eq!(ui.ime_text(ImeFieldId::ChatComposer), "");
+    assert_eq!(ui.chat().reply_to_id(), None);
+    let composer_spec = out
+        .ime_fields
+        .iter()
+        .find(|f| f.id == ImeFieldId::ChatComposer)
+        .expect("Chat(B) must expose ChatComposer IME field");
+    assert!(
+        composer_spec.text.is_empty(),
+        "Chat(B) composer must not inherit draft from Chat(A), got {:?}",
+        composer_spec.text
+    );
+
+    // Pushing MediaViewer on top of Chat(B) must preserve Chat(B) draft and reply.
+    ui.on_ime_text(ImeFieldId::ChatComposer, "черновик B".to_owned());
+    ui.chat_mut().set_reply_to(Some(reply_b));
+    ui.stack_mut().push_screen(ScreenId::MediaViewer);
+    let _ = render_test_frame(&mut ui, &snap, (824, 1830), 2.0, 4_000_000);
+    assert_eq!(ui.ime_text(ImeFieldId::ChatComposer), "черновик B");
+    assert_eq!(ui.chat().reply_to_id(), Some(reply_b));
+
+    // Direct MobileUi::replace_root(Chats) clears chat state immediately.
+    ui.replace_root(ScreenId::Chats);
+    assert_eq!(ui.stack().current_screen(), ScreenId::Chats);
+    assert_eq!(ui.ime_text(ImeFieldId::ChatComposer), "");
+    assert_eq!(ui.chat().reply_to_id(), None);
+}

@@ -58,6 +58,7 @@ const NODE_CALL_FULLSCREEN_PAN: GestureNodeId = GestureNodeId(50_090);
 
 pub(super) const NODE_CALL_SHEET_SCRIM: GestureNodeId = GestureNodeId(51_000);
 pub(super) const NODE_CALL_SHEET_SETTINGS: GestureNodeId = GestureNodeId(51_001);
+pub(super) const NODE_CALL_SHEET_BODY: GestureNodeId = GestureNodeId(51_002);
 pub(super) const NODE_CALL_SHEET_NET_AUTO: GestureNodeId = GestureNodeId(51_010);
 pub(super) const NODE_CALL_SHEET_NET_NORMAL: GestureNodeId = GestureNodeId(51_011);
 pub(super) const NODE_CALL_SHEET_NET_LOWBW: GestureNodeId = GestureNodeId(51_012);
@@ -142,6 +143,7 @@ enum CallHitAction {
 #[derive(Clone, Debug)]
 pub(super) enum CallSheetHitAction {
     ScrimTap,
+    ConsumeSheetTap,
     OpenSettings,
     AdjustPeerVolume { user_id: Uuid, gain: f32 },
     AdjustScreenVolume { user_id: Uuid, gain: f32 },

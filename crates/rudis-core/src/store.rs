@@ -1009,6 +1009,7 @@ pub struct AppState {
     pub session_id: Option<Uuid>,
     pub directory_users: Vec<UserSummaryDto>,
     pub chats: HashMap<Uuid, ChatSummaryView>,
+    pub chats_loaded: bool,
     pub chat_order: Vec<Uuid>,
     pub chat_cursors: BTreeMap<Uuid, i64>,
     unread_snapshot_event_seq: HashMap<Uuid, i64>,
@@ -1114,6 +1115,7 @@ impl AppState {
             session_id: None,
             directory_users: Vec::new(),
             chats: HashMap::new(),
+            chats_loaded: false,
             chat_order: Vec::new(),
             chat_cursors: BTreeMap::new(),
             unread_snapshot_event_seq: HashMap::new(),
@@ -1249,6 +1251,7 @@ impl AppState {
         self.me = Some(auth.user);
         self.session_id = Some(session_id);
         self.auth_phase = AuthPhase::Authenticated;
+        self.chats_loaded = false;
         self.restoring_session = false;
         self.auth_error = None;
         self.diagnostic_report_status = DiagnosticReportStatus::Idle;
@@ -1312,6 +1315,7 @@ impl AppState {
         self.session_id = None;
         self.directory_users.clear();
         self.chats.clear();
+        self.chats_loaded = false;
         self.chat_order.clear();
         self.chat_cursors.clear();
         self.unread_snapshot_event_seq.clear();
@@ -1427,6 +1431,7 @@ impl AppState {
             self.chats.insert(chat_id, summary);
         }
         self.chat_order = order;
+        self.chats_loaded = true;
         self.bump_revision();
     }
 
@@ -2495,6 +2500,7 @@ impl AppState {
             me: self.me.clone(),
             directory_users: self.directory_users.clone(),
             chats,
+            chats_loaded: self.chats_loaded,
             selected_chat_id: self.selected_chat_id,
             chat_members: self.chat_members.clone(),
             messages,

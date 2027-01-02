@@ -122,6 +122,7 @@ struct FrameJson<'a> {
     orientation: &'static str,
     back_intercept: bool,
     authenticated: bool,
+    surface_lost: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     ime_fields: Option<Vec<ImeFieldJson<'a>>>,
     shell_effects: Vec<ShellEffectJson<'a>>,
@@ -178,6 +179,14 @@ enum ShellEffectJson<'a> {
     ExitApp,
 }
 
+struct FrameSerializeFlags {
+    exit_app: bool,
+    back_intercept: bool,
+    include_ime_fields: bool,
+    surface_lost: bool,
+}
+
+#[cfg(test)]
 pub(crate) fn serialize_frame_output(
     output: &MobileOutput,
     snapshot: Option<&AppStateSnapshot>,
@@ -187,11 +196,32 @@ pub(crate) fn serialize_frame_output(
     back_intercept: bool,
     include_ime_fields: bool,
 ) -> Vec<u8> {
+    serialize_frame_output_inner(
+        output,
+        snapshot,
+        active_chat_id,
+        storage,
+        FrameSerializeFlags {
+            exit_app,
+            back_intercept,
+            include_ime_fields,
+            surface_lost: false,
+        },
+    )
+}
+
+fn serialize_frame_output_inner(
+    output: &MobileOutput,
+    snapshot: Option<&AppStateSnapshot>,
+    active_chat_id: Option<Uuid>,
+    storage: Option<&AndroidStateStorage>,
+    flags: FrameSerializeFlags,
+) -> Vec<u8> {
     let orientation = match output.orientation {
         MobileOrientation::Portrait => "portrait",
         MobileOrientation::LandscapeAllowed => "landscape_allowed",
     };
-    let ime_fields = if include_ime_fields {
+    let ime_fields = if flags.include_ime_fields {
         Some(
             output
                 .ime_fields
@@ -212,15 +242,16 @@ pub(crate) fn serialize_frame_output(
         .iter()
         .map(|effect| shell_effect_to_json(effect, picker_chat_id, max_attachment_bytes, storage))
         .collect::<Vec<_>>();
-    if exit_app {
+    if flags.exit_app {
         shell_effects.push(ShellEffectJson::ExitApp);
     }
     let authenticated = snapshot.is_some_and(|s| s.auth_phase == AuthPhase::Authenticated);
     let payload = FrameJson {
         next_frame_ms: output.next_frame_ms,
         orientation,
-        back_intercept,
+        back_intercept: flags.back_intercept,
         authenticated,
+        surface_lost: flags.surface_lost,
         ime_fields,
         shell_effects,
     };
@@ -389,6 +420,7 @@ pub struct UiSession<E: Executor = GlExecutor> {
     pending_exit_app: bool,
     pending_notification_target: Option<PendingNotificationTarget>,
     was_authenticated: bool,
+    surface_lost: bool,
     last_sent_ime_fields: Option<Vec<ImeFieldSpec>>,
 }
 
@@ -445,6 +477,7 @@ impl<E: Executor> UiSession<E> {
             pending_exit_app: false,
             pending_notification_target: None,
             was_authenticated: false,
+            surface_lost: false,
             last_sent_ime_fields: None,
         }
     }
@@ -494,6 +527,7 @@ impl<E: Executor> UiSession<E> {
             }
             self.viewport_px = (0, 0);
             self.pending_exit_app = false;
+            self.surface_lost = false;
             self.last_sent_ime_fields = None;
         }
         self.activity_gen = activity_gen;
@@ -512,6 +546,7 @@ impl<E: Executor> UiSession<E> {
         self.activity_gen = 0;
         self.pending_exit_app = false;
         self.pending_notification_target = None;
+        self.surface_lost = false;
         self.last_sent_ime_fields = None;
         true
     }
@@ -525,6 +560,7 @@ impl<E: Executor> UiSession<E> {
                 .on_gpu_lost(&mut self.text, &mut self.avatars, &mut self.videos);
             self.executor = None;
         }
+        self.surface_lost = false;
         self.last_sent_ime_fields = None;
         self.executor = Some(executor);
         true
@@ -562,6 +598,7 @@ impl<E: Executor> UiSession<E> {
             return false;
         }
         self.release_gpu_surface();
+        self.surface_lost = false;
         true
     }
 
@@ -790,19 +827,24 @@ impl<E: Executor> UiSession<E> {
         }
         match target {
             PendingNotificationTarget::Chat(target_chat_id) => {
-                self.dismiss_overlays_and_picker();
-                if self.mobile_ui.stack().current_screen() == ScreenId::MediaViewer {
-                    let _ = self.mobile_ui.on_back();
+                if !snapshot.chats_loaded {
+                    return;
                 }
-                if self.mobile_ui.stack().current_screen() != ScreenId::Chat(target_chat_id) {
-                    self.mobile_ui.stack_mut().replace_root(ScreenId::Chats);
-                    self.mobile_ui
-                        .stack_mut()
-                        .push_screen(ScreenId::Chat(target_chat_id));
+                if snapshot.chats.iter().any(|chat| chat.id == target_chat_id) {
+                    self.dismiss_overlays_and_picker();
+                    if self.mobile_ui.stack().current_screen() == ScreenId::MediaViewer {
+                        let _ = self.mobile_ui.on_back();
+                    }
+                    if self.mobile_ui.stack().current_screen() != ScreenId::Chat(target_chat_id) {
+                        self.mobile_ui.replace_root(ScreenId::Chats);
+                        self.mobile_ui
+                            .stack_mut()
+                            .push_screen(ScreenId::Chat(target_chat_id));
+                    }
+                    send_cmd(CoreCommand::SelectChat {
+                        chat_id: Some(target_chat_id),
+                    });
                 }
-                send_cmd(CoreCommand::SelectChat {
-                    chat_id: Some(target_chat_id),
-                });
                 self.pending_notification_target = None;
             }
             PendingNotificationTarget::Call => {
@@ -812,7 +854,7 @@ impl<E: Executor> UiSession<E> {
                         let _ = self.mobile_ui.on_back();
                     }
                     if self.mobile_ui.stack().current_screen() == ScreenId::Auth {
-                        self.mobile_ui.stack_mut().replace_root(ScreenId::Chats);
+                        self.mobile_ui.replace_root(ScreenId::Chats);
                     }
                     if self.mobile_ui.stack().current_screen() != ScreenId::Call {
                         self.mobile_ui.stack_mut().push_screen(ScreenId::Call);
@@ -882,10 +924,12 @@ impl<E: Executor> UiSession<E> {
                         "present: EGL context lost; resetting GPU caches and releasing surface"
                     );
                     self.release_gpu_surface();
+                    self.surface_lost = true;
                 }
                 PresentOutcome::SurfaceLost => {
                     tracing::warn!("present: EGL surface lost; releasing surface until recreated");
                     self.release_gpu_surface();
+                    self.surface_lost = true;
                 }
                 PresentOutcome::OtherError(code) => {
                     tracing::warn!("present: eglSwapBuffers error 0x{code:x}");
@@ -906,6 +950,8 @@ impl<E: Executor> UiSession<E> {
         let is_authenticated = snapshot.auth_phase == AuthPhase::Authenticated;
         if self.was_authenticated && !is_authenticated {
             self.mobile_ui.on_logout(&mut self.avatars);
+            self.pending_notification_target = None;
+        } else if snapshot.auth_phase == AuthPhase::LoggedOut && !snapshot.restoring_session {
             self.pending_notification_target = None;
         }
         self.was_authenticated = is_authenticated;
@@ -938,19 +984,22 @@ impl<E: Executor> UiSession<E> {
         if include_ime_fields {
             self.last_sent_ime_fields = Some(output.ime_fields.clone());
         }
-        serialize_frame_output(
+        serialize_frame_output_inner(
             &output,
             Some(snapshot),
             active_chat_id,
             storage,
-            exit_app,
-            self.mobile_ui.back_intercept(),
-            include_ime_fields,
+            FrameSerializeFlags {
+                exit_app,
+                back_intercept: self.mobile_ui.back_intercept(),
+                include_ime_fields,
+                surface_lost: self.surface_lost,
+            },
         )
     }
 
     /// Renders one frame for `activity_gen`, executes GPU commands, presents, dispatches core commands,
-    /// and returns UTF-8 JSON `{ next_frame_ms, orientation, back_intercept, ime_fields?, shell_effects }`.
+    /// and returns UTF-8 JSON `{ next_frame_ms, orientation, back_intercept, surface_lost, ime_fields?, shell_effects }`.
     pub fn render_frame(
         &mut self,
         activity_gen: u64,
@@ -962,14 +1011,17 @@ impl<E: Executor> UiSession<E> {
         }
         if self.viewport_px.0 == 0 || self.viewport_px.1 == 0 {
             let exit_app = std::mem::take(&mut self.pending_exit_app);
-            return Some(serialize_frame_output(
+            return Some(serialize_frame_output_inner(
                 &MobileOutput::default(),
                 None,
                 None,
                 Some(host.storage().as_ref()),
-                exit_app,
-                self.mobile_ui.back_intercept(),
-                false,
+                FrameSerializeFlags {
+                    exit_app,
+                    back_intercept: self.mobile_ui.back_intercept(),
+                    include_ime_fields: false,
+                    surface_lost: self.surface_lost,
+                },
             ));
         }
 

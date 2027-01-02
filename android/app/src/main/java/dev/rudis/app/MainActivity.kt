@@ -55,6 +55,36 @@ internal class OrientationController(
     }
 }
 
+internal class SurfaceRecoveryController(
+    private val maxAttempts: Int = MAX_ATTEMPTS,
+    private val baseDelayMs: Long = BASE_DELAY_MS,
+    private val maxDelayMs: Long = MAX_DELAY_MS,
+) {
+    companion object {
+        const val MAX_ATTEMPTS = 5
+        const val BASE_DELAY_MS = 100L
+        const val MAX_DELAY_MS = 1600L
+    }
+
+    private var attempts: Int = 0
+
+    fun nextDelayMs(): Long? {
+        if (attempts >= maxAttempts) return null
+        val attempt = attempts++
+        return if (attempt == 0) {
+            0L
+        } else {
+            (baseDelayMs shl (attempt - 1).coerceAtMost(10)).coerceAtMost(maxDelayMs)
+        }
+    }
+
+    fun reset() {
+        attempts = 0
+    }
+
+    fun attemptsCount(): Int = attempts
+}
+
 internal data class CallJoinRequest(
     val chatId: String,
     val withVideo: Boolean,
@@ -77,6 +107,8 @@ internal sealed class CallJoinDecision {
     data class Blocked(
         val toastMessage: String,
     ) : CallJoinDecision()
+
+    data object Pending : CallJoinDecision()
 }
 
 internal sealed class CameraEnableDecision {
@@ -90,6 +122,8 @@ internal sealed class CameraEnableDecision {
     data class Denied(
         val toastMessage: String?,
     ) : CameraEnableDecision()
+
+    data object Pending : CameraEnableDecision()
 }
 
 private fun escapeJsonString(value: String): String {
@@ -167,7 +201,12 @@ internal class CallPermissionGate(
     private var pendingCallJoin: CallJoinRequest? = null
     private var pendingCameraEnable: Boolean = false
 
+    fun hasPendingRequest(): Boolean = pendingCallJoin != null || pendingCameraEnable
+
     fun onCallJoinRequested(request: CallJoinRequest): CallJoinDecision {
+        if (pendingCallJoin != null) {
+            return CallJoinDecision.Pending
+        }
         val toAsk = ArrayList<String>()
         if (!hasPermission(PERM_RECORD_AUDIO)) {
             toAsk.add(PERM_RECORD_AUDIO)
@@ -197,6 +236,9 @@ internal class CallPermissionGate(
     fun onCallJoinPermissionResult(grantMap: Map<String, Boolean>): CallJoinDecision? {
         val request = pendingCallJoin ?: return null
         pendingCallJoin = null
+        if (grantMap.isEmpty()) {
+            return null
+        }
 
         val micGranted = grantMap[PERM_RECORD_AUDIO] ?: hasPermission(PERM_RECORD_AUDIO)
         if (!micGranted) {
@@ -224,11 +266,18 @@ internal class CallPermissionGate(
         if (!isActivityVisible) {
             return CameraEnableDecision.Denied(toastMessage = null)
         }
+        if (pendingCameraEnable) {
+            return CameraEnableDecision.Pending
+        }
         if (hasPermission(PERM_CAMERA)) {
             return CameraEnableDecision.ReadyToUpgradeFgs
         }
         pendingCameraEnable = true
         return CameraEnableDecision.RequestPermission(REQ_CAMERA_ENABLE, listOf(PERM_CAMERA))
+    }
+
+    fun onCameraPermissionCancelled() {
+        pendingCameraEnable = false
     }
 
     fun onCameraPermissionResult(granted: Boolean, isActivityVisible: Boolean): CameraEnableDecision? {
@@ -291,6 +340,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
     private var started: Boolean = false
     private var surfaceReady: Boolean = false
     private var framePosted: Boolean = false
+    private val surfaceRecovery = SurfaceRecoveryController()
 
     private var barsTop: Int = 0
     private var barsBottom: Int = 0
@@ -313,6 +363,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
         if (started && surfaceReady && activityGen > 0L) {
             requestFrameOnMain()
         }
+    }
+
+    private val surfaceRecoveryRunnable = Runnable {
+        attemptSurfaceRecovery()
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -465,6 +519,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
     override fun onStop() {
         started = false
         mainHandler.removeCallbacks(delayedFrameRunnable)
+        mainHandler.removeCallbacks(surfaceRecoveryRunnable)
         choreographer.removeFrameCallback(this)
         framePosted = false
 
@@ -484,6 +539,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(delayedFrameRunnable)
+        mainHandler.removeCallbacks(surfaceRecoveryRunnable)
         choreographer.removeFrameCallback(this)
         framePosted = false
         fields.hideAll()
@@ -553,6 +609,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
                 handleCallJoinDecision(decision)
             }
             CallPermissionGate.REQ_CAMERA_ENABLE -> {
+                if (permissions.isEmpty() && grantResults.isEmpty()) {
+                    permissionGate.onCameraPermissionCancelled()
+                    return
+                }
                 val granted = grantResults.isNotEmpty() &&
                     grantResults[0] == PackageManager.PERMISSION_GRANTED
                 val decision = permissionGate.onCameraPermissionResult(granted, isActivityVisible())
@@ -586,6 +646,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
 
     override fun surfaceCreated(holder: SurfaceHolder) {
         if (activityGen <= 0L) return
+        mainHandler.removeCallbacks(surfaceRecoveryRunnable)
+        surfaceRecovery.reset()
         surfaceReady = NativeBridge.nativeSurfaceCreated(activityGen, holder.surface)
         if (surfaceReady) {
             requestFrameOnMain()
@@ -613,11 +675,50 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         surfaceReady = false
         mainHandler.removeCallbacks(delayedFrameRunnable)
+        mainHandler.removeCallbacks(surfaceRecoveryRunnable)
+        surfaceRecovery.reset()
         choreographer.removeFrameCallback(this)
         framePosted = false
         if (activityGen > 0L) {
             NativeBridge.nativeSurfaceDestroyed(activityGen)
         }
+    }
+
+    private fun scheduleSurfaceRecovery() {
+        if (!started || activityGen <= 0L || surfaceReady) return
+        val surface = surfaceView.holder.surface
+        if (surface == null || !surface.isValid) return
+        val delayMs = surfaceRecovery.nextDelayMs()
+        if (delayMs == null) {
+            Log.e(TAG, "EGL surface recovery exhausted after ${surfaceRecovery.attemptsCount()} attempts")
+            return
+        }
+        mainHandler.removeCallbacks(surfaceRecoveryRunnable)
+        if (delayMs == 0L) {
+            mainHandler.post(surfaceRecoveryRunnable)
+        } else {
+            mainHandler.postDelayed(surfaceRecoveryRunnable, delayMs)
+        }
+    }
+
+    private fun attemptSurfaceRecovery() {
+        if (!started || activityGen <= 0L || surfaceReady) return
+        val holder = surfaceView.holder
+        val surface = holder.surface
+        if (surface == null || !surface.isValid) return
+        if (!NativeBridge.nativeSurfaceCreated(activityGen, surface)) {
+            Log.e(TAG, "EGL recovery: nativeSurfaceCreated failed (attempt ${surfaceRecovery.attemptsCount()})")
+            scheduleSurfaceRecovery()
+            return
+        }
+        surfaceReady = true
+        val frame = holder.surfaceFrame
+        val width = if (surfaceView.width > 0) surfaceView.width else frame.width()
+        val height = if (surfaceView.height > 0) surfaceView.height else frame.height()
+        if (width > 0 && height > 0) {
+            NativeBridge.nativeSurfaceChanged(activityGen, width, height, density)
+        }
+        requestFrameOnMain()
     }
 
     // ---- Choreographer.FrameCallback ----
@@ -647,6 +748,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
             Log.w(TAG, "Failed to parse nativeFrame JSON: $e")
             return
         }
+
+        if (json.optBoolean("surface_lost", false)) {
+            surfaceReady = false
+            mainHandler.removeCallbacks(delayedFrameRunnable)
+            scheduleSurfaceRecovery()
+            return
+        }
+        surfaceRecovery.reset()
 
         // O2 orientation switch (deduplicated).
         val orientation = json.optString("orientation", "portrait")
@@ -774,6 +883,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
             is CallJoinDecision.Blocked -> {
                 showToast(decision.toastMessage)
             }
+            CallJoinDecision.Pending -> Unit
             is CallJoinDecision.Proceed -> {
                 if (decision.toastMessage != null) {
                     showToast(decision.toastMessage)
@@ -798,6 +908,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
                 }
                 sendSetCameraEnabled(false)
             }
+            CameraEnableDecision.Pending -> Unit
             CameraEnableDecision.ReadyToUpgradeFgs -> {
                 if (!isActivityVisible()) {
                     sendSetCameraEnabled(false)
@@ -1079,7 +1190,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
     }
 
     private fun maybeRequestNotificationsPermissionOnce() {
-        if (notificationsPromptChecked || !isActivityVisible()) return
+        if (notificationsPromptChecked || !isActivityVisible() || permissionGate.hasPendingRequest()) {
+            return
+        }
         notificationsPromptChecked = true
         if (Build.VERSION.SDK_INT < 33) return
         if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) {

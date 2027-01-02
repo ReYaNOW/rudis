@@ -1362,6 +1362,12 @@ impl MediaEngine for AndroidMediaEngine {
             }
             return Err(err);
         }
+        if !enabled {
+            self.video_slots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&VideoSlot::LocalPreview);
+        }
         Ok(())
     }
 
@@ -1428,3 +1434,77 @@ pub(crate) mod media_lowbw;
 #[cfg(test)]
 #[path = "media_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod camera_disable_tests {
+    use super::*;
+
+    struct NoopCameraBridge;
+    impl CallMediaBridge for NoopCameraBridge {
+        fn join_room(&self, _: JoinRoomCommand) -> Result<(), MediaEngineError> {
+            Ok(())
+        }
+        fn refresh_token(
+            &self,
+            _: u64,
+            _: &str,
+            _: &str,
+            _: RoomConnectionState,
+        ) -> Result<(), MediaEngineError> {
+            Ok(())
+        }
+        fn leave_room(&self, _: u64) -> Result<(), MediaEngineError> {
+            Ok(())
+        }
+        fn set_camera_enabled(&self, _: u64, _: bool, _: &str) -> Result<(), MediaEngineError> {
+            Ok(())
+        }
+        fn switch_camera(&self, _: u64, _: &str) -> Result<(), MediaEngineError> {
+            Ok(())
+        }
+        fn set_audio_output(&self, _: Option<&str>) -> Result<(), MediaEngineError> {
+            Ok(())
+        }
+        fn set_playout_volumes(&self, _: u64, _: &PlayoutVolumes) -> Result<(), MediaEngineError> {
+            Ok(())
+        }
+        fn list_audio_outputs(&self) -> Result<Vec<MediaDevice>, MediaEngineError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn set_camera_enabled_false_clears_local_preview_slot() {
+        let engine = AndroidMediaEngine::new(
+            Arc::new(NoopCameraBridge),
+            Arc::new(rudis_core::CountingUiWaker::new()),
+            Arc::new(AudioPipelineState::new()),
+        );
+        let sid = 1;
+        engine.call_session_id.store(sid, Ordering::Release);
+        engine.state.lock().expect("state").camera_enabled = true;
+
+        let rgba = vec![0u8; 4 * 4 * 4];
+        let meta = VideoFrameMeta {
+            slot: VideoSlot::LocalPreview,
+            width: 4,
+            height: 4,
+            rotation_deg: 0,
+            mirror: true,
+        };
+        assert!(engine.on_video_frame_rgba(sid, meta, &rgba).expect("frame"));
+
+        engine.set_camera_enabled(false, None).expect("disable");
+        assert!(!engine.state.lock().expect("state").camera_enabled);
+
+        struct CountingSink(usize);
+        impl FrameSink for CountingSink {
+            fn on_frame(&mut self, _: &UiVideoFrame) {
+                self.0 += 1;
+            }
+        }
+        let mut sink = CountingSink(0);
+        engine.poll_video_frames(&mut sink);
+        assert_eq!(sink.0, 0);
+    }
+}

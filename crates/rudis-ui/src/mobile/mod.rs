@@ -177,6 +177,7 @@ pub struct MobileUi {
     last_frame_time_nanos: u64,
     fullscreen_live: bool,
     had_active_call: bool,
+    active_chat_id: Option<Uuid>,
     native_ime_overlay: bool,
     pending_commands: Vec<CoreCommand>,
     pending_shell_effects: Vec<ShellEffect>,
@@ -217,6 +218,7 @@ impl MobileUi {
             last_frame_time_nanos: 0,
             fullscreen_live: false,
             had_active_call: false,
+            active_chat_id: None,
             native_ime_overlay: false,
             pending_commands: Vec::new(),
             pending_shell_effects: Vec::new(),
@@ -234,6 +236,14 @@ impl MobileUi {
 
     pub fn stack_mut(&mut self) -> &mut ScreenStack {
         &mut self.stack
+    }
+
+    /// Replaces the root screen on the stack and cleans up active chat state
+    /// if leaving a `Chat` screen.
+    pub fn replace_root(&mut self, root: ScreenId) {
+        self.sync_chat_lifecycle();
+        self.stack.replace_root(root);
+        self.sync_chat_lifecycle();
     }
 
     #[must_use]
@@ -566,6 +576,7 @@ impl MobileUi {
 
         self.sync_auth_root(ctx.snapshot.auth_phase, ctx.avatars);
         self.sync_call_lifecycle(ctx.snapshot.active_call.is_some());
+        self.sync_chat_lifecycle();
         if ctx
             .snapshot
             .me
@@ -668,6 +679,7 @@ impl MobileUi {
                     self.picker.reset();
                     self.media_viewer.reset();
                     self.had_active_call = false;
+                    self.active_chat_id = None;
                 }
             }
             AuthPhase::Authenticated => {
@@ -694,6 +706,19 @@ impl MobileUi {
             }
         }
         self.had_active_call = has_active_call;
+    }
+
+    fn sync_chat_lifecycle(&mut self) {
+        let top_chat_id = self.stack.screens().iter().rev().find_map(|s| match s {
+            ScreenId::Chat(id) => Some(*id),
+            _ => None,
+        });
+        if self.active_chat_id != top_chat_id {
+            if self.active_chat_id.is_some() {
+                self.cleanup_chat_exit();
+            }
+            self.active_chat_id = top_chat_id;
+        }
     }
 
     fn is_call_sheet_open(&self) -> bool {
@@ -740,6 +765,7 @@ impl MobileUi {
         self.ime_texts.remove(&ImeFieldId::ChatComposer);
         self.ime_texts.remove(&ImeFieldId::SheetChatSearch);
         self.ime.set_focused_field(None);
+        self.active_chat_id = None;
     }
 
     fn clear_settings_upgrade_ime(&mut self) {

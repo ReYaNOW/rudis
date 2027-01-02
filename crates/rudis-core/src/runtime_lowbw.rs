@@ -54,6 +54,10 @@ pub const IMAGE_PREVIEW_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(15),
 ];
 
+/// Status banner shown while the survival arbiter temporarily pauses the local camera.
+const CAMERA_PAUSED_LOW_BW_BANNER: &str =
+    "Camera paused to preserve voice quality on low bandwidth";
+
 /// Error detail produced by an image preview fetch/decode task.
 pub(super) struct ImagePreviewError {
     pub message: String,
@@ -289,25 +293,62 @@ impl CoreWorker {
             return;
         }
         let cam = self.state.settings.selected_camera.clone();
-        self.survival_arbiter
-            .apply_actions(actions, self.media.as_ref(), cam);
         for action in actions {
             match action {
                 ArbiterAction::PauseLocalCamera => {
+                    if let Err(err) = self.media.set_camera_enabled(false, cam.clone()) {
+                        tracing::warn!("survival arbiter failed to pause local camera: {err}");
+                    }
                     if let Some(active) = self.state.active_call.as_mut() {
                         active.camera_on = false;
+                        let call_id = active.call_id;
+                        if let Some(http) = self.http.clone() {
+                            let req = UpdateCallStateRequest {
+                                muted: None,
+                                deafened: None,
+                                camera_on: Some(false),
+                            };
+                            self.call_fsm.enqueue_call_state_update(&http, call_id, req);
+                        }
                     }
-                    self.state.set_status_banner(Some(
-                        "Camera paused to preserve voice quality on low bandwidth".to_string(),
-                    ));
+                    self.state
+                        .set_status_banner(Some(CAMERA_PAUSED_LOW_BW_BANNER.to_string()));
                 }
                 ArbiterAction::ResumeLocalCamera => {
-                    if let Some(active) = self.state.active_call.as_mut() {
-                        active.camera_on = true;
+                    match self.media.set_camera_enabled(true, cam.clone()) {
+                        Ok(()) => {
+                            if let Some(active) = self.state.active_call.as_mut() {
+                                active.camera_on = true;
+                                let call_id = active.call_id;
+                                if let Some(http) = self.http.clone() {
+                                    let req = UpdateCallStateRequest {
+                                        muted: None,
+                                        deafened: None,
+                                        camera_on: Some(true),
+                                    };
+                                    self.call_fsm.enqueue_call_state_update(&http, call_id, req);
+                                }
+                            }
+                            if self.state.status_banner.as_deref()
+                                == Some(CAMERA_PAUSED_LOW_BW_BANNER)
+                            {
+                                self.state.set_status_banner(None);
+                            } else {
+                                self.state.bump_revision();
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!("survival arbiter failed to resume local camera: {err}");
+                        }
                     }
-                    self.state.bump_revision();
                 }
-                _ => {}
+                other => {
+                    self.survival_arbiter.apply_actions(
+                        std::slice::from_ref(other),
+                        self.media.as_ref(),
+                        cam.clone(),
+                    );
+                }
             }
         }
     }
@@ -1048,11 +1089,14 @@ impl CoreWorker {
             if entry.chat_generation != self.chat_generation {
                 continue;
             }
+            let cache_only = self.effective_network_mode == EffectiveNetworkMode::Survival
+                && !entry.user_initiated;
             self.spawn_request_image_preview_inner(
                 http.clone(),
                 att_id,
                 entry.user_initiated,
                 true,
+                cache_only,
             );
         }
     }
@@ -1063,14 +1107,27 @@ impl CoreWorker {
         attachment_id: Uuid,
         user_initiated: bool,
     ) {
-        if self.effective_network_mode == EffectiveNetworkMode::Survival && !user_initiated {
+        let is_degraded_promotion = self.state.has_decoded_image(attachment_id)
+            && !self.state.has_full_decoded_image(attachment_id);
+        if self.effective_network_mode == EffectiveNetworkMode::Survival
+            && !user_initiated
+            && !is_degraded_promotion
+        {
             return;
         }
         if user_initiated {
             self.image_preview_attempts.remove(&attachment_id);
             self.image_preview_retries.remove(&attachment_id);
         }
-        self.spawn_request_image_preview_inner(http, attachment_id, user_initiated, false);
+        let cache_only =
+            self.effective_network_mode == EffectiveNetworkMode::Survival && !user_initiated;
+        self.spawn_request_image_preview_inner(
+            http,
+            attachment_id,
+            user_initiated,
+            false,
+            cache_only,
+        );
     }
 
     fn spawn_request_image_preview_inner(
@@ -1079,6 +1136,7 @@ impl CoreWorker {
         attachment_id: Uuid,
         user_initiated: bool,
         is_retry: bool,
+        cache_only: bool,
     ) {
         if self.state.has_full_decoded_image(attachment_id) {
             let _ = self.state.get_decoded_image(attachment_id);
@@ -1151,6 +1209,16 @@ impl CoreWorker {
             let mut cache_total_bytes = None;
             let (fetched, from_cache) = if let Some(hit) = cached {
                 (Ok(hit), true)
+            } else if cache_only {
+                let _ = tx.send(ImagePreviewOutcome {
+                    session_epoch,
+                    chat_generation,
+                    attachment_id,
+                    user_initiated,
+                    phase: ImagePreviewPhase::Cancelled,
+                    cache_total_bytes,
+                });
+                return;
             } else if let Some(cache) = attachment_cache.as_ref() {
                 match ensure_preview_cached_cancellable(
                     &http,
@@ -1282,7 +1350,7 @@ impl CoreWorker {
                                     }
                                 }
                             }
-                            Err(_) if from_cache => {
+                            Err(_) if from_cache && !cache_only => {
                                 decode_after_cache_heal(
                                     CacheHealContext {
                                         http: &http,
@@ -1314,7 +1382,7 @@ impl CoreWorker {
                             .await
                         {
                             Ok(decoded) => Ok((decoded, stored)),
-                            Err(_) if from_cache => {
+                            Err(_) if from_cache && !cache_only => {
                                 decode_after_cache_heal(
                                     CacheHealContext {
                                         http: &http,
@@ -1560,5 +1628,509 @@ async fn decode_after_cache_heal(
             *cache_total_bytes = cache.total_bytes_background().await.ok();
             Err(retry_err)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use axum::http::StatusCode;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use chrono::Utc;
+    use rudis_media::DecodedRgba;
+    use rudis_proto::{CallKind, CallStatus, EffectiveNetworkMode, UpdateCallStateRequest};
+    use tokio::net::TcpListener;
+    use tokio::sync::{broadcast, mpsc, watch};
+    use uuid::Uuid;
+
+    use super::{CAMERA_PAUSED_LOW_BW_BANNER, ImagePreviewOutcome, ImagePreviewPhase};
+    use crate::http_client::{HttpClient, SessionTokens};
+    use crate::runtime::{CoreRuntimeConfig, CoreWorker, SharedRenderTelemetry, WorkerDeps};
+    use crate::store::{AppState, AttachmentCache};
+    use crate::survival_arbiter::ArbiterAction;
+    use crate::telemetry::DEFAULT_TELEMETRY_RETRY_BASE_DELAY;
+    use crate::traits::{
+        BoxFuture, CountingUiWaker, DeviceId, FrameSink, InMemorySecretStore, InMemoryStorage,
+        JoinParams, MediaDevice, MediaEngine, MediaEngineError, MediaEvent, MockMediaEngine,
+        NoopNotificationSink, VoiceMode,
+    };
+    use crate::ui_contract::{ActiveCallState, AttachmentLoadState};
+
+    struct ToggleFailCameraMedia {
+        inner: MockMediaEngine,
+        fail_enable: AtomicBool,
+        camera_calls: Mutex<Vec<bool>>,
+    }
+
+    impl ToggleFailCameraMedia {
+        fn new() -> Self {
+            Self {
+                inner: MockMediaEngine::new(),
+                fail_enable: AtomicBool::new(false),
+                camera_calls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl MediaEngine for ToggleFailCameraMedia {
+        fn list_audio_inputs(&self) -> Result<Vec<MediaDevice>, MediaEngineError> {
+            self.inner.list_audio_inputs()
+        }
+
+        fn list_audio_outputs(&self) -> Result<Vec<MediaDevice>, MediaEngineError> {
+            self.inner.list_audio_outputs()
+        }
+
+        fn list_cameras(&self) -> Result<Vec<MediaDevice>, MediaEngineError> {
+            self.inner.list_cameras()
+        }
+
+        fn set_audio_input(&self, device_id: Option<DeviceId>) -> Result<(), MediaEngineError> {
+            self.inner.set_audio_input(device_id)
+        }
+
+        fn set_audio_output(&self, device_id: Option<DeviceId>) -> Result<(), MediaEngineError> {
+            self.inner.set_audio_output(device_id)
+        }
+
+        fn start_mic_test(&self, device_id: Option<DeviceId>) -> Result<(), MediaEngineError> {
+            self.inner.start_mic_test(device_id)
+        }
+
+        fn stop_mic_test(&self) -> Result<(), MediaEngineError> {
+            self.inner.stop_mic_test()
+        }
+
+        fn start_camera_preview(
+            &self,
+            device_id: Option<DeviceId>,
+        ) -> Result<(), MediaEngineError> {
+            self.inner.start_camera_preview(device_id)
+        }
+
+        fn stop_camera_preview(&self) -> Result<(), MediaEngineError> {
+            self.inner.stop_camera_preview()
+        }
+
+        fn join_room(&self, params: JoinParams) -> BoxFuture<'_, Result<(), MediaEngineError>> {
+            self.inner.join_room(params)
+        }
+
+        fn refresh_token(&self, token: String) -> BoxFuture<'_, Result<(), MediaEngineError>> {
+            self.inner.refresh_token(token)
+        }
+
+        fn leave_room(&self) -> BoxFuture<'_, Result<(), MediaEngineError>> {
+            self.inner.leave_room()
+        }
+
+        fn set_mic_muted(&self, muted: bool) -> Result<(), MediaEngineError> {
+            self.inner.set_mic_muted(muted)
+        }
+
+        fn set_deafened(&self, deafened: bool) -> Result<(), MediaEngineError> {
+            self.inner.set_deafened(deafened)
+        }
+
+        fn set_voice_mode(&self, mode: VoiceMode) -> Result<(), MediaEngineError> {
+            self.inner.set_voice_mode(mode)
+        }
+
+        fn set_peer_volume(&self, user_id: Uuid, gain: f32) -> Result<(), MediaEngineError> {
+            self.inner.set_peer_volume(user_id, gain)
+        }
+
+        fn set_camera_enabled(
+            &self,
+            enabled: bool,
+            device_id: Option<DeviceId>,
+        ) -> Result<(), MediaEngineError> {
+            self.camera_calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(enabled);
+            if enabled && self.fail_enable.load(Ordering::SeqCst) {
+                return Err(MediaEngineError::OperationFailed(
+                    "camera hardware busy".to_string(),
+                ));
+            }
+            self.inner.set_camera_enabled(enabled, device_id)
+        }
+
+        fn subscribe_events(&self) -> broadcast::Receiver<MediaEvent> {
+            self.inner.subscribe_events()
+        }
+
+        fn poll_video_frames(&self, sink: &mut dyn FrameSink) {
+            self.inner.poll_video_frames(sink);
+        }
+    }
+
+    fn make_worker_with_media(media: Arc<dyn MediaEngine>) -> CoreWorker {
+        let state = AppState::new();
+        let initial_snapshot = Arc::new(state.snapshot());
+        let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (_meta_notify_tx, meta_notify_rx) = mpsc::unbounded_channel();
+        let (snapshot_tx, _snapshot_rx) = watch::channel(initial_snapshot);
+        CoreWorker::new(
+            state,
+            WorkerDeps {
+                storage: Arc::new(InMemoryStorage::new()),
+                secret_store: Arc::new(InMemorySecretStore::new()),
+                media,
+                notifications: Arc::new(NoopNotificationSink),
+                waker: Arc::new(CountingUiWaker::new()),
+                snapshot_tx,
+                cmd_rx,
+                render_telemetry: Arc::new(SharedRenderTelemetry::default()),
+                client_log_path: Arc::new(Mutex::new(None)),
+                telemetry_retry_base_delay: Arc::new(Mutex::new(
+                    DEFAULT_TELEMETRY_RETRY_BASE_DELAY,
+                )),
+                effective_network_mode: Arc::new(Mutex::new(EffectiveNetworkMode::Normal)),
+                meta_notify_rx,
+                startup_stored_session: Ok(None),
+            },
+            CoreRuntimeConfig::default(),
+        )
+    }
+
+    fn encode_minimal_animated_gif(w: u16, h: u16, frame_count: usize) -> Vec<u8> {
+        let mut lzw_bytes = Vec::new();
+        let mut bit_buf: u32 = 0;
+        let mut bit_count: u32 = 0;
+        let mut push_code = |code: u16, size: u32| {
+            bit_buf |= u32::from(code) << bit_count;
+            bit_count += size;
+            while bit_count >= 8 {
+                lzw_bytes.push((bit_buf & 0xFF) as u8);
+                bit_buf >>= 8;
+                bit_count -= 8;
+            }
+        };
+
+        let mut rem = usize::from(w) * usize::from(h);
+        let mut code_size: u32 = 3;
+        let mut next_code: u16 = 6;
+        let mut cur_len: usize = 1;
+        let mut first_after_clear = true;
+        push_code(4, code_size);
+
+        while rem > 0 {
+            let take = rem.min(cur_len);
+            let code = if take == 1 { 0 } else { (take + 4) as u16 };
+            push_code(code, code_size);
+            rem -= take;
+            if first_after_clear {
+                first_after_clear = false;
+            } else {
+                next_code += 1;
+                if next_code == (1 << code_size) && code_size < 12 {
+                    code_size += 1;
+                }
+            }
+            if rem > 0 {
+                if next_code >= 4096 {
+                    push_code(4, code_size);
+                    code_size = 3;
+                    next_code = 6;
+                    cur_len = 1;
+                    first_after_clear = true;
+                } else {
+                    cur_len += 1;
+                }
+            }
+        }
+        push_code(5, code_size);
+        if bit_count > 0 {
+            lzw_bytes.push((bit_buf & 0xFF) as u8);
+        }
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GIF89a");
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&h.to_le_bytes());
+        out.extend_from_slice(&[0x80, 0x00, 0x00]);
+        out.extend_from_slice(&[0x20, 0xD0, 0x80, 0x00, 0x00, 0x00]);
+
+        for _ in 0..frame_count {
+            out.extend_from_slice(&[0x21, 0xF9, 0x04, 0x00, 0x0A, 0x00, 0x00, 0x00]);
+            out.push(0x2C);
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&w.to_le_bytes());
+            out.extend_from_slice(&h.to_le_bytes());
+            out.push(0x00);
+            out.push(2);
+            for chunk in lzw_bytes.chunks(255) {
+                out.push(chunk.len() as u8);
+                out.extend_from_slice(chunk);
+            }
+            out.push(0x00);
+        }
+        out.push(0x3B);
+        out
+    }
+
+    #[tokio::test]
+    async fn survival_arbiter_pause_resume_syncs_call_state_and_manages_banner() {
+        let recorded = Arc::new(Mutex::new(Vec::<Option<bool>>::new()));
+        let recorded_srv = Arc::clone(&recorded);
+        let app = Router::new().route(
+            "/api/v1/calls/{call_id}/state",
+            post(move |Json(req): Json<UpdateCallStateRequest>| {
+                let recorded_srv = Arc::clone(&recorded_srv);
+                async move {
+                    recorded_srv
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(req.camera_on);
+                    StatusCode::NO_CONTENT
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind call state mock server");
+        let addr = listener.local_addr().expect("local addr");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let http = HttpClient::new(&format!("http://{addr}")).expect("http client");
+        http.set_tokens(Some(SessionTokens {
+            access_token: "tok".to_string(),
+            refresh_token: "ref".to_string(),
+            session_id: Uuid::new_v4(),
+            expires_in_secs: 900,
+        }))
+        .await;
+
+        let media = Arc::new(ToggleFailCameraMedia::new());
+        let mut worker = make_worker_with_media(Arc::clone(&media) as Arc<dyn MediaEngine>);
+        worker.http = Some(http);
+        let call_id = Uuid::new_v4();
+        worker.state.active_call = Some(ActiveCallState {
+            call_id,
+            chat_id: Uuid::new_v4(),
+            kind: CallKind::Dm,
+            status: CallStatus::Active,
+            started_at: Utc::now(),
+            connected: true,
+            reconnecting: false,
+            muted: false,
+            deafened: false,
+            camera_on: true,
+            local_screen_share: None,
+            participants: Vec::new(),
+        });
+
+        // 1. PauseLocalCamera disables camera, sets banner, and syncs camera_on=false to server.
+        worker.apply_arbiter_actions(&[ArbiterAction::PauseLocalCamera]);
+        assert!(
+            !worker
+                .state
+                .active_call
+                .as_ref()
+                .expect("active call")
+                .camera_on
+        );
+        assert_eq!(
+            worker.state.status_banner.as_deref(),
+            Some(CAMERA_PAUSED_LOW_BW_BANNER)
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if !recorded
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("pause call state sync delivered");
+        assert_eq!(
+            *recorded.lock().unwrap_or_else(|e| e.into_inner()),
+            vec![Some(false)]
+        );
+
+        // 2. ResumeLocalCamera failure must NOT flip camera_on, must NOT sync true, and must NOT clear banner.
+        media.fail_enable.store(true, Ordering::SeqCst);
+        worker.apply_arbiter_actions(&[ArbiterAction::ResumeLocalCamera]);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !worker
+                .state
+                .active_call
+                .as_ref()
+                .expect("active call")
+                .camera_on
+        );
+        assert_eq!(
+            worker.state.status_banner.as_deref(),
+            Some(CAMERA_PAUSED_LOW_BW_BANNER)
+        );
+        assert_eq!(
+            *recorded.lock().unwrap_or_else(|e| e.into_inner()),
+            vec![Some(false)]
+        );
+
+        // 3. ResumeLocalCamera success enables camera, clears pause banner, and syncs camera_on=true.
+        media.fail_enable.store(false, Ordering::SeqCst);
+        worker.apply_arbiter_actions(&[ArbiterAction::ResumeLocalCamera]);
+        assert!(
+            worker
+                .state
+                .active_call
+                .as_ref()
+                .expect("active call")
+                .camera_on
+        );
+        assert!(worker.state.status_banner.is_none());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if recorded.lock().unwrap_or_else(|e| e.into_inner()).len() >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("resume call state sync delivered");
+        assert_eq!(
+            *recorded.lock().unwrap_or_else(|e| e.into_inner()),
+            vec![Some(false), Some(true)]
+        );
+
+        // 4. ResumeLocalCamera must not clobber an unrelated status banner.
+        worker
+            .state
+            .set_status_banner(Some("Unrelated error".to_string()));
+        worker.apply_arbiter_actions(&[ArbiterAction::ResumeLocalCamera]);
+        assert_eq!(
+            worker.state.status_banner.as_deref(),
+            Some("Unrelated error")
+        );
+        assert_eq!(
+            *media.camera_calls.lock().unwrap_or_else(|e| e.into_inner()),
+            vec![false, true, true, true]
+        );
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn survival_degraded_gif_promotes_from_cache_after_chat_switch_a_b_a() {
+        let http_hits = Arc::new(AtomicUsize::new(0));
+        let http_hits_srv = Arc::clone(&http_hits);
+        let app = Router::new().fallback(move || {
+            let http_hits_srv = Arc::clone(&http_hits_srv);
+            async move {
+                http_hits_srv.fetch_add(1, Ordering::SeqCst);
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fallback server");
+        let addr = listener.local_addr().expect("local addr");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let server_url = format!("http://{addr}");
+        let http = HttpClient::new(&server_url).expect("http client");
+        let mut worker = make_worker_with_media(Arc::new(MockMediaEngine::new()));
+        worker.http = Some(http.clone());
+        worker.effective_network_mode = EffectiveNetworkMode::Survival;
+
+        let cache = AttachmentCache::new(
+            Arc::new(InMemoryStorage::new()),
+            &server_url,
+            Uuid::new_v4(),
+        );
+        let gif_id = Uuid::new_v4();
+        let gif_bytes = encode_minimal_animated_gif(4, 4, 2);
+        let rel_path = cache.put(gif_id, &gif_bytes).expect("cache gif bytes");
+        worker.state.attachment_cache = Some(cache);
+
+        // Simulate Phase 1 (FirstFrameStatic) completed in Chat A while Phase 2 is still in flight.
+        worker.in_flight_image_previews.insert(gif_id);
+        let static_frame = Arc::new(DecodedRgba {
+            w: 4,
+            h: 4,
+            has_alpha: false,
+            rgba: vec![255; 4 * 4 * 4],
+            frames: Vec::new(),
+        });
+        worker.handle_image_preview_outcome_lowbw(ImagePreviewOutcome {
+            session_epoch: worker.session_epoch,
+            chat_generation: worker.chat_generation,
+            attachment_id: gif_id,
+            user_initiated: true,
+            phase: ImagePreviewPhase::FirstFrameStatic {
+                decoded: static_frame,
+                local_path: Some(rel_path),
+            },
+            cache_total_bytes: None,
+        });
+        assert!(worker.state.has_decoded_image(gif_id));
+        assert!(!worker.state.has_full_decoded_image(gif_id));
+        assert!(matches!(
+            worker.state.attachment_states.get(&gif_id),
+            Some(AttachmentLoadState::Ready { .. })
+        ));
+
+        // Switch Chat A -> B (cancels Phase 2 and clears in_flight_image_previews), then B -> A.
+        worker.on_chat_switched_for_previews();
+        assert!(worker.in_flight_image_previews.is_empty());
+        worker.on_chat_switched_for_previews();
+
+        // Unloaded attachments must still be blocked from auto-loading in Survival.
+        let unloaded_id = Uuid::new_v4();
+        worker.spawn_request_image_preview_lowbw(http.clone(), unloaded_id, false);
+        assert!(!worker.in_flight_image_previews.contains(&unloaded_id));
+
+        // Returning to Chat A emits PromoteStatic (user_initiated: false) for the degraded GIF.
+        worker.spawn_request_image_preview_lowbw(http, gif_id, false);
+        assert!(worker.in_flight_image_previews.contains(&gif_id));
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(outcome) = worker.image_preview_rx.recv().await {
+                let done = matches!(outcome.phase, ImagePreviewPhase::Complete { .. });
+                worker.handle_image_preview_outcome_lowbw(outcome);
+                if done {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("degraded gif promotion completes");
+
+        assert!(worker.state.has_full_decoded_image(gif_id));
+        let promoted = worker
+            .state
+            .get_decoded_image(gif_id)
+            .expect("promoted gif cached");
+        assert!(
+            promoted.is_animated(),
+            "degraded GIF must promote back to animated after A->B->A in Survival"
+        );
+        assert_eq!(
+            http_hits.load(Ordering::SeqCst),
+            0,
+            "cache-only degraded GIF promotion must not spend Survival network bandwidth"
+        );
+
+        server_task.abort();
     }
 }

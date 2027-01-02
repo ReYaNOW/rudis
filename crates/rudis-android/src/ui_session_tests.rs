@@ -1,12 +1,13 @@
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rudis_core::{
-    ActiveCallState, AppStateSnapshot, AuthPhase, CoreCommand, MediaDevice, MediaEngineError,
-    SecretStoreError, UiVideoFrame, UiWaker, VideoSlot,
+    ActiveCallState, AppStateSnapshot, AuthPhase, ChatSummaryView, CoreCommand, MediaDevice,
+    MediaEngineError, SecretStoreError, UiVideoFrame, UiWaker, VideoSlot,
 };
 use rudis_draw::{Color, DrawCmd, DrawList, Executor, Rect, TextureId, TextureIds};
-use rudis_proto::{CallKind, CallStatus, CallSummaryDto};
+use rudis_proto::{CallKind, CallStatus, CallSummaryDto, ChatKind};
 use rudis_text::{
     EmojiBitmap, EmojiRaster, Paragraph, SystemFallbackFonts, TextStyle, TextSystem, Wrap,
 };
@@ -1125,6 +1126,24 @@ fn test_open_from_notification_cold_start_and_same_chat_overlay_dismiss() {
     let mut authed_cmds = Vec::new();
     let authenticated = AppStateSnapshot {
         auth_phase: AuthPhase::Authenticated,
+        chats_loaded: true,
+        chats: vec![ChatSummaryView {
+            id: chat_id,
+            kind: ChatKind::Dm,
+            title: "Alice".to_string(),
+            raw_title: None,
+            peer_user_id: None,
+            peer_online: false,
+            member_count: 2,
+            my_role: None,
+            last_msg_seq: 1,
+            last_read_seq: 0,
+            unread_count: 1,
+            muted_until: None,
+            last_message_preview: None,
+            last_message_at: None,
+            active_call_id: None,
+        }],
         ..AppStateSnapshot::default()
     };
     let _ = session.render_frame_with_snapshot(&authenticated, None, 2_000_000, |cmd| {
@@ -1474,9 +1493,291 @@ fn test_present_other_error_keeps_surface_alive() {
     assert!(session.on_surface_changed(1, 800, 1600, 2.0));
 
     let snapshot = AppStateSnapshot::default();
-    let _ = session.render_frame_with_snapshot(&snapshot, None, 1_000_000, |_| {});
+    let bytes = session.render_frame_with_snapshot(&snapshot, None, 1_000_000, |_| {});
+    let json: serde_json::Value = serde_json::from_slice(&bytes).expect("frame json");
+    assert_eq!(json["surface_lost"], serde_json::Value::Bool(false));
     assert_eq!(presents.load(Ordering::SeqCst), 1);
     assert_eq!(destroys.load(Ordering::SeqCst), 0);
     assert!(session.has_executor());
     assert_eq!(session.viewport_px, (800, 1600));
+}
+
+#[test]
+fn test_open_from_notification_clears_on_logged_out_and_unknown_chat() {
+    let waker = Arc::new(ActivityUiWaker::new());
+    let destroys = Arc::new(AtomicUsize::new(0));
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let mut session = UiSession::<CountingExecutor>::with_headless_defaults(
+        Arc::clone(&waker),
+        Box::new(CountingBackend::new(Arc::clone(&destroys))),
+    );
+    assert!(session.attach_activity(1, None));
+    assert!(session.on_surface_created(
+        1,
+        CountingExecutor {
+            execute_calls: Arc::clone(&exec_calls),
+        },
+    ));
+    assert!(session.on_surface_changed(1, 1080, 2400, 3.0));
+
+    let old_account_chat = Uuid::new_v4();
+    session.pending_notification_target =
+        Some(super::PendingNotificationTarget::Chat(old_account_chat));
+
+    // Cold start on LoggedOut (not restoring session) must clear stale notification target
+    // so logging into another account later does not jump into the old account's chat.
+    let logged_out = AppStateSnapshot {
+        auth_phase: AuthPhase::LoggedOut,
+        restoring_session: false,
+        ..AppStateSnapshot::default()
+    };
+    let _ = session.render_frame_with_snapshot(&logged_out, None, 1_000_000, |_| {});
+    assert_eq!(session.pending_notification_target, None);
+
+    let known_chat = Uuid::new_v4();
+    let authenticated = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        chats_loaded: true,
+        chats: vec![ChatSummaryView {
+            id: known_chat,
+            kind: ChatKind::Dm,
+            title: "Bob".to_string(),
+            raw_title: None,
+            peer_user_id: None,
+            peer_online: false,
+            member_count: 2,
+            my_role: None,
+            last_msg_seq: 1,
+            last_read_seq: 1,
+            unread_count: 0,
+            muted_until: None,
+            last_message_preview: None,
+            last_message_at: None,
+            active_call_id: None,
+        }],
+        ..AppStateSnapshot::default()
+    };
+    let mut cmds = Vec::new();
+    let _ = session.render_frame_with_snapshot(&authenticated, None, 2_000_000, |cmd| {
+        cmds.push(cmd);
+    });
+    assert_eq!(session.mobile_ui.stack().current_screen(), ScreenId::Chats);
+    assert!(
+        !cmds
+            .iter()
+            .any(|cmd| matches!(cmd, CoreCommand::SelectChat { .. }))
+    );
+
+    // Unknown chat_id while authenticated must clear target without opening ScreenId::Chat.
+    let unknown_chat = Uuid::new_v4();
+    session.pending_notification_target =
+        Some(super::PendingNotificationTarget::Chat(unknown_chat));
+    let mut unknown_cmds = Vec::new();
+    let _ = session.render_frame_with_snapshot(&authenticated, None, 3_000_000, |cmd| {
+        unknown_cmds.push(cmd);
+    });
+    assert_eq!(session.pending_notification_target, None);
+    assert_eq!(session.mobile_ui.stack().current_screen(), ScreenId::Chats);
+    assert!(
+        !unknown_cmds
+            .iter()
+            .any(|cmd| matches!(cmd, CoreCommand::SelectChat { .. }))
+    );
+}
+
+#[test]
+fn test_open_from_notification_waits_for_chats_loaded_before_resolving() {
+    let waker = Arc::new(ActivityUiWaker::new());
+    let destroys = Arc::new(AtomicUsize::new(0));
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let mut session = UiSession::<CountingExecutor>::with_headless_defaults(
+        Arc::clone(&waker),
+        Box::new(CountingBackend::new(Arc::clone(&destroys))),
+    );
+    assert!(session.attach_activity(1, None));
+    assert!(session.on_surface_created(
+        1,
+        CountingExecutor {
+            execute_calls: Arc::clone(&exec_calls),
+        },
+    ));
+    assert!(session.on_surface_changed(1, 1080, 2400, 3.0));
+
+    let target_chat = Uuid::new_v4();
+    session.pending_notification_target = Some(super::PendingNotificationTarget::Chat(target_chat));
+
+    // Frame 1: Authenticated, but chats_loaded == false and chats == [].
+    // Must keep pending_notification_target intact without opening or dropping it.
+    let mut frame1_cmds = Vec::new();
+    let authed_loading = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        chats_loaded: false,
+        chats: Vec::new(),
+        ..AppStateSnapshot::default()
+    };
+    let _ = session.render_frame_with_snapshot(&authed_loading, None, 1_000_000, |cmd| {
+        frame1_cmds.push(cmd);
+    });
+    assert_eq!(
+        session.pending_notification_target,
+        Some(super::PendingNotificationTarget::Chat(target_chat))
+    );
+    assert_eq!(session.mobile_ui.stack().current_screen(), ScreenId::Chats);
+    assert!(
+        !frame1_cmds
+            .iter()
+            .any(|cmd| matches!(cmd, CoreCommand::SelectChat { .. }))
+    );
+
+    // Frame 2: Authenticated and chats_loaded == true with target_chat present -> opens Chat(target_chat).
+    let mut frame2_cmds = Vec::new();
+    let authed_loaded = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        chats_loaded: true,
+        chats: vec![ChatSummaryView {
+            id: target_chat,
+            kind: ChatKind::Dm,
+            title: "Alice".to_string(),
+            raw_title: None,
+            peer_user_id: None,
+            peer_online: false,
+            member_count: 2,
+            my_role: None,
+            last_msg_seq: 1,
+            last_read_seq: 0,
+            unread_count: 1,
+            muted_until: None,
+            last_message_preview: None,
+            last_message_at: None,
+            active_call_id: None,
+        }],
+        ..AppStateSnapshot::default()
+    };
+    let _ = session.render_frame_with_snapshot(&authed_loaded, None, 2_000_000, |cmd| {
+        frame2_cmds.push(cmd);
+    });
+    assert_eq!(
+        session.mobile_ui.stack().current_screen(),
+        ScreenId::Chat(target_chat)
+    );
+    assert_eq!(session.pending_notification_target, None);
+    assert!(frame2_cmds.iter().any(|cmd| matches!(
+        cmd,
+        CoreCommand::SelectChat { chat_id: Some(id) } if *id == target_chat
+    )));
+
+    // Separate case: chats_loaded == true, chats contains only another chat -> clears target without opening.
+    let other_chat = Uuid::new_v4();
+    let missing_chat = Uuid::new_v4();
+    session.mobile_ui.replace_root(ScreenId::Chats);
+    session.pending_notification_target =
+        Some(super::PendingNotificationTarget::Chat(missing_chat));
+    let authed_other = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        chats_loaded: true,
+        chats: vec![ChatSummaryView {
+            id: other_chat,
+            kind: ChatKind::Dm,
+            title: "Bob".to_string(),
+            raw_title: None,
+            peer_user_id: None,
+            peer_online: false,
+            member_count: 2,
+            my_role: None,
+            last_msg_seq: 1,
+            last_read_seq: 1,
+            unread_count: 0,
+            muted_until: None,
+            last_message_preview: None,
+            last_message_at: None,
+            active_call_id: None,
+        }],
+        ..AppStateSnapshot::default()
+    };
+    let mut other_cmds = Vec::new();
+    let _ = session.render_frame_with_snapshot(&authed_other, None, 3_000_000, |cmd| {
+        other_cmds.push(cmd);
+    });
+    assert_eq!(session.pending_notification_target, None);
+    assert_eq!(session.mobile_ui.stack().current_screen(), ScreenId::Chats);
+    assert!(
+        !other_cmds
+            .iter()
+            .any(|cmd| matches!(cmd, CoreCommand::SelectChat { .. }))
+    );
+}
+
+struct QueuedPresentBackend {
+    outcomes: Arc<Mutex<VecDeque<PresentOutcome>>>,
+    destroys: Arc<AtomicUsize>,
+    presents: Arc<AtomicUsize>,
+}
+
+impl SurfaceBackend for QueuedPresentBackend {
+    fn resize_surface(&mut self, _width: u32, _height: u32) {}
+    fn destroy_surface(&mut self) {
+        self.destroys.fetch_add(1, Ordering::SeqCst);
+    }
+    fn present(&mut self) -> PresentOutcome {
+        self.presents.fetch_add(1, Ordering::SeqCst);
+        self.outcomes
+            .lock()
+            .expect("outcomes lock")
+            .pop_front()
+            .unwrap_or(PresentOutcome::Ok)
+    }
+}
+
+#[test]
+fn test_present_surface_lost_flag_set_and_cleared_after_recreate() {
+    for lost_outcome in [PresentOutcome::ContextLost, PresentOutcome::SurfaceLost] {
+        let waker = Arc::new(ActivityUiWaker::new());
+        let destroys = Arc::new(AtomicUsize::new(0));
+        let presents = Arc::new(AtomicUsize::new(0));
+        let exec_calls = Arc::new(AtomicUsize::new(0));
+        let outcomes = Arc::new(Mutex::new(VecDeque::from([
+            lost_outcome,
+            PresentOutcome::Ok,
+        ])));
+
+        let mut session = UiSession::<CountingExecutor>::with_headless_defaults(
+            Arc::clone(&waker),
+            Box::new(QueuedPresentBackend {
+                outcomes: Arc::clone(&outcomes),
+                destroys: Arc::clone(&destroys),
+                presents: Arc::clone(&presents),
+            }),
+        );
+        assert!(session.attach_activity(1, None));
+        assert!(session.on_surface_created(
+            1,
+            CountingExecutor {
+                execute_calls: Arc::clone(&exec_calls),
+            },
+        ));
+        assert!(session.on_surface_changed(1, 800, 1600, 2.0));
+
+        let snapshot = AppStateSnapshot::default();
+        let bytes1 = session.render_frame_with_snapshot(&snapshot, None, 1_000_000, |_| {});
+        let json1: serde_json::Value = serde_json::from_slice(&bytes1).expect("frame1 json");
+        assert_eq!(json1["surface_lost"], serde_json::Value::Bool(true));
+
+        // Still lost before Kotlin recreates the surface.
+        let bytes2 = session.render_frame_with_snapshot(&snapshot, None, 2_000_000, |_| {});
+        let json2: serde_json::Value = serde_json::from_slice(&bytes2).expect("frame2 json");
+        assert_eq!(json2["surface_lost"], serde_json::Value::Bool(true));
+
+        // Recreate surface and render a healthy frame -> surface_lost clears to false.
+        assert!(session.on_surface_created(
+            1,
+            CountingExecutor {
+                execute_calls: Arc::clone(&exec_calls),
+            },
+        ));
+        assert!(session.on_surface_changed(1, 800, 1600, 2.0));
+        let bytes3 = session.render_frame_with_snapshot(&snapshot, None, 3_000_000, |_| {});
+        let json3: serde_json::Value = serde_json::from_slice(&bytes3).expect("frame3 json");
+        assert_eq!(json3["surface_lost"], serde_json::Value::Bool(false));
+        assert_eq!(presents.load(Ordering::SeqCst), 2);
+    }
 }

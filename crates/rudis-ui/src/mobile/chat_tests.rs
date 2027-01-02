@@ -1655,3 +1655,88 @@ fn mobile_chat_pending_uploads_tray_remove_and_send_attachments() {
         out.commands
     );
 }
+
+#[test]
+fn mobile_chat_multitap_send_with_attachment_does_not_duplicate_and_allows_new_upload() {
+    use rudis_proto::{AttachmentDto, AttachmentKind};
+
+    let chat_id = Uuid::new_v4();
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let att_first = Uuid::new_v4();
+    let att_second = Uuid::new_v4();
+    let make_att = |id: Uuid, name: &str| AttachmentDto {
+        id,
+        chat_id,
+        uploader_id: me_id,
+        kind: AttachmentKind::Image,
+        original_filename: name.to_owned(),
+        mime_type: "image/jpeg".to_owned(),
+        size_bytes: 12_345,
+        width: Some(640),
+        height: Some(480),
+        thumbhash: None,
+        sha256: None,
+        source_gif_key: None,
+        created_at: Utc::now(),
+    };
+
+    let mut snap = base_snapshot(chat_id, me_id, peer_id);
+    snap.pending_uploads = vec![make_att(att_first, "first.jpg")];
+
+    let mut ui = MobileUi::new();
+    let _ = run_frame(&mut ui, &snap, 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Chat(chat_id));
+    let _ = run_frame(&mut ui, &snap, 2_000_000);
+    assert!(ui.chat().layout().pending_uploads_rect.is_some());
+
+    // First tap on Send emits SendMessage with att_first.
+    let send_rect = ui.chat().layout().send_rect;
+    tap_rect(&mut ui, send_rect, 2.0, 3_000_000);
+    let out1 = run_frame(&mut ui, &snap, 19_000_000);
+    let send_count_1 = out1
+        .commands
+        .iter()
+        .filter(|c| matches!(c, CoreCommand::SendMessage { .. }))
+        .count();
+    assert_eq!(send_count_1, 1);
+    assert!(out1.commands.contains(&CoreCommand::SendMessage {
+        chat_id,
+        body: String::new(),
+        reply_to_id: None,
+        attachment_ids: vec![att_first],
+    }));
+
+    // Snapshot still contains att_first (slow 12-15 KB/s): tray stays hidden and
+    // a second tap on Send must NOT emit a duplicate SendMessage.
+    assert!(ui.chat().layout().pending_uploads_rect.is_none());
+    let send_rect = ui.chat().layout().send_rect;
+    tap_rect(&mut ui, send_rect, 2.0, 25_000_000);
+    let out2 = run_frame(&mut ui, &snap, 41_000_000);
+    assert!(
+        !out2
+            .commands
+            .iter()
+            .any(|c| matches!(c, CoreCommand::SendMessage { .. })),
+        "multi-tap Send while att_first is still in snapshot.pending_uploads must not duplicate, got: {:?}",
+        out2.commands
+    );
+
+    // Uploading a new attachment with a new id works normally.
+    snap.pending_uploads = vec![make_att(att_second, "second.jpg")];
+    let _ = run_frame(&mut ui, &snap, 60_000_000);
+    assert!(ui.chat().layout().pending_uploads_rect.is_some());
+    let send_rect = ui.chat().layout().send_rect;
+    tap_rect(&mut ui, send_rect, 2.0, 70_000_000);
+    let out3 = run_frame(&mut ui, &snap, 90_000_000);
+    assert!(
+        out3.commands.contains(&CoreCommand::SendMessage {
+            chat_id,
+            body: String::new(),
+            reply_to_id: None,
+            attachment_ids: vec![att_second],
+        }),
+        "new pending upload must send normally, got: {:?}",
+        out3.commands
+    );
+}

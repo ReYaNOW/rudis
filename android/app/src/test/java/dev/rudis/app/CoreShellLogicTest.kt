@@ -150,6 +150,99 @@ class CoreShellLogicTest {
         assertEquals(CameraEnableDecision.ReadyToUpgradeFgs, ready)
     }
 
+    @Test
+    fun callJoinDoubleTapWhilePendingDoesNotReRequestOrReset() {
+        val granted = mutableSetOf<String>()
+        val gate = CallPermissionGate(sdkInt = 34) { it in granted }
+
+        val first = gate.onCallJoinRequested(
+            CallJoinRequest(chatId = "chat-1", withVideo = false, acceptCallId = null),
+        )
+        assertTrue(first is CallJoinDecision.RequestPermissions)
+        assertTrue(gate.hasPendingRequest())
+
+        // Second tap while dialog is still open must return Pending without overwriting request.
+        val second = gate.onCallJoinRequested(
+            CallJoinRequest(chatId = "chat-2", withVideo = true, acceptCallId = "call-2"),
+        )
+        assertEquals(CallJoinDecision.Pending, second)
+        assertTrue(gate.hasPendingRequest())
+
+        // Original dialog result must still resolve the first request.
+        val proceed = gate.onCallJoinPermissionResult(
+            mapOf(
+                CallPermissionGate.PERM_RECORD_AUDIO to true,
+                CallPermissionGate.PERM_BLUETOOTH_CONNECT to true,
+                CallPermissionGate.PERM_POST_NOTIFICATIONS to true,
+            ),
+        )
+        assertTrue(proceed is CallJoinDecision.Proceed)
+        val resolved = proceed as CallJoinDecision.Proceed
+        assertEquals("chat-1", resolved.chatId)
+        assertFalse(resolved.withVideo)
+        assertNull(resolved.acceptCallId)
+        assertFalse(gate.hasPendingRequest())
+    }
+
+    @Test
+    fun cameraEnableDoubleTapWhilePendingDoesNotReRequestOrReset() {
+        val granted = mutableSetOf<String>()
+        val gate = CallPermissionGate(sdkInt = 34) { it in granted }
+
+        val first = gate.onCameraEnableRequested(isActivityVisible = true)
+        assertTrue(first is CameraEnableDecision.RequestPermission)
+        assertTrue(gate.hasPendingRequest())
+
+        val second = gate.onCameraEnableRequested(isActivityVisible = true)
+        assertEquals(CameraEnableDecision.Pending, second)
+        assertTrue(gate.hasPendingRequest())
+
+        val ready = gate.onCameraPermissionResult(granted = true, isActivityVisible = true)
+        assertEquals(CameraEnableDecision.ReadyToUpgradeFgs, ready)
+        assertFalse(gate.hasPendingRequest())
+    }
+
+    @Test
+    fun emptyPermissionResultCancelsPendingWithoutFalseError() {
+        val granted = mutableSetOf<String>()
+        val gate = CallPermissionGate(sdkInt = 34) { it in granted }
+
+        val firstCall = gate.onCallJoinRequested(
+            CallJoinRequest(chatId = "chat-1", withVideo = false, acceptCallId = null),
+        )
+        assertTrue(firstCall is CallJoinDecision.RequestPermissions)
+        assertNull(gate.onCallJoinPermissionResult(emptyMap()))
+        assertFalse(gate.hasPendingRequest())
+
+        // After cancellation, a new tap can request permissions again.
+        val retryCall = gate.onCallJoinRequested(
+            CallJoinRequest(chatId = "chat-1", withVideo = false, acceptCallId = null),
+        )
+        assertTrue(retryCall is CallJoinDecision.RequestPermissions)
+        assertNull(gate.onCallJoinPermissionResult(emptyMap()))
+
+        val firstCam = gate.onCameraEnableRequested(isActivityVisible = true)
+        assertTrue(firstCam is CameraEnableDecision.RequestPermission)
+        gate.onCameraPermissionCancelled()
+        assertFalse(gate.hasPendingRequest())
+        assertTrue(gate.onCameraEnableRequested(isActivityVisible = true) is CameraEnableDecision.RequestPermission)
+    }
+
+    @Test
+    fun surfaceRecoveryControllerBacksOffCapsAndResets() {
+        val controller = SurfaceRecoveryController(maxAttempts = 4, baseDelayMs = 100L, maxDelayMs = 250L)
+        assertEquals(0L, controller.nextDelayMs())
+        assertEquals(100L, controller.nextDelayMs())
+        assertEquals(200L, controller.nextDelayMs())
+        assertEquals(250L, controller.nextDelayMs())
+        assertNull(controller.nextDelayMs())
+        assertEquals(4, controller.attemptsCount())
+
+        controller.reset()
+        assertEquals(0, controller.attemptsCount())
+        assertEquals(0L, controller.nextDelayMs())
+    }
+
     // ---- 2. NetworkCallback filtering ----
 
     @Test
