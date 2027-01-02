@@ -8,10 +8,11 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 use memmap2::{MmapMut, MmapOptions};
 use rudis_core::traits::{
-    AudioAppSourceInfo, CallPipelineTelemetry, DeviceId, MediaEvent, ScreenAudioMode,
-    ScreenContentType, ScreenFrameRate, ScreenResolution, ScreenShareConfig, ScreenSourceInfo,
-    VideoSlot, VoiceMode,
+    AudioAppSourceInfo, CallPipelineTelemetry, DeviceId, MediaEvent, RemoteTrackKind,
+    RemoteVideoQuality, ScreenAudioMode, ScreenContentType, ScreenFrameRate, ScreenResolution,
+    ScreenShareConfig, ScreenSourceInfo, TileScreenSubscription, VideoSlot, VoiceMode,
 };
+use rudis_proto::models::{EffectiveNetworkMode, NetworkTransportClass};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -100,6 +101,10 @@ pub enum WorkerCommand {
         master_output_volume: f32,
         #[serde(default = "default_true")]
         ai_noise_suppression: bool,
+        #[serde(default)]
+        effective_mode: EffectiveNetworkMode,
+        #[serde(default)]
+        probe_pending: bool,
     },
     RefreshToken {
         token: String,
@@ -156,6 +161,27 @@ pub enum WorkerCommand {
         disabled: bool,
     },
     ForcePttRelease,
+    SetNetworkProfile {
+        mode: EffectiveNetworkMode,
+        transport: NetworkTransportClass,
+        probe_pending: bool,
+    },
+    SetRemoteTrackSubscription {
+        user_id: Uuid,
+        track_sid: String,
+        subscribed: bool,
+        quality: Option<RemoteVideoQuality>,
+        disable_fec: bool,
+    },
+    SetTileScreenSubscription {
+        subscription: Option<TileScreenSubscription>,
+    },
+    SendRoomData {
+        topic: String,
+        payload: Vec<u8>,
+        reliable: bool,
+        destination_identities: Vec<Uuid>,
+    },
 }
 
 /// Events emitted by `rudis-media-worker` back to `LiveKitMediaEngine` (JSON-lines on stdout).
@@ -194,6 +220,8 @@ pub enum WorkerEvent {
         screen_hw_encoder: Option<bool>,
         #[serde(default)]
         screen_bitrate_kbps: Option<u32>,
+        #[serde(default)]
+        available_incoming_bitrate_kbps: Option<u32>,
     },
     PipelineTelemetry {
         telemetry: CallPipelineTelemetry,
@@ -238,6 +266,27 @@ pub enum WorkerEvent {
         user_id: Uuid,
         active: bool,
     },
+    RemoteTrackPublished {
+        user_id: Uuid,
+        source: RemoteTrackKind,
+        track_sid: String,
+        width: u32,
+        height: u32,
+        fps: u32,
+    },
+    RemoteTrackUnpublished {
+        user_id: Uuid,
+        source: RemoteTrackKind,
+        track_sid: String,
+    },
+    ParticipantDisconnected {
+        user_id: Uuid,
+    },
+    RoomDataReceived {
+        sender_id: Uuid,
+        topic: String,
+        payload: Vec<u8>,
+    },
     Error {
         message: String,
     },
@@ -267,6 +316,7 @@ impl WorkerEvent {
                 screen_codec,
                 screen_hw_encoder,
                 screen_bitrate_kbps,
+                available_incoming_bitrate_kbps,
             } => Some(MediaEvent::ConnectionQualityChanged {
                 rtt_ms,
                 jitter_ms,
@@ -275,7 +325,7 @@ impl WorkerEvent {
                 screen_codec,
                 screen_hw_encoder,
                 screen_bitrate_kbps,
-                available_incoming_bitrate_kbps: None,
+                available_incoming_bitrate_kbps,
             }),
             Self::PipelineTelemetry { telemetry } => Some(MediaEvent::PipelineTelemetry(telemetry)),
             Self::AudioInputSwitched { device_id } => {
@@ -329,6 +379,42 @@ impl WorkerEvent {
             Self::RemoteScreenAudioChanged { user_id, active } => {
                 Some(MediaEvent::RemoteScreenAudioChanged { user_id, active })
             }
+            Self::RemoteTrackPublished {
+                user_id,
+                source,
+                track_sid,
+                width,
+                height,
+                fps,
+            } => Some(MediaEvent::RemoteTrackPublished {
+                user_id,
+                source,
+                track_sid,
+                width,
+                height,
+                fps,
+            }),
+            Self::RemoteTrackUnpublished {
+                user_id,
+                source,
+                track_sid,
+            } => Some(MediaEvent::RemoteTrackUnpublished {
+                user_id,
+                source,
+                track_sid,
+            }),
+            Self::ParticipantDisconnected { user_id } => {
+                Some(MediaEvent::ParticipantDisconnected { user_id })
+            }
+            Self::RoomDataReceived {
+                sender_id,
+                topic,
+                payload,
+            } => Some(MediaEvent::RoomDataReceived {
+                sender_id,
+                topic,
+                payload,
+            }),
             Self::Error { message } => Some(MediaEvent::Error(message)),
         }
     }
@@ -1451,6 +1537,7 @@ mod tests {
                 screen_codec: Some("H264".to_string()),
                 screen_hw_encoder: Some(true),
                 screen_bitrate_kbps: Some(4500),
+                available_incoming_bitrate_kbps: Some(120),
             },
         ];
 

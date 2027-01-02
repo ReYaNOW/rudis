@@ -8,6 +8,8 @@
 mod audio_io;
 #[path = "media_worker/logging.rs"]
 mod logging;
+#[path = "media_worker/lowbw_data.rs"]
+mod lowbw_data;
 #[path = "media_worker/screen_share.rs"]
 mod screen_share;
 #[path = "media_worker/screen_share_remote.rs"]
@@ -22,11 +24,16 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
-use livekit::options::{FecProtection, TrackPublishOptions};
+use livekit::DataPacket;
+use livekit::id::TrackSid;
+use livekit::options::{
+    AudioEncoding, FecProtection, TrackPublishOptions, VideoCodec, VideoEncoding, VideoPreset,
+};
 use livekit::prelude::{
     LocalAudioTrack, LocalTrack, LocalVideoTrack, Participant, RemoteTrack, Room, RoomEvent,
     RoomOptions, TrackSource,
 };
+use livekit::track::{TrackKind, VideoQuality};
 use livekit::webrtc::audio_source::native::NativeAudioSource;
 use livekit::webrtc::audio_source::{AudioSourceOptions, RtcAudioSource};
 use livekit::webrtc::audio_stream::native::{NativeAudioStream, NativeAudioStreamOptions};
@@ -35,7 +42,11 @@ use livekit::webrtc::video_source::native::NativeVideoSource;
 use livekit::webrtc::video_source::{RtcVideoSource, VideoResolution};
 use livekit::webrtc::video_stream::native::NativeVideoStream;
 use nokhwa::pixel_format::RgbFormat;
-use rudis_core::traits::{CallPipelineTelemetry, DeviceId, VideoSlot, VoiceMode};
+use rudis_core::traits::{
+    CallPipelineTelemetry, DeviceId, RemoteTrackKind as CoreRemoteTrackKind, RemoteVideoQuality,
+    VideoSlot, VoiceMode,
+};
+use rudis_proto::models::{EffectiveNetworkMode, NetworkTransportClass};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -46,9 +57,10 @@ use rudis_rtc::ipc::{
     MAX_IPC_LINE_BYTES, SYNTHETIC_CAMERA_ID, ShmVideoRing, WorkerCommand, WorkerEvent,
     decode_json_line, encode_json_line,
 };
+use rudis_rtc::screen_capture::fit_even_dimensions;
 use rudis_rtc::stats::{
     InboundLossTracker, PipelineStatsTracker, ScreenBitrateTracker, ScreenEncoderStats,
-    extract_screen_stats, extract_webrtc_quality, update_active_speakers,
+    WebRtcQualitySample, extract_screen_stats, extract_webrtc_quality, update_active_speakers,
 };
 use rudis_rtc::video::{
     DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH, DropOldestFrameQueue, I420Planes,
@@ -60,6 +72,9 @@ use self::audio_io::{
     AudioSwitchOutcome, AudioSwitchTracker, AudioThreadControl, SharedAudioState,
     discard_audio_switch_outcome, open_initial_playout_thread, pump_remote_audio_stream,
     spawn_audio_capture_thread,
+};
+use self::lowbw_data::{
+    DataReceivedAction, LowBwDataEngine, OutgoingDataPacket, TILE_PACING_INTERVAL,
 };
 use self::screen_share::{
     ScreenInternalEvent, ScreenShareManager, ScreenStartOutcome, ScreenUpdateOutcome,
@@ -87,6 +102,159 @@ const SYNTHETIC_CAMERA_FRAME_INTERVAL: Duration = Duration::from_millis(66);
 const STATS_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const NATIVE_AUDIO_SOURCE_QUEUE_MS: u32 = 0;
 const NATIVE_AUDIO_STREAM_QUEUE_FRAMES: usize = 3;
+const MIC_NORMAL_MAX_BITRATE: u64 = 64_000;
+const MIC_SURVIVAL_MAX_BITRATE: u64 = 16_000;
+const CAMERA_SURVIVAL_WIDTH: u32 = 320;
+const CAMERA_SURVIVAL_HEIGHT: u32 = 180;
+const CAMERA_SURVIVAL_MAX_BITRATE: u64 = 48_000;
+const CAMERA_SURVIVAL_MAX_FPS: f64 = 8.0;
+const CAMERA_SURVIVAL_FRAME_INTERVAL: Duration = Duration::from_millis(125);
+
+#[must_use]
+fn build_room_options(effective_mode: EffectiveNetworkMode, probe_pending: bool) -> RoomOptions {
+    let mut opts = RoomOptions::default();
+    opts.dynacast = true;
+    opts.auto_subscribe =
+        !(probe_pending || matches!(effective_mode, EffectiveNetworkMode::Survival));
+    opts
+}
+
+#[must_use]
+fn build_mic_publish_options(mode: EffectiveNetworkMode) -> TrackPublishOptions {
+    let max_bitrate = match mode {
+        EffectiveNetworkMode::Normal => MIC_NORMAL_MAX_BITRATE,
+        EffectiveNetworkMode::Survival => MIC_SURVIVAL_MAX_BITRATE,
+    };
+    TrackPublishOptions {
+        source: TrackSource::Microphone,
+        dtx: true,
+        red: true,
+        audio_encoding: Some(AudioEncoding { max_bitrate }),
+        ..Default::default()
+    }
+}
+
+#[must_use]
+fn build_camera_publish_options(
+    mode: EffectiveNetworkMode,
+    width: u32,
+    height: u32,
+) -> TrackPublishOptions {
+    match mode {
+        EffectiveNetworkMode::Normal => {
+            let max_dim = width.max(height);
+            let (simulcast, simulcast_layers) = if max_dim >= 960 {
+                (
+                    true,
+                    Some(vec![
+                        VideoPreset {
+                            width: 320,
+                            height: 180,
+                            encoding: VideoEncoding {
+                                max_bitrate: 45_000,
+                                max_framerate: 8.0,
+                            },
+                        },
+                        VideoPreset {
+                            width: 640,
+                            height: 360,
+                            encoding: VideoEncoding {
+                                max_bitrate: 200_000,
+                                max_framerate: 15.0,
+                            },
+                        },
+                    ]),
+                )
+            } else if max_dim >= 480 {
+                (
+                    true,
+                    Some(vec![VideoPreset {
+                        width: 320,
+                        height: 180,
+                        encoding: VideoEncoding {
+                            max_bitrate: 45_000,
+                            max_framerate: 8.0,
+                        },
+                    }]),
+                )
+            } else {
+                (false, None)
+            };
+            TrackPublishOptions {
+                source: TrackSource::Camera,
+                simulcast,
+                simulcast_layers,
+                ..Default::default()
+            }
+        }
+        EffectiveNetworkMode::Survival => TrackPublishOptions {
+            source: TrackSource::Camera,
+            simulcast: false,
+            simulcast_layers: None,
+            fec: FecProtection::DISABLED,
+            video_codec: VideoCodec::AV1,
+            video_encoding: Some(VideoEncoding {
+                max_bitrate: CAMERA_SURVIVAL_MAX_BITRATE,
+                max_framerate: CAMERA_SURVIVAL_MAX_FPS,
+            }),
+            ..Default::default()
+        },
+    }
+}
+
+fn map_livekit_source(source: TrackSource, kind: TrackKind) -> CoreRemoteTrackKind {
+    match source {
+        TrackSource::Microphone => CoreRemoteTrackKind::Microphone,
+        TrackSource::Camera => CoreRemoteTrackKind::Camera,
+        TrackSource::Screenshare => CoreRemoteTrackKind::ScreenShare,
+        TrackSource::ScreenshareAudio => CoreRemoteTrackKind::ScreenShareAudio,
+        TrackSource::Unknown => match kind {
+            TrackKind::Audio => CoreRemoteTrackKind::Microphone,
+            TrackKind::Video => CoreRemoteTrackKind::Camera,
+        },
+    }
+}
+
+fn emit_remote_participants_inventory(room: &Room) {
+    for participant in room.remote_participants().values() {
+        let Some(user_id) = parse_peer_uuid(participant.identity().as_str()) else {
+            continue;
+        };
+        for pub_ in participant.track_publications().values() {
+            let source = map_livekit_source(pub_.source(), pub_.kind());
+            let dim = pub_.dimension();
+            let fps = if matches!(source, CoreRemoteTrackKind::ScreenShare) {
+                parse_screen_track_nominal_fps(&pub_.name()).unwrap_or(0)
+            } else {
+                0
+            };
+            emit_event(&WorkerEvent::RemoteTrackPublished {
+                user_id,
+                source,
+                track_sid: pub_.sid().to_string(),
+                width: dim.0,
+                height: dim.1,
+                fps,
+            });
+        }
+    }
+}
+
+async fn publish_outgoing_data(room: &Room, pkt: OutgoingDataPacket) {
+    let packet = DataPacket {
+        payload: pkt.payload,
+        topic: Some(pkt.topic.to_string()),
+        reliable: pkt.reliable,
+        destination_identities: pkt
+            .destination_identities
+            .into_iter()
+            .map(|id| id.to_string().into())
+            .collect(),
+    };
+    if let Err(err) = room.local_participant().publish_data(packet).await {
+        tracing::debug!("failed to publish LiveKit data packet: {err}");
+    }
+}
 
 struct CameraPublisherHandle {
     stop_flag: Arc<AtomicBool>,
@@ -112,6 +280,9 @@ impl Drop for CameraPublisherHandle {
 struct ActiveCall {
     url: String,
     latest_token: String,
+    effective_mode: EffectiveNetworkMode,
+    network_transport: NetworkTransportClass,
+    probe_pending: bool,
     audio_in: Option<DeviceId>,
     audio_out: Option<DeviceId>,
     camera_device: Option<DeviceId>,
@@ -119,6 +290,7 @@ struct ActiveCall {
     disconnected: bool,
     room: Option<Arc<Room>>,
     audio_source: Option<NativeAudioSource>,
+    mic_track_sid: Option<TrackSid>,
     active_speakers: HashSet<Uuid>,
     audio_state: Arc<SharedAudioState>,
     audio_metrics: Arc<AudioIoMetrics>,
@@ -134,10 +306,11 @@ struct ActiveCall {
     camera_handle: Option<CameraPublisherHandle>,
     remote_tracks: RemoteTrackRegistry,
     screen_share: ScreenShareManager,
+    lowbw_data: LowBwDataEngine,
     screen_bitrate_tracker: ScreenBitrateTracker,
     last_screen_stats: ScreenEncoderStats,
     last_quality_transport: String,
-    last_quality: Option<(u32, u32, f32)>,
+    last_quality: Option<WebRtcQualitySample>,
     inbound_loss_tracker: InboundLossTracker,
     pipeline_stats_tracker: PipelineStatsTracker,
 }
@@ -178,6 +351,7 @@ impl ActiveCall {
             .await;
         }
         self.audio_source = None;
+        self.mic_track_sid = None;
         self.active_speakers.clear();
         self.last_quality_transport.clear();
         self.last_quality = None;
@@ -196,6 +370,8 @@ impl ActiveCall {
         let connected = connect_and_publish(ConnectConfig {
             url: &self.url,
             token: &self.latest_token,
+            effective_mode: self.effective_mode,
+            probe_pending: self.probe_pending,
             audio_in: self.audio_in.clone(),
             camera_enabled: self.camera_enabled,
             camera_device: self.camera_device.clone(),
@@ -212,6 +388,7 @@ impl ActiveCall {
         .await;
         self.room = Some(Arc::new(connected.room));
         self.audio_source = Some(connected.audio_source);
+        self.mic_track_sid = Some(connected.mic_track_sid);
         self.capture_stop_flag = connected.capture_stop_flag;
         self.capture_wake = connected.capture_wake;
         self.capture_thread = connected.capture_thread;
@@ -274,6 +451,8 @@ async fn run_worker() {
     let mut room_events: Option<mpsc::UnboundedReceiver<RoomEvent>> = None;
     let mut stats_interval = tokio::time::interval(STATS_POLL_INTERVAL);
     stats_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut tile_pace_interval = tokio::time::interval(TILE_PACING_INTERVAL);
+    tile_pace_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
@@ -288,7 +467,7 @@ async fn run_worker() {
                     Some(WorkerCommand::Join {
                         url,
                         token,
-                        local_user_id: _,
+                        local_user_id,
                         with_video,
                         audio_in,
                         audio_out,
@@ -300,6 +479,8 @@ async fn run_worker() {
                         input_gain,
                         master_output_volume,
                         ai_noise_suppression,
+                        effective_mode,
+                        probe_pending,
                     }) => {
                         room_events = None;
                         if let Some(prev) = active_call.take() {
@@ -308,6 +489,7 @@ async fn run_worker() {
                         let cfg = JoinConfig {
                             url,
                             token,
+                            local_user_id,
                             with_video,
                             audio_in,
                             audio_out,
@@ -319,12 +501,17 @@ async fn run_worker() {
                             input_gain,
                             master_output_volume,
                             ai_noise_suppression,
+                            effective_mode,
+                            probe_pending,
                         };
                         match start_call(cfg).await {
                             Ok((call, rx)) => {
+                                emit_event(&WorkerEvent::Connected);
+                                if let Some(room) = call.room.as_deref() {
+                                    emit_remote_participants_inventory(room);
+                                }
                                 active_call = Some(call);
                                 room_events = Some(rx);
-                                emit_event(&WorkerEvent::Connected);
                             }
                             Err(msg) => {
                                 emit_event(&WorkerEvent::Error { message: msg });
@@ -474,18 +661,20 @@ async fn run_worker() {
                         call.last_screen_stats = ScreenEncoderStats::default();
                     }
                     let mut telemetry = if let Some(stats) = stats.as_ref() {
-                        if let Some((rtt_ms, jitter_ms, loss_pct)) =
+                        if let Some(sample) =
                             extract_webrtc_quality(stats, &mut call.inbound_loss_tracker)
                         {
-                            call.last_quality = Some((rtt_ms, jitter_ms, loss_pct));
+                            call.last_quality = Some(sample);
                             emit_event(&WorkerEvent::ConnectionQualityChanged {
-                                rtt_ms,
-                                jitter_ms,
-                                loss_pct,
+                                rtt_ms: sample.rtt_ms,
+                                jitter_ms: sample.jitter_ms,
+                                loss_pct: sample.loss_pct,
                                 transport: call.last_quality_transport.clone(),
                                 screen_codec: call.last_screen_stats.codec.clone(),
                                 screen_hw_encoder: call.last_screen_stats.hw_encoder,
                                 screen_bitrate_kbps: call.last_screen_stats.bitrate_kbps,
+                                available_incoming_bitrate_kbps: sample
+                                    .available_incoming_bitrate_kbps,
                             });
                         }
                         call.pipeline_stats_tracker.extract(stats)
@@ -499,6 +688,17 @@ async fn run_worker() {
                     };
                     call.audio_metrics.apply_to_telemetry(&mut telemetry);
                     emit_event(&WorkerEvent::PipelineTelemetry { telemetry });
+                }
+            }
+            _ = tile_pace_interval.tick(), if active_call.as_ref().is_some_and(|c| c.room.is_some() && c.lowbw_data.needs_pacing()) => {
+                if let Some(call) = active_call.as_mut()
+                    && let Some(room) = call.room.as_ref()
+                {
+                    let speech_active = !call.active_speakers.is_empty();
+                    let outgoing = call.lowbw_data.poll_outgoing(speech_active, Instant::now());
+                    for pkt in outgoing {
+                        publish_outgoing_data(room, pkt).await;
+                    }
                 }
             }
         }
@@ -595,6 +795,7 @@ fn spawn_stdin_reader(cmd_tx: mpsc::UnboundedSender<WorkerCommand>) {
 struct JoinConfig {
     url: String,
     token: String,
+    local_user_id: Uuid,
     with_video: bool,
     audio_in: Option<DeviceId>,
     audio_out: Option<DeviceId>,
@@ -606,11 +807,15 @@ struct JoinConfig {
     input_gain: f32,
     master_output_volume: f32,
     ai_noise_suppression: bool,
+    effective_mode: EffectiveNetworkMode,
+    probe_pending: bool,
 }
 
 struct ConnectConfig<'a> {
     url: &'a str,
     token: &'a str,
+    effective_mode: EffectiveNetworkMode,
+    probe_pending: bool,
     audio_in: Option<DeviceId>,
     camera_enabled: bool,
     camera_device: Option<DeviceId>,
@@ -623,6 +828,7 @@ struct ConnectedStreams {
     room: Room,
     rx: mpsc::UnboundedReceiver<RoomEvent>,
     audio_source: NativeAudioSource,
+    mic_track_sid: TrackSid,
     capture_stop_flag: Arc<AtomicBool>,
     capture_wake: Arc<AudioWakeSignal>,
     capture_thread: Option<JoinHandle<()>>,
@@ -630,7 +836,8 @@ struct ConnectedStreams {
 }
 
 async fn connect_and_publish(cfg: ConnectConfig<'_>) -> Result<ConnectedStreams, String> {
-    let (room, rx) = Room::connect(cfg.url, cfg.token, RoomOptions::default())
+    let room_opts = build_room_options(cfg.effective_mode, cfg.probe_pending);
+    let (room, rx) = Room::connect(cfg.url, cfg.token, room_opts)
         .await
         .map_err(|err| format!("LiveKit connect failed: {err}"))?;
 
@@ -644,18 +851,19 @@ async fn connect_and_publish(cfg: ConnectConfig<'_>) -> Result<ConnectedStreams,
         "microphone",
         RtcAudioSource::Native(audio_source.clone()),
     );
-    let publish_opts = TrackPublishOptions {
-        source: TrackSource::Microphone,
-        ..Default::default()
-    };
-    if let Err(err) = room
+    let publish_opts = build_mic_publish_options(cfg.effective_mode);
+    let mic_pub = match room
         .local_participant()
         .publish_track(LocalTrack::Audio(local_audio), publish_opts)
         .await
     {
-        let _ = room.close().await;
-        return Err(format!("failed to publish local audio track: {err}"));
-    }
+        Ok(pub_handle) => pub_handle,
+        Err(err) => {
+            let _ = room.close().await;
+            return Err(format!("failed to publish local audio track: {err}"));
+        }
+    };
+    let mic_track_sid = mic_pub.sid();
 
     let capture_stop_flag = Arc::new(AtomicBool::new(false));
     let capture_wake = Arc::new(AudioWakeSignal::new());
@@ -695,6 +903,7 @@ async fn connect_and_publish(cfg: ConnectConfig<'_>) -> Result<ConnectedStreams,
         match start_camera_publisher(
             &room,
             cfg.camera_device,
+            cfg.effective_mode,
             cfg.shm_writer,
             Arc::clone(&cfg.audio_metrics),
         )
@@ -714,6 +923,7 @@ async fn connect_and_publish(cfg: ConnectConfig<'_>) -> Result<ConnectedStreams,
         room,
         rx,
         audio_source,
+        mic_track_sid,
         capture_stop_flag,
         capture_wake,
         capture_thread,
@@ -727,6 +937,7 @@ async fn start_call(
     let JoinConfig {
         url,
         token,
+        local_user_id,
         with_video,
         audio_in,
         audio_out,
@@ -738,6 +949,8 @@ async fn start_call(
         input_gain,
         master_output_volume,
         ai_noise_suppression,
+        effective_mode,
+        probe_pending,
     } = cfg;
     let shm_ring = ShmVideoRing::open(Path::new(&shm_path))
         .map_err(|err| format!("failed to open shm video ring '{shm_path}': {err}"))?;
@@ -755,6 +968,8 @@ async fn start_call(
     let connected = connect_and_publish(ConnectConfig {
         url: &url,
         token: &token,
+        effective_mode,
+        probe_pending,
         audio_in: audio_in.clone(),
         camera_enabled: with_video,
         camera_device: camera.clone(),
@@ -771,10 +986,18 @@ async fn start_call(
     )
     .await;
 
+    let lowbw_data = LowBwDataEngine::new(local_user_id);
+    let mut screen_share = ScreenShareManager::default();
+    screen_share.set_effective_mode(effective_mode);
+    screen_share.set_tile_encoder(lowbw_data.encoder_hook());
+
     Ok((
         ActiveCall {
             url,
             latest_token: token,
+            effective_mode,
+            network_transport: NetworkTransportClass::Unknown,
+            probe_pending,
             audio_in,
             audio_out,
             camera_device: camera,
@@ -782,6 +1005,7 @@ async fn start_call(
             disconnected: false,
             room: Some(Arc::new(connected.room)),
             audio_source: Some(connected.audio_source),
+            mic_track_sid: Some(connected.mic_track_sid),
             active_speakers: HashSet::new(),
             audio_state,
             audio_metrics,
@@ -796,7 +1020,8 @@ async fn start_call(
             playout_switch: AudioSwitchTracker::default(),
             camera_handle: connected.camera_handle,
             remote_tracks: RemoteTrackRegistry::default(),
-            screen_share: ScreenShareManager::default(),
+            screen_share,
+            lowbw_data,
             screen_bitrate_tracker: ScreenBitrateTracker::default(),
             last_screen_stats: ScreenEncoderStats::default(),
             last_quality_transport: String::new(),
@@ -824,6 +1049,12 @@ async fn handle_runtime_command(
                     Ok(new_rx) => {
                         *room_events = Some(new_rx);
                         emit_event(&WorkerEvent::Connected);
+                        if let Some(room) = call.room.as_deref() {
+                            emit_remote_participants_inventory(room);
+                            if let Some(pkt) = call.lowbw_data.resend_active_subscription() {
+                                publish_outgoing_data(room, pkt).await;
+                            }
+                        }
                     }
                     Err(msg) => {
                         *room_events = None;
@@ -875,6 +1106,7 @@ async fn handle_runtime_command(
                 match start_camera_publisher(
                     room,
                     resolved_device,
+                    call.effective_mode,
                     Arc::clone(&call.shm_writer),
                     Arc::clone(&call.audio_metrics),
                 )
@@ -952,6 +1184,131 @@ async fn handle_runtime_command(
                 gate.force_release();
             }
         }
+        WorkerCommand::SetNetworkProfile {
+            mode,
+            transport,
+            probe_pending,
+        } => {
+            let mode_changed = call.effective_mode != mode;
+            call.effective_mode = mode;
+            call.network_transport = transport;
+            call.probe_pending = probe_pending;
+            call.screen_share.set_effective_mode(mode);
+
+            if mode_changed && !call.disconnected {
+                // Controlled microphone republish ONLY when effective_mode actually changes.
+                if let (Some(room), Some(audio_source)) =
+                    (call.room.as_deref(), call.audio_source.clone())
+                {
+                    if let Some(old_sid) = call.mic_track_sid.take() {
+                        let _ = room.local_participant().unpublish_track(&old_sid).await;
+                    }
+                    let local_audio = LocalAudioTrack::create_audio_track(
+                        "microphone",
+                        RtcAudioSource::Native(audio_source),
+                    );
+                    let opts = build_mic_publish_options(mode);
+                    match room
+                        .local_participant()
+                        .publish_track(LocalTrack::Audio(local_audio), opts)
+                        .await
+                    {
+                        Ok(pub_handle) => call.mic_track_sid = Some(pub_handle.sid()),
+                        Err(err) => emit_event(&WorkerEvent::Error {
+                            message: format!("failed to republish microphone for {mode:?}: {err}"),
+                        }),
+                    }
+                }
+                // Republish local camera with new profile if currently enabled.
+                if call.camera_enabled
+                    && let Some(room) = call.room.as_deref()
+                {
+                    if let Some(mut existing) = call.camera_handle.take() {
+                        existing.stop();
+                        if let Some(sid) = &existing.track_sid {
+                            let _ = room.local_participant().unpublish_track(sid).await;
+                        }
+                    }
+                    match start_camera_publisher(
+                        room,
+                        call.camera_device.clone(),
+                        mode,
+                        Arc::clone(&call.shm_writer),
+                        Arc::clone(&call.audio_metrics),
+                    )
+                    .await
+                    {
+                        Ok(handle) => call.camera_handle = Some(handle),
+                        Err(msg) => emit_event(&WorkerEvent::Error { message: msg }),
+                    }
+                }
+            }
+        }
+        WorkerCommand::SetRemoteTrackSubscription {
+            user_id,
+            track_sid,
+            subscribed,
+            quality,
+            disable_fec,
+        } => {
+            if let Some(room) = call.room.as_deref() {
+                for participant in room.remote_participants().values() {
+                    if parse_peer_uuid(participant.identity().as_str()) != Some(user_id) {
+                        continue;
+                    }
+                    for pub_ in participant.track_publications().values() {
+                        if pub_.sid().as_str() != track_sid {
+                            continue;
+                        }
+                        pub_.set_subscribed(subscribed);
+                        if let Some(q) = quality {
+                            let lk_q = match q {
+                                RemoteVideoQuality::Low => VideoQuality::Low,
+                                RemoteVideoQuality::Medium => VideoQuality::Medium,
+                                RemoteVideoQuality::High => VideoQuality::High,
+                            };
+                            pub_.set_video_quality(lk_q);
+                        }
+                        if pub_.kind() == TrackKind::Video {
+                            pub_.set_fec_protection(if disable_fec {
+                                FecProtection::DISABLED
+                            } else {
+                                FecProtection::adaptive()
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        WorkerCommand::SetTileScreenSubscription { subscription } => {
+            let outgoing = call.lowbw_data.set_tile_subscription(subscription);
+            if let Some(room) = call.room.as_deref() {
+                for pkt in outgoing {
+                    publish_outgoing_data(room, pkt).await;
+                }
+            }
+        }
+        WorkerCommand::SendRoomData {
+            topic,
+            payload,
+            reliable,
+            destination_identities,
+        } => {
+            if let Some(room) = call.room.as_deref() {
+                let packet = DataPacket {
+                    payload,
+                    topic: Some(topic),
+                    reliable,
+                    destination_identities: destination_identities
+                        .into_iter()
+                        .map(|id| id.to_string().into())
+                        .collect(),
+                };
+                if let Err(err) = room.local_participant().publish_data(packet).await {
+                    tracing::debug!("failed to send room data: {err}");
+                }
+            }
+        }
         WorkerCommand::Join { .. } | WorkerCommand::Leave | WorkerCommand::ListScreenSources => {}
     }
 }
@@ -968,8 +1325,20 @@ fn update_camera_device(
 
 async fn handle_room_event(call: &mut ActiveCall, event: RoomEvent) -> Option<String> {
     match event {
-        RoomEvent::Connected { .. } | RoomEvent::Reconnected => {
+        RoomEvent::Connected { .. } => {
             emit_event(&WorkerEvent::Connected);
+            if let Some(room) = call.room.as_deref() {
+                emit_remote_participants_inventory(room);
+            }
+        }
+        RoomEvent::Reconnected => {
+            emit_event(&WorkerEvent::Connected);
+            if let Some(room) = call.room.as_deref() {
+                emit_remote_participants_inventory(room);
+                if let Some(pkt) = call.lowbw_data.resend_active_subscription() {
+                    publish_outgoing_data(room, pkt).await;
+                }
+            }
         }
         RoomEvent::Reconnecting => {
             emit_event(&WorkerEvent::Reconnecting);
@@ -1018,6 +1387,7 @@ async fn handle_room_event(call: &mut ActiveCall, event: RoomEvent) -> Option<St
         }
         RoomEvent::ParticipantDisconnected(participant) => {
             if let Some(user_id) = parse_peer_uuid(participant.identity().as_str()) {
+                call.lowbw_data.on_participant_disconnected(user_id);
                 if call.active_speakers.remove(&user_id) {
                     emit_event(&WorkerEvent::SpeakingChanged {
                         user_id,
@@ -1030,6 +1400,48 @@ async fn handle_room_event(call: &mut ActiveCall, event: RoomEvent) -> Option<St
                 {
                     emit_event(&ev);
                 }
+                emit_event(&WorkerEvent::ParticipantDisconnected { user_id });
+            }
+        }
+        RoomEvent::TrackPublished {
+            publication,
+            participant,
+        } => {
+            if let Some(user_id) = parse_peer_uuid(participant.identity().as_str()) {
+                let source = map_livekit_source(publication.source(), publication.kind());
+                let dim = publication.dimension();
+                let fps = if matches!(source, CoreRemoteTrackKind::ScreenShare) {
+                    parse_screen_track_nominal_fps(&publication.name()).unwrap_or(0)
+                } else {
+                    0
+                };
+                emit_event(&WorkerEvent::RemoteTrackPublished {
+                    user_id,
+                    source,
+                    track_sid: publication.sid().to_string(),
+                    width: dim.0,
+                    height: dim.1,
+                    fps,
+                });
+            }
+        }
+        RoomEvent::DataReceived {
+            payload,
+            topic,
+            participant,
+            ..
+        } => {
+            let sender_identity = participant
+                .as_ref()
+                .map(|p| p.identity().as_str().to_string());
+            if let DataReceivedAction::ForwardToCore(ev) = call.lowbw_data.on_data_received(
+                sender_identity.as_deref(),
+                topic.as_deref(),
+                payload.as_slice(),
+                &call.shm_writer,
+                Instant::now(),
+            ) {
+                emit_event(&ev);
             }
         }
         RoomEvent::TrackSubscribed {
@@ -1104,7 +1516,13 @@ async fn handle_room_event(call: &mut ActiveCall, event: RoomEvent) -> Option<St
                         .register(sid, peer_id, kind, cancelled, Some(task));
                 }
                 (RemoteTrack::Video(video_track), RemoteTrackKind::ScreenVideo) => {
-                    publication.set_fec_protection(FecProtection::adaptive());
+                    publication.set_fec_protection(
+                        if matches!(call.effective_mode, EffectiveNetworkMode::Survival) {
+                            FecProtection::DISABLED
+                        } else {
+                            FecProtection::adaptive()
+                        },
+                    );
                     let nominal_fps = parse_screen_track_nominal_fps(&publication.name());
                     emit_event(&WorkerEvent::RemoteScreenShareChanged {
                         user_id: peer_id,
@@ -1136,8 +1554,7 @@ async fn handle_room_event(call: &mut ActiveCall, event: RoomEvent) -> Option<St
                 _ => {}
             }
         }
-        RoomEvent::TrackUnsubscribed { publication, .. }
-        | RoomEvent::TrackUnpublished { publication, .. } => {
+        RoomEvent::TrackUnsubscribed { publication, .. } => {
             for ev in call
                 .remote_tracks
                 .remove_track(&publication.sid(), &call.audio_state)
@@ -1145,20 +1562,40 @@ async fn handle_room_event(call: &mut ActiveCall, event: RoomEvent) -> Option<St
                 emit_event(&ev);
             }
         }
+        RoomEvent::TrackUnpublished {
+            publication,
+            participant,
+        } => {
+            for ev in call
+                .remote_tracks
+                .remove_track(&publication.sid(), &call.audio_state)
+            {
+                emit_event(&ev);
+            }
+            if let Some(user_id) = parse_peer_uuid(participant.identity().as_str()) {
+                let source = map_livekit_source(publication.source(), publication.kind());
+                emit_event(&WorkerEvent::RemoteTrackUnpublished {
+                    user_id,
+                    source,
+                    track_sid: publication.sid().to_string(),
+                });
+            }
+        }
         RoomEvent::ConnectionQualityChanged {
             quality,
             participant: Participant::Local(_),
         } => {
             call.last_quality_transport = format!("{quality:?}");
-            if let Some((rtt_ms, jitter_ms, loss_pct)) = call.last_quality {
+            if let Some(sample) = call.last_quality {
                 emit_event(&WorkerEvent::ConnectionQualityChanged {
-                    rtt_ms,
-                    jitter_ms,
-                    loss_pct,
+                    rtt_ms: sample.rtt_ms,
+                    jitter_ms: sample.jitter_ms,
+                    loss_pct: sample.loss_pct,
                     transport: call.last_quality_transport.clone(),
                     screen_codec: call.last_screen_stats.codec.clone(),
                     screen_hw_encoder: call.last_screen_stats.hw_encoder,
                     screen_bitrate_kbps: call.last_screen_stats.bitrate_kbps,
+                    available_incoming_bitrate_kbps: sample.available_incoming_bitrate_kbps,
                 });
             }
         }
@@ -1251,6 +1688,46 @@ struct CameraScratch {
     u_buf: Vec<u8>,
     v_buf: Vec<u8>,
     rgba_buf: Vec<u8>,
+    scaled_rgb: Vec<u8>,
+}
+
+fn downscale_rgb24_fit(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    max_w: u32,
+    max_h: u32,
+    dst: &mut Vec<u8>,
+) -> Option<(u32, u32)> {
+    let (dst_w, dst_h) = fit_even_dimensions(src_w, src_h, max_w, max_h)?;
+    let expected_src = (src_w as usize)
+        .checked_mul(src_h as usize)?
+        .checked_mul(3)?;
+    if src.len() < expected_src {
+        return None;
+    }
+    let dst_len = (dst_w as usize)
+        .checked_mul(dst_h as usize)?
+        .checked_mul(3)?;
+    dst.resize(dst_len, 0);
+    for dy in 0..dst_h {
+        let sy = ((u64::from(dy) * u64::from(src_h)) / u64::from(dst_h))
+            .min(u64::from(src_h.saturating_sub(1))) as usize;
+        let src_row = sy.saturating_mul(src_w as usize).saturating_mul(3);
+        let dst_row = (dy as usize)
+            .saturating_mul(dst_w as usize)
+            .saturating_mul(3);
+        for dx in 0..dst_w {
+            let sx = ((u64::from(dx) * u64::from(src_w)) / u64::from(dst_w))
+                .min(u64::from(src_w.saturating_sub(1))) as usize;
+            let si = src_row.saturating_add(sx.saturating_mul(3));
+            let di = dst_row.saturating_add((dx as usize).saturating_mul(3));
+            if let (Some(sp), Some(dp)) = (src.get(si..si + 3), dst.get_mut(di..di + 3)) {
+                dp.copy_from_slice(sp);
+            }
+        }
+    }
+    Some((dst_w, dst_h))
 }
 
 fn publish_rgb24_frame(
@@ -1293,11 +1770,15 @@ fn publish_rgb24_frame(
 async fn start_camera_publisher(
     room: &Room,
     device_id: Option<DeviceId>,
+    effective_mode: EffectiveNetworkMode,
     shm_writer: Arc<Mutex<ShmVideoRing>>,
     audio_metrics: Arc<AudioIoMetrics>,
 ) -> Result<CameraPublisherHandle, String> {
     let is_synthetic = device_id.as_deref() == Some(SYNTHETIC_CAMERA_ID);
-    let (init_w, init_h) = if is_synthetic {
+    let is_survival = matches!(effective_mode, EffectiveNetworkMode::Survival);
+    let (init_w, init_h) = if is_survival {
+        (CAMERA_SURVIVAL_WIDTH, CAMERA_SURVIVAL_HEIGHT)
+    } else if is_synthetic {
         (SYNTHETIC_CAMERA_WIDTH, SYNTHETIC_CAMERA_HEIGHT)
     } else {
         (DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT)
@@ -1313,7 +1794,7 @@ async fn start_camera_publisher(
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_for_thread = Arc::clone(&stop_flag);
     let source_for_thread = video_source.clone();
-    let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(u32, u32), String>>(1);
 
     let join_handle = thread::Builder::new()
         .name("rudis-worker-camera".to_string())
@@ -1323,24 +1804,30 @@ async fn start_camera_publisher(
                 u_buf: Vec::new(),
                 v_buf: Vec::new(),
                 rgba_buf: Vec::new(),
+                scaled_rgb: Vec::new(),
             };
             if is_synthetic {
-                let _ = init_tx.send(Ok(()));
+                let (w, h) = if is_survival {
+                    (CAMERA_SURVIVAL_WIDTH, CAMERA_SURVIVAL_HEIGHT)
+                } else {
+                    (SYNTHETIC_CAMERA_WIDTH, SYNTHETIC_CAMERA_HEIGHT)
+                };
+                let _ = init_tx.send(Ok((w, h)));
                 let mut rgb_buf = Vec::new();
                 let mut frame_idx = 0_u64;
+                let interval = if is_survival {
+                    CAMERA_SURVIVAL_FRAME_INTERVAL
+                } else {
+                    SYNTHETIC_CAMERA_FRAME_INTERVAL
+                };
                 while !stop_for_thread.load(Ordering::Acquire) {
                     let t_cap = Instant::now();
-                    generate_synthetic_rgb24_frame(
-                        SYNTHETIC_CAMERA_WIDTH,
-                        SYNTHETIC_CAMERA_HEIGHT,
-                        frame_idx,
-                        &mut rgb_buf,
-                    );
+                    generate_synthetic_rgb24_frame(w, h, frame_idx, &mut rgb_buf);
                     frame_idx = frame_idx.wrapping_add(1);
                     publish_rgb24_frame(
                         &rgb_buf,
-                        SYNTHETIC_CAMERA_WIDTH,
-                        SYNTHETIC_CAMERA_HEIGHT,
+                        w,
+                        h,
                         &source_for_thread,
                         &shm_writer,
                         &mut scratch,
@@ -1349,7 +1836,7 @@ async fn start_camera_publisher(
                         &audio_metrics.video_capture_ms_bits,
                         t_cap.elapsed().as_secs_f32() * 1000.0,
                     );
-                    thread::sleep(SYNTHETIC_CAMERA_FRAME_INTERVAL);
+                    thread::sleep(interval);
                 }
                 return;
             }
@@ -1365,22 +1852,72 @@ async fn start_camera_publisher(
                 let _ = init_tx.send(Err(format!("camera stream failed: {err}")));
                 return;
             }
-            let _ = init_tx.send(Ok(()));
+            let cam_res = camera.resolution();
+            let actual_w = if cam_res.width() > 0 {
+                cam_res.width()
+            } else {
+                DEFAULT_CAPTURE_WIDTH
+            };
+            let actual_h = if cam_res.height() > 0 {
+                cam_res.height()
+            } else {
+                DEFAULT_CAPTURE_HEIGHT
+            };
+            let _ = init_tx.send(Ok((actual_w, actual_h)));
 
+            let mut last_survival_sent_at: Option<Instant> = None;
             while !stop_for_thread.load(Ordering::Acquire) {
                 match camera.frame() {
                     Ok(frame) => {
+                        let now = Instant::now();
+                        if is_survival
+                            && !last_survival_sent_at.is_none_or(|prev| {
+                                now.saturating_duration_since(prev)
+                                    >= CAMERA_SURVIVAL_FRAME_INTERVAL
+                            })
+                        {
+                            continue;
+                        }
                         let t_cap = Instant::now();
                         let res = frame.resolution();
                         if let Ok(decoded) = frame.decode_image::<RgbFormat>() {
-                            publish_rgb24_frame(
-                                decoded.as_raw(),
-                                res.width(),
-                                res.height(),
-                                &source_for_thread,
-                                &shm_writer,
-                                &mut scratch,
-                            );
+                            if is_survival
+                                && (res.width() > CAMERA_SURVIVAL_WIDTH
+                                    || res.height() > CAMERA_SURVIVAL_HEIGHT)
+                            {
+                                let mut scaled = std::mem::take(&mut scratch.scaled_rgb);
+                                if let Some((sw, sh)) = downscale_rgb24_fit(
+                                    decoded.as_raw(),
+                                    res.width(),
+                                    res.height(),
+                                    CAMERA_SURVIVAL_WIDTH,
+                                    CAMERA_SURVIVAL_HEIGHT,
+                                    &mut scaled,
+                                ) {
+                                    publish_rgb24_frame(
+                                        &scaled,
+                                        sw,
+                                        sh,
+                                        &source_for_thread,
+                                        &shm_writer,
+                                        &mut scratch,
+                                    );
+                                    last_survival_sent_at = Some(now);
+                                }
+                                scratch.scaled_rgb = scaled;
+                            } else {
+                                publish_rgb24_frame(
+                                    decoded.as_raw(),
+                                    res.width(),
+                                    res.height(),
+                                    &source_for_thread,
+                                    &shm_writer,
+                                    &mut scratch,
+                                );
+                                if is_survival {
+                                    last_survival_sent_at = Some(now);
+                                }
+                            }
                             AudioIoMetrics::store_opt_ms(
                                 &audio_metrics.video_capture_ms_bits,
                                 t_cap.elapsed().as_secs_f32() * 1000.0,
@@ -1400,8 +1937,8 @@ async fn start_camera_publisher(
         })
         .map_err(|err| format!("failed to spawn camera thread: {err}"))?;
 
-    match init_rx.recv() {
-        Ok(Ok(())) => {}
+    let (actual_w, actual_h) = match init_rx.recv() {
+        Ok(Ok(dims)) => dims,
         Ok(Err(err)) => {
             let _ = join_handle.join();
             return Err(err);
@@ -1410,14 +1947,11 @@ async fn start_camera_publisher(
             let _ = join_handle.join();
             return Err("camera thread exited during initialization".to_string());
         }
-    }
+    };
 
     let local_video =
         LocalVideoTrack::create_video_track("camera", RtcVideoSource::Native(video_source));
-    let publish_opts = TrackPublishOptions {
-        source: TrackSource::Camera,
-        ..Default::default()
-    };
+    let publish_opts = build_camera_publish_options(effective_mode, actual_w, actual_h);
     let pub_handle = match room
         .local_participant()
         .publish_track(LocalTrack::Video(local_video), publish_opts)
@@ -1514,6 +2048,9 @@ mod tests {
             let mut call = ActiveCall {
                 url: "wss://example.invalid".to_string(),
                 latest_token: "tok".to_string(),
+                effective_mode: EffectiveNetworkMode::Normal,
+                network_transport: NetworkTransportClass::Unknown,
+                probe_pending: false,
                 audio_in: Some("mic-A".to_string()),
                 audio_out: Some("spk-A".to_string()),
                 camera_device: None,
@@ -1521,6 +2058,7 @@ mod tests {
                 disconnected: false,
                 room: None,
                 audio_source: None,
+                mic_track_sid: None,
                 active_speakers: HashSet::new(),
                 audio_state: Arc::new(SharedAudioState::new(
                     VoiceMode::default(),
@@ -1543,6 +2081,7 @@ mod tests {
                 camera_handle: None,
                 remote_tracks: RemoteTrackRegistry::default(),
                 screen_share: ScreenShareManager::default(),
+                lowbw_data: LowBwDataEngine::new(Uuid::new_v4()),
                 screen_bitrate_tracker: ScreenBitrateTracker::default(),
                 last_screen_stats: ScreenEncoderStats::default(),
                 last_quality_transport: String::new(),
@@ -1602,5 +2141,113 @@ mod tests {
 
             let _ = std::fs::remove_file(&shm_path);
         });
+    }
+
+    #[test]
+    fn camera_publish_options_normal_has_nonempty_simulcast_layers_for_hd_and_vga() {
+        // HD (>= 960): 2 non-empty layers (320x180@45k/8fps, 640x360@200k/15fps).
+        let hd = build_camera_publish_options(EffectiveNetworkMode::Normal, 1280, 720);
+        assert_eq!(hd.source, TrackSource::Camera);
+        assert!(hd.simulcast);
+        let hd_layers = hd.simulcast_layers.expect("HD simulcast_layers");
+        assert_eq!(hd_layers.len(), 2);
+        assert_eq!((hd_layers[0].width, hd_layers[0].height), (320, 180));
+        assert_eq!(hd_layers[0].encoding.max_bitrate, 45_000);
+        assert!((hd_layers[0].encoding.max_framerate - 8.0).abs() < 1e-6);
+        assert_eq!((hd_layers[1].width, hd_layers[1].height), (640, 360));
+        assert_eq!(hd_layers[1].encoding.max_bitrate, 200_000);
+        assert!((hd_layers[1].encoding.max_framerate - 15.0).abs() < 1e-6);
+
+        // VGA (480 <= max < 960): 1 non-empty layer (320x180@45k/8fps), never Some(vec![]).
+        let vga = build_camera_publish_options(EffectiveNetworkMode::Normal, 640, 480);
+        assert!(vga.simulcast);
+        let vga_layers = vga.simulcast_layers.expect("VGA simulcast_layers");
+        assert_eq!(vga_layers.len(), 1);
+        assert_eq!((vga_layers[0].width, vga_layers[0].height), (320, 180));
+
+        // Small (< 480): simulcast disabled, simulcast_layers None (never Some(vec![])).
+        let tiny = build_camera_publish_options(EffectiveNetworkMode::Normal, 320, 240);
+        assert!(!tiny.simulcast);
+        assert!(tiny.simulcast_layers.is_none());
+    }
+
+    #[test]
+    fn camera_publish_options_survival_uses_320x180_8fps_48k_no_simulcast_no_fec_av1() {
+        let opts = build_camera_publish_options(EffectiveNetworkMode::Survival, 1280, 720);
+        assert_eq!(opts.source, TrackSource::Camera);
+        assert!(!opts.simulcast);
+        assert!(opts.simulcast_layers.is_none());
+        assert_eq!(opts.fec, FecProtection::DISABLED);
+        assert_eq!(opts.video_codec, VideoCodec::AV1);
+        let enc = opts.video_encoding.expect("survival camera encoding");
+        assert_eq!(enc.max_bitrate, 48_000);
+        assert!((enc.max_framerate - 8.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn room_options_disables_auto_subscribe_in_probe_and_survival_and_enables_dynacast() {
+        let normal = build_room_options(EffectiveNetworkMode::Normal, false);
+        assert!(normal.dynacast);
+        assert!(normal.auto_subscribe);
+
+        let probe = build_room_options(EffectiveNetworkMode::Normal, true);
+        assert!(probe.dynacast);
+        assert!(!probe.auto_subscribe);
+
+        let survival = build_room_options(EffectiveNetworkMode::Survival, false);
+        assert!(survival.dynacast);
+        assert!(!survival.auto_subscribe);
+
+        let survival_probe = build_room_options(EffectiveNetworkMode::Survival, true);
+        assert!(survival_probe.dynacast);
+        assert!(!survival_probe.auto_subscribe);
+    }
+
+    #[test]
+    fn mic_and_screen_audio_bitrate_profiles_normal_vs_survival() {
+        let mic_normal = build_mic_publish_options(EffectiveNetworkMode::Normal);
+        assert_eq!(mic_normal.source, TrackSource::Microphone);
+        assert!(mic_normal.dtx);
+        assert!(mic_normal.red);
+        assert_eq!(
+            mic_normal.audio_encoding.expect("mic normal").max_bitrate,
+            64_000
+        );
+
+        let mic_survival = build_mic_publish_options(EffectiveNetworkMode::Survival);
+        assert_eq!(mic_survival.source, TrackSource::Microphone);
+        assert!(mic_survival.dtx);
+        assert!(mic_survival.red);
+        assert_eq!(
+            mic_survival
+                .audio_encoding
+                .expect("mic survival")
+                .max_bitrate,
+            16_000
+        );
+
+        let screen_normal =
+            screen_share_remote::build_screen_audio_publish_options(EffectiveNetworkMode::Normal);
+        assert!(!screen_normal.dtx);
+        assert!(screen_normal.red);
+        assert_eq!(
+            screen_normal
+                .audio_encoding
+                .expect("screen normal")
+                .max_bitrate,
+            96_000
+        );
+
+        let screen_survival =
+            screen_share_remote::build_screen_audio_publish_options(EffectiveNetworkMode::Survival);
+        assert!(screen_survival.dtx);
+        assert!(screen_survival.red);
+        assert_eq!(
+            screen_survival
+                .audio_encoding
+                .expect("screen survival")
+                .max_bitrate,
+            24_000
+        );
     }
 }

@@ -31,10 +31,12 @@ use std::time::Duration;
 
 use rudis_core::traits::{
     AudioAppSourceInfo, BoxFuture, DeviceId, FrameSink, JoinParams, MediaDevice, MediaEngine,
-    MediaEngineError, MediaEvent, ScreenAudioMode, ScreenContentType, ScreenFrameRate,
-    ScreenResolution, ScreenShareConfig, ScreenSourceInfo, ScreenSourceKind, VoiceMode,
+    MediaEngineError, MediaEvent, RemoteVideoQuality, ScreenAudioMode, ScreenContentType,
+    ScreenFrameRate, ScreenResolution, ScreenShareConfig, ScreenSourceInfo, ScreenSourceKind,
+    TileScreenSubscription, VoiceMode,
 };
 use rudis_platform::process::ManagedChild;
+use rudis_proto::models::{EffectiveNetworkMode, NetworkTransportClass};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
@@ -90,6 +92,9 @@ struct EngineConfig {
     mic_muted: bool,
     deafened: bool,
     hw_h264_disabled: bool,
+    network_mode: EffectiveNetworkMode,
+    network_transport: NetworkTransportClass,
+    probe_pending: bool,
     peer_volumes: HashMap<Uuid, f32>,
     screen_volumes: HashMap<Uuid, f32>,
     shm_poll: ShmPollState,
@@ -565,6 +570,8 @@ impl LiveKitMediaEngine {
                 if let Some(active) = cfg.active_join.as_ref() {
                     params.with_video = active.with_video;
                     params.ai_noise_suppression = self.ai_noise_suppression.load(Ordering::Relaxed);
+                    params.effective_mode = active.effective_mode;
+                    params.probe_pending = active.probe_pending;
                 }
                 params.audio_in = cfg.audio_in.clone();
                 params.audio_out = cfg.audio_out.clone();
@@ -573,6 +580,8 @@ impl LiveKitMediaEngine {
                 cfg.audio_in = params.audio_in.clone();
                 cfg.audio_out = params.audio_out.clone();
                 cfg.camera = params.camera.clone();
+                cfg.network_mode = params.effective_mode;
+                cfg.probe_pending = params.probe_pending;
             }
             cfg.latest_token = Some(params.token.clone());
             cfg.voice_mode = sanitize_voice_mode(cfg.voice_mode);
@@ -607,6 +616,8 @@ impl LiveKitMediaEngine {
             input_gain: self.input_gain(),
             master_output_volume: self.master_output_volume(),
             ai_noise_suppression: params.ai_noise_suppression,
+            effective_mode: params.effective_mode,
+            probe_pending: params.probe_pending,
         });
         if hw_h264_disabled {
             startup_cmds.push(WorkerCommand::SetHwH264Disabled { disabled: true });
@@ -1273,6 +1284,80 @@ impl MediaEngine for LiveKitMediaEngine {
             reset_cached_ptt_if_active(&mut cfg.voice_mode);
         }
         forward_to_worker_guard(&mut guard, &WorkerCommand::ForcePttRelease).map(|_| ())
+    }
+
+    fn set_network_profile(
+        &self,
+        mode: EffectiveNetworkMode,
+        transport: NetworkTransportClass,
+        probe_pending: bool,
+    ) -> Result<(), MediaEngineError> {
+        self.with_worker_forwarded(
+            &WorkerCommand::SetNetworkProfile {
+                mode,
+                transport,
+                probe_pending,
+            },
+            || {
+                if let Ok(mut cfg) = self.config.lock() {
+                    cfg.network_mode = mode;
+                    cfg.network_transport = transport;
+                    cfg.probe_pending = probe_pending;
+                    if let Some(active) = cfg.active_join.as_mut() {
+                        active.effective_mode = mode;
+                        active.probe_pending = probe_pending;
+                    }
+                }
+            },
+        )
+    }
+
+    fn set_remote_track_subscription(
+        &self,
+        user_id: Uuid,
+        track_sid: &str,
+        subscribed: bool,
+        quality: Option<RemoteVideoQuality>,
+        disable_fec: bool,
+    ) -> Result<(), MediaEngineError> {
+        let _ = self.forward_to_worker_if_active(&WorkerCommand::SetRemoteTrackSubscription {
+            user_id,
+            track_sid: track_sid.to_string(),
+            subscribed,
+            quality,
+            disable_fec,
+        })?;
+        Ok(())
+    }
+
+    fn set_tile_screen_subscription(
+        &self,
+        sub: Option<TileScreenSubscription>,
+    ) -> Result<(), MediaEngineError> {
+        let _ = self.forward_to_worker_if_active(&WorkerCommand::SetTileScreenSubscription {
+            subscription: sub,
+        })?;
+        Ok(())
+    }
+
+    fn send_room_data(
+        &self,
+        topic: &str,
+        payload: Vec<u8>,
+        reliable: bool,
+        destination_identities: Vec<Uuid>,
+    ) -> Result<(), MediaEngineError> {
+        let _ = self.forward_to_worker_if_active(&WorkerCommand::SendRoomData {
+            topic: topic.to_string(),
+            payload,
+            reliable,
+            destination_identities,
+        })?;
+        Ok(())
+    }
+
+    fn set_hw_h264_disabled(&self, disabled: bool) -> Result<(), MediaEngineError> {
+        Self::set_hw_h264_disabled(self, disabled)
     }
 
     fn subscribe_events(&self) -> broadcast::Receiver<MediaEvent> {
@@ -3246,6 +3331,93 @@ fn main() {
             assert_eq!(active.audio_out, None);
             assert_eq!(active.camera, None);
         }
+
+        engine.leave_room().await.expect("leave mock worker");
+    }
+
+    #[tokio::test]
+    async fn refresh_token_worker_restart_preserves_network_profile_and_replays_hw_h264_disabled() {
+        let mock = spawn_lib_mock_worker("lowbw-restart");
+        let engine = LiveKitMediaEngine::with_worker_binary(mock.bin_path.clone());
+        let local_user_id = Uuid::new_v4();
+
+        engine
+            .set_hw_h264_disabled(true)
+            .expect("set hw_h264_disabled before join");
+        engine
+            .join_room(JoinParams {
+                url: "wss://livekit.example.invalid".to_string(),
+                token: "initial-token".to_string(),
+                local_user_id,
+                with_video: false,
+                audio_in: None,
+                audio_out: None,
+                camera: None,
+                ai_noise_suppression: true,
+                effective_mode: EffectiveNetworkMode::Normal,
+                probe_pending: true,
+            })
+            .await
+            .expect("join with mock worker");
+
+        engine
+            .set_network_profile(
+                EffectiveNetworkMode::Survival,
+                NetworkTransportClass::Cellular,
+                false,
+            )
+            .expect("set_network_profile");
+
+        // Kill the worker to force restart path inside refresh_token.
+        {
+            let mut guard = engine.worker.lock().expect("worker lock");
+            if let Some(session) = guard.as_mut() {
+                session.shutdown();
+            }
+        }
+        let _ = std::fs::write(&mock.log_path, "");
+
+        engine
+            .refresh_token("refreshed-survival-token".to_string())
+            .await
+            .expect("refresh_token restarts dead worker");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let cmds = loop {
+            if let Ok(content) = std::fs::read_to_string(&mock.log_path) {
+                let parsed: Vec<WorkerCommand> = content
+                    .lines()
+                    .filter_map(|line| decode_json_line::<WorkerCommand>(line).ok())
+                    .collect();
+                if parsed.len() >= 2 {
+                    break parsed;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for restarted startup_cmds"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+
+        assert!(
+            matches!(
+                &cmds[0],
+                WorkerCommand::Join {
+                    token,
+                    effective_mode: EffectiveNetworkMode::Survival,
+                    probe_pending: false,
+                    ..
+                } if token == "refreshed-survival-token"
+            ),
+            "expected restarted Join to preserve Survival profile, got {:?}",
+            cmds[0]
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, WorkerCommand::SetHwH264Disabled { disabled: true })),
+            "expected SetHwH264Disabled(true) replay in startup_cmds, got {cmds:?}"
+        );
 
         engine.leave_room().await.expect("leave mock worker");
     }

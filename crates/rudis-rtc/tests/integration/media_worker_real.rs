@@ -10,6 +10,7 @@ use rudis_core::traits::{
     ScreenResolution, ScreenShareConfig, ScreenSourceKind, VoiceMode,
 };
 use rudis_platform::ManagedChild;
+use rudis_proto::models::EffectiveNetworkMode;
 use rudis_rtc::LiveKitMediaEngine;
 use rudis_rtc::ipc::{
     MAX_IPC_LINE_BYTES, SYNTHETIC_AUDIO_INPUT_ID, SYNTHETIC_AUDIO_OUTPUT_ID, SYNTHETIC_SCREEN_ID,
@@ -172,6 +173,8 @@ fn join_cmd_for_shm(shm_path: &Path) -> WorkerCommand {
         input_gain: 1.0,
         master_output_volume: 1.0,
         ai_noise_suppression: true,
+        effective_mode: EffectiveNetworkMode::Normal,
+        probe_pending: false,
     }
 }
 
@@ -243,6 +246,8 @@ fn real_media_worker_join_shm_validation_idle_screen_share_and_clean_leave() {
         input_gain: 1.0,
         master_output_volume: 1.0,
         ai_noise_suppression: true,
+        effective_mode: EffectiveNetworkMode::Normal,
+        probe_pending: false,
     });
     match worker.recv_event(EVENT_TIMEOUT) {
         WorkerEvent::Error { message } => {
@@ -274,6 +279,8 @@ fn real_media_worker_join_shm_validation_idle_screen_share_and_clean_leave() {
         input_gain: 1.0,
         master_output_volume: 1.0,
         ai_noise_suppression: true,
+        effective_mode: EffectiveNetworkMode::Normal,
+        probe_pending: false,
     });
     match worker.recv_event(EVENT_TIMEOUT) {
         WorkerEvent::Error { message } => {

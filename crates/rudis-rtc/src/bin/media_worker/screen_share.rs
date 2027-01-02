@@ -15,6 +15,7 @@ use rudis_core::traits::{
     MediaEngineError, ScreenAudioMode, ScreenContentType, ScreenFrameRate, ScreenResolution,
     ScreenShareConfig,
 };
+use rudis_proto::models::EffectiveNetworkMode;
 use tokio::sync::mpsc;
 
 use rudis_rtc::ipc::{ShmVideoRing, WorkerEvent};
@@ -24,6 +25,7 @@ use rudis_rtc::screen_capture::{
 };
 use rudis_rtc::video::DropOldestFrameQueue;
 
+use super::lowbw_data::TileEncoderHook;
 use super::screen_share_remote::{
     CaptureScratch, PendingPublishGuard, RepublishAction, ScreenAudioPublisher, ScreenGenTracker,
     ScreenRoomOps, ScreenVideoPublisher, drain_capture_audio, frame_interval_for_fps,
@@ -120,16 +122,28 @@ pub(super) struct CaptureSession {
     audio_pump_task: Option<tokio::task::JoinHandle<()>>,
 }
 
+pub(super) struct CaptureSessionOutputs {
+    pub(super) video_source: NativeVideoSource,
+    pub(super) audio_source: Option<NativeAudioSource>,
+    pub(super) shm_writer: Arc<Mutex<ShmVideoRing>>,
+    pub(super) tile_encoder: Option<TileEncoderHook>,
+    pub(super) internal_tx: mpsc::UnboundedSender<ScreenInternalEvent>,
+}
+
 impl CaptureSession {
     pub(super) fn start(
         mut session: Box<dyn ScreenCaptureSession>,
         config: &ScreenShareConfig,
         generation: u64,
-        video_source: NativeVideoSource,
-        audio_source: Option<NativeAudioSource>,
-        shm_writer: Arc<Mutex<ShmVideoRing>>,
-        internal_tx: mpsc::UnboundedSender<ScreenInternalEvent>,
+        outputs: CaptureSessionOutputs,
     ) -> Result<Self, String> {
+        let CaptureSessionOutputs {
+            video_source,
+            audio_source,
+            shm_writer,
+            tile_encoder,
+            internal_tx,
+        } = outputs;
         let stop_flag = Arc::new(AtomicBool::new(false));
         let video_sink = Arc::new(Mutex::new(Some(video_source)));
         let (audio_tx_slot, audio_pump_task) = match audio_source {
@@ -155,7 +169,6 @@ impl CaptureSession {
                 let mut scratch = CaptureScratch::default();
                 let mut pace_interval = frame_interval_for_fps(target_fps);
                 let mut next_pace_at = Instant::now();
-                let mut last_preview_at: Option<Instant> = None;
 
                 while !stop_for_thread.load(Ordering::Acquire) {
                     while let Ok(msg) = ctrl_rx.try_recv() {
@@ -225,8 +238,8 @@ impl CaptureSession {
                             target_res,
                             &video_sink_t,
                             &shm_writer,
+                            tile_encoder.as_ref(),
                             &mut scratch,
-                            &mut last_preview_at,
                             now,
                         );
                     }
@@ -352,6 +365,8 @@ pub(super) struct ScreenShareManager {
     pending_update_video_dirty: bool,
     pending_update_audio_dirty: bool,
     pending_audio_torn_down: Arc<AtomicBool>,
+    effective_mode: EffectiveNetworkMode,
+    tile_encoder: Option<TileEncoderHook>,
 }
 
 impl Drop for ScreenShareManager {
@@ -371,6 +386,14 @@ impl ScreenShareManager {
         self.pending_update_video_dirty = false;
         self.pending_update_audio_dirty = false;
         self.pending_audio_torn_down.store(false, Ordering::Release);
+    }
+
+    pub(super) fn set_effective_mode(&mut self, mode: EffectiveNetworkMode) {
+        self.effective_mode = mode;
+    }
+
+    pub(super) fn set_tile_encoder(&mut self, hook: TileEncoderHook) {
+        self.tile_encoder = Some(hook);
     }
 
     pub(super) fn has_active_share(&self) -> bool {
@@ -500,7 +523,7 @@ impl ScreenShareManager {
 
         let (mut audio_pub, mut audio_src) = (None, None);
         if session.is_audio_active() {
-            match publish_screen_audio(room).await {
+            match publish_screen_audio(room, self.effective_mode).await {
                 Ok((p, s)) => (audio_pub, audio_src) = (Some(p), Some(s)),
                 Err(err) => {
                     if let Err(rollback_err) = session.update_audio_mode(ScreenAudioMode::None) {
@@ -520,10 +543,13 @@ impl ScreenShareManager {
             session,
             &config,
             outcome.generation,
-            video_source,
-            audio_src,
-            shm_writer,
-            internal_tx,
+            CaptureSessionOutputs {
+                video_source,
+                audio_source: audio_src,
+                shm_writer,
+                tile_encoder: self.tile_encoder.clone(),
+                internal_tx,
+            },
         ) {
             Ok(cap) => cap,
             Err(err) => {
@@ -603,6 +629,7 @@ impl ScreenShareManager {
         let old_video_sid = active.video.sid.clone();
         let mut old_audio_sid = active.audio.as_ref().map(|a| a.sid.clone());
         let pending_audio_torn_down = Arc::clone(&self.pending_audio_torn_down);
+        let effective_mode = self.effective_mode;
         self.pending_update_video_dirty = video_changed;
         self.pending_update_audio_dirty = audio_changed;
         self.pending_task = Some(tokio::spawn(async move {
@@ -782,7 +809,7 @@ impl ScreenShareManager {
                 match audio_ctrl_res {
                     Ok((audio_active, unavailable_reason)) => {
                         if audio_active {
-                            match publish_screen_audio(room.as_ref()).await {
+                            match publish_screen_audio(room.as_ref(), effective_mode).await {
                                 Ok((audio_pub, audio_src)) => {
                                     guard.audio_sid = Some(audio_pub.sid.clone());
                                     new_audio = Some((audio_pub, audio_src));

@@ -1,0 +1,790 @@
+//! LiveKit DataChannel security guard and in-worker `TileEncoder`/`TileDecoder` engine
+//! for `rudis.lowbw.v1` and `rudis.screen_tile.v1`.
+//!
+//! Video tile packets stay strictly inside `rudis-media-worker` (never routed through
+//! JSON stdio IPC) and decoded opaque `RGBA8` frames are written directly to `ShmVideoRing`
+//! under `VideoSlot::RemoteScreen`.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rudis_core::traits::{TileScreenSubscription, VideoSlot};
+use rudis_media::tile_codec::{
+    MAX_TILE_PACKET_RECV, PACKET_TYPE_ACK, PACKET_TYPE_BATCH, TILE_MAGIC, TileDecoder, TileEncoder,
+    TileSubscriberParams,
+};
+use rudis_proto::lowbw::{LOWBW_DATA_TOPIC, LowBwControlMessage, SCREEN_TILE_DATA_TOPIC};
+use rudis_rtc::ipc::{ShmVideoRing, WorkerEvent};
+use uuid::Uuid;
+
+pub(super) const LOWBW_CONTROL_MAX_BYTES: usize = 2048;
+pub(super) const LOWBW_CONTROL_MAX_PKT_PER_SEC: u32 = 10;
+pub(super) const SCREEN_TILE_MAX_RECV_BYTES: usize = MAX_TILE_PACKET_RECV;
+pub(super) const SCREEN_TILE_MAX_PKT_PER_SEC: u32 = 60;
+pub(super) const TILE_PACING_INTERVAL: Duration = Duration::from_millis(60);
+
+const RATE_WINDOW_DURATION: Duration = Duration::from_secs(1);
+const RATE_WARN_COOLDOWN: Duration = Duration::from_secs(5);
+const MAX_TRACKED_RATE_WINDOWS: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum ValidatedTopic {
+    LowBwControl,
+    ScreenTile,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DataGuardReject {
+    MissingOrInvalidSender,
+    UnknownTopic,
+    Oversized,
+    RateLimited,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RateWindow {
+    window_start: Instant,
+    count: u32,
+}
+
+/// Validates incoming LiveKit `DataReceived` packets against the security invariants:
+/// - Trusts ONLY `participant.identity` from LiveKit, parsed as a valid UUID.
+/// - Enforces strict topic whitelist (`rudis.lowbw.v1`, `rudis.screen_tile.v1`).
+/// - Enforces payload byte limits (`<= 2048 B` control, `<= 1400 B` screen tiles).
+/// - Enforces per-sender per-topic rate limits (`<= 10 pkt/s` control, `<= 60 pkt/s` screen tiles).
+#[derive(Default)]
+pub(super) struct DataChannelGuard {
+    windows: HashMap<(Uuid, ValidatedTopic), RateWindow>,
+}
+
+impl DataChannelGuard {
+    pub(super) fn validate(
+        &mut self,
+        participant_identity: Option<&str>,
+        topic: Option<&str>,
+        payload: &[u8],
+        now: Instant,
+    ) -> Result<(Uuid, ValidatedTopic), DataGuardReject> {
+        let sender_str = participant_identity.ok_or(DataGuardReject::MissingOrInvalidSender)?;
+        let sender_id = Uuid::parse_str(sender_str.trim())
+            .map_err(|_| DataGuardReject::MissingOrInvalidSender)?;
+
+        let (validated_topic, max_bytes, max_pkt_per_sec) = match topic {
+            Some(LOWBW_DATA_TOPIC) => (
+                ValidatedTopic::LowBwControl,
+                LOWBW_CONTROL_MAX_BYTES,
+                LOWBW_CONTROL_MAX_PKT_PER_SEC,
+            ),
+            Some(SCREEN_TILE_DATA_TOPIC) => (
+                ValidatedTopic::ScreenTile,
+                SCREEN_TILE_MAX_RECV_BYTES,
+                SCREEN_TILE_MAX_PKT_PER_SEC,
+            ),
+            _ => return Err(DataGuardReject::UnknownTopic),
+        };
+
+        if payload.len() > max_bytes {
+            return Err(DataGuardReject::Oversized);
+        }
+
+        if self.windows.len() > MAX_TRACKED_RATE_WINDOWS {
+            self.windows.retain(|_, w| {
+                now.saturating_duration_since(w.window_start)
+                    < RATE_WINDOW_DURATION.saturating_mul(2)
+            });
+        }
+
+        let entry = self
+            .windows
+            .entry((sender_id, validated_topic))
+            .or_insert(RateWindow {
+                window_start: now,
+                count: 0,
+            });
+        if now.saturating_duration_since(entry.window_start) >= RATE_WINDOW_DURATION {
+            entry.window_start = now;
+            entry.count = 0;
+        }
+        if entry.count >= max_pkt_per_sec {
+            return Err(DataGuardReject::RateLimited);
+        }
+        entry.count = entry.count.saturating_add(1);
+
+        Ok((sender_id, validated_topic))
+    }
+
+    pub(super) fn clear_sender(&mut self, sender_id: Uuid) {
+        self.windows
+            .remove(&(sender_id, ValidatedTopic::LowBwControl));
+        self.windows
+            .remove(&(sender_id, ValidatedTopic::ScreenTile));
+    }
+}
+
+/// Lock-free-checked hook shared with the screen-share capture thread.
+///
+/// When zero `Survival` subscribers are active, [`Self::has_subscribers`] returns `false`
+/// via a single atomic load without locking or allocating.
+#[derive(Clone)]
+pub(super) struct TileEncoderHook {
+    has_subscribers: Arc<AtomicBool>,
+    encoder: Arc<Mutex<TileEncoder>>,
+}
+
+impl TileEncoderHook {
+    pub(super) fn new() -> Self {
+        Self {
+            has_subscribers: Arc::new(AtomicBool::new(false)),
+            encoder: Arc::new(Mutex::new(TileEncoder::new())),
+        }
+    }
+
+    #[must_use]
+    pub(super) fn has_subscribers(&self) -> bool {
+        self.has_subscribers.load(Ordering::Acquire)
+    }
+
+    pub(super) fn push_frame_rgba(&self, rgba: &[u8], w: u32, h: u32, now: Instant) {
+        if !self.has_subscribers() {
+            return;
+        }
+        if let Ok(mut enc) = self.encoder.lock() {
+            enc.push_frame_rgba(rgba, w, h, now);
+            self.has_subscribers
+                .store(enc.has_subscribers(), Ordering::Release);
+        }
+    }
+
+    fn on_want_tiles(&self, sender_id: Uuid, params: TileSubscriberParams, now: Instant) {
+        if let Ok(mut enc) = self.encoder.lock() {
+            enc.on_want_tiles(sender_id, params, now);
+            self.has_subscribers
+                .store(enc.has_subscribers(), Ordering::Release);
+        }
+    }
+
+    fn on_stop_tiles(&self, sender_id: Uuid) {
+        if let Ok(mut enc) = self.encoder.lock() {
+            enc.on_stop_tiles(sender_id);
+            self.has_subscribers
+                .store(enc.has_subscribers(), Ordering::Release);
+        }
+    }
+
+    fn on_tile_ack(&self, sender_id: Uuid, payload: &[u8], now: Instant) {
+        if let Ok(mut enc) = self.encoder.lock() {
+            enc.on_tile_ack(sender_id, payload, now);
+            self.has_subscribers
+                .store(enc.has_subscribers(), Ordering::Release);
+        }
+    }
+
+    fn poll_outgoing_packets(&self, speech_active: bool, now: Instant) -> Vec<(Uuid, Vec<u8>)> {
+        if !self.has_subscribers() {
+            return Vec::new();
+        }
+        let Ok(mut enc) = self.encoder.lock() else {
+            return Vec::new();
+        };
+        let packets = enc.poll_outgoing_packets(speech_active, now);
+        self.has_subscribers
+            .store(enc.has_subscribers(), Ordering::Release);
+        packets
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct OutgoingDataPacket {
+    pub(super) topic: &'static str,
+    pub(super) payload: Vec<u8>,
+    pub(super) reliable: bool,
+    pub(super) destination_identities: Vec<Uuid>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum DataReceivedAction {
+    Handled,
+    Dropped(DataGuardReject),
+    InvalidPayload,
+    ForwardToCore(WorkerEvent),
+}
+
+/// Manages LiveKit DataChannel validation, `WantScreenTiles`/`StopScreenTiles` interception,
+/// `TileEncoder` subscriber state, `TileDecoder` SHM output, and outgoing packet pacing.
+pub(super) struct LowBwDataEngine {
+    local_user_id: Uuid,
+    guard: DataChannelGuard,
+    encoder_hook: TileEncoderHook,
+    decoder: TileDecoder,
+    active_subscription: Option<TileScreenSubscription>,
+    last_warn_at: Option<Instant>,
+}
+
+impl LowBwDataEngine {
+    pub(super) fn new(local_user_id: Uuid) -> Self {
+        Self {
+            local_user_id,
+            guard: DataChannelGuard::default(),
+            encoder_hook: TileEncoderHook::new(),
+            decoder: TileDecoder::new(),
+            active_subscription: None,
+            last_warn_at: None,
+        }
+    }
+
+    #[must_use]
+    pub(super) fn encoder_hook(&self) -> TileEncoderHook {
+        self.encoder_hook.clone()
+    }
+
+    #[must_use]
+    pub(super) fn needs_pacing(&self) -> bool {
+        self.encoder_hook.has_subscribers() || self.active_subscription.is_some()
+    }
+
+    pub(super) fn set_tile_subscription(
+        &mut self,
+        sub: Option<TileScreenSubscription>,
+    ) -> Vec<OutgoingDataPacket> {
+        let mut outgoing = Vec::new();
+        let prev_sharer = self.active_subscription.as_ref().map(|s| s.sharer_id);
+        let next_sharer = sub.as_ref().map(|s| s.sharer_id);
+
+        if let Some(old_id) = prev_sharer
+            && next_sharer != Some(old_id)
+        {
+            self.decoder.reset();
+            if let Ok(payload) = serde_json::to_vec(&LowBwControlMessage::StopScreenTiles {
+                target_user_id: old_id,
+            }) {
+                outgoing.push(OutgoingDataPacket {
+                    topic: LOWBW_DATA_TOPIC,
+                    payload,
+                    reliable: true,
+                    destination_identities: vec![old_id],
+                });
+            }
+        }
+
+        if let Some(next) = sub {
+            if prev_sharer != Some(next.sharer_id) {
+                self.decoder.reset();
+            }
+            if let Ok(payload) = serde_json::to_vec(&LowBwControlMessage::WantScreenTiles {
+                target_user_id: next.sharer_id,
+                max_w: next.max_w,
+                max_h: next.max_h,
+                budget_kbps: next.budget_kbps,
+            }) {
+                outgoing.push(OutgoingDataPacket {
+                    topic: LOWBW_DATA_TOPIC,
+                    payload,
+                    reliable: true,
+                    destination_identities: vec![next.sharer_id],
+                });
+            }
+            self.active_subscription = Some(next);
+        } else {
+            self.decoder.reset();
+            self.active_subscription = None;
+        }
+
+        outgoing
+    }
+
+    pub(super) fn resend_active_subscription(&self) -> Option<OutgoingDataPacket> {
+        let sub = self.active_subscription.as_ref()?;
+        let payload = serde_json::to_vec(&LowBwControlMessage::WantScreenTiles {
+            target_user_id: sub.sharer_id,
+            max_w: sub.max_w,
+            max_h: sub.max_h,
+            budget_kbps: sub.budget_kbps,
+        })
+        .ok()?;
+        Some(OutgoingDataPacket {
+            topic: LOWBW_DATA_TOPIC,
+            payload,
+            reliable: true,
+            destination_identities: vec![sub.sharer_id],
+        })
+    }
+
+    pub(super) fn on_participant_disconnected(&mut self, user_id: Uuid) {
+        self.guard.clear_sender(user_id);
+        self.encoder_hook.on_stop_tiles(user_id);
+        if self
+            .active_subscription
+            .as_ref()
+            .is_some_and(|s| s.sharer_id == user_id)
+        {
+            self.decoder.reset();
+            self.active_subscription = None;
+        }
+    }
+
+    pub(super) fn on_data_received(
+        &mut self,
+        participant_identity: Option<&str>,
+        topic: Option<&str>,
+        payload: &[u8],
+        shm_writer: &Arc<Mutex<ShmVideoRing>>,
+        now: Instant,
+    ) -> DataReceivedAction {
+        let (sender_id, validated_topic) =
+            match self
+                .guard
+                .validate(participant_identity, topic, payload, now)
+            {
+                Ok(v) => v,
+                Err(reject) => {
+                    self.warn_rate_limited(now, format!("dropped DataChannel packet: {reject:?}"));
+                    return DataReceivedAction::Dropped(reject);
+                }
+            };
+
+        match validated_topic {
+            ValidatedTopic::LowBwControl => {
+                let Ok(msg) = serde_json::from_slice::<LowBwControlMessage>(payload) else {
+                    self.warn_rate_limited(
+                        now,
+                        format!("dropped invalid JSON on {LOWBW_DATA_TOPIC} from {sender_id}"),
+                    );
+                    return DataReceivedAction::InvalidPayload;
+                };
+                match msg {
+                    LowBwControlMessage::WantScreenTiles {
+                        target_user_id,
+                        max_w,
+                        max_h,
+                        budget_kbps,
+                    } => {
+                        if target_user_id == self.local_user_id {
+                            self.encoder_hook.on_want_tiles(
+                                sender_id,
+                                TileSubscriberParams {
+                                    max_w,
+                                    max_h,
+                                    budget_kbps,
+                                },
+                                now,
+                            );
+                        }
+                        DataReceivedAction::Handled
+                    }
+                    LowBwControlMessage::StopScreenTiles { target_user_id } => {
+                        if target_user_id == self.local_user_id {
+                            self.encoder_hook.on_stop_tiles(sender_id);
+                        }
+                        DataReceivedAction::Handled
+                    }
+                    LowBwControlMessage::PeerModeAnnounce { .. } => {
+                        DataReceivedAction::ForwardToCore(WorkerEvent::RoomDataReceived {
+                            sender_id,
+                            topic: LOWBW_DATA_TOPIC.to_string(),
+                            payload: payload.to_vec(),
+                        })
+                    }
+                }
+            }
+            ValidatedTopic::ScreenTile => {
+                if payload.len() < 3 || payload[..2] != TILE_MAGIC {
+                    self.warn_rate_limited(
+                        now,
+                        format!(
+                            "dropped malformed {SCREEN_TILE_DATA_TOPIC} packet from {sender_id}"
+                        ),
+                    );
+                    return DataReceivedAction::InvalidPayload;
+                }
+                match payload[2] {
+                    PACKET_TYPE_ACK => {
+                        self.encoder_hook.on_tile_ack(sender_id, payload, now);
+                        DataReceivedAction::Handled
+                    }
+                    PACKET_TYPE_BATCH => {
+                        if self
+                            .active_subscription
+                            .as_ref()
+                            .is_none_or(|s| s.sharer_id != sender_id)
+                        {
+                            return DataReceivedAction::InvalidPayload;
+                        }
+                        match self.decoder.on_packet(payload, now) {
+                            Ok(true) => {
+                                if let Some((rgba, w, h)) = self.decoder.rgba_frame()
+                                    && let Ok(mut writer) = shm_writer.lock()
+                                {
+                                    let _ = writer.write_frame(
+                                        VideoSlot::RemoteScreen(sender_id),
+                                        w,
+                                        h,
+                                        rgba,
+                                    );
+                                }
+                                DataReceivedAction::Handled
+                            }
+                            Ok(false) => DataReceivedAction::Handled,
+                            Err(err) => {
+                                self.warn_rate_limited(
+                                    now,
+                                    format!("dropped invalid TileBatch from {sender_id}: {err}"),
+                                );
+                                DataReceivedAction::InvalidPayload
+                            }
+                        }
+                    }
+                    _ => DataReceivedAction::InvalidPayload,
+                }
+            }
+        }
+    }
+
+    pub(super) fn poll_outgoing(
+        &mut self,
+        speech_active: bool,
+        now: Instant,
+    ) -> Vec<OutgoingDataPacket> {
+        let mut outgoing = Vec::new();
+        for (sub_id, pkt) in self.encoder_hook.poll_outgoing_packets(speech_active, now) {
+            outgoing.push(OutgoingDataPacket {
+                topic: SCREEN_TILE_DATA_TOPIC,
+                payload: pkt,
+                reliable: false,
+                destination_identities: vec![sub_id],
+            });
+        }
+        if let Some(sub) = self.active_subscription.as_ref()
+            && let Some(ack_pkt) = self.decoder.take_pending_ack(now)
+        {
+            outgoing.push(OutgoingDataPacket {
+                topic: SCREEN_TILE_DATA_TOPIC,
+                payload: ack_pkt,
+                reliable: false,
+                destination_identities: vec![sub.sharer_id],
+            });
+        }
+        outgoing
+    }
+
+    fn warn_rate_limited(&mut self, now: Instant, msg: String) {
+        if self
+            .last_warn_at
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= RATE_WARN_COOLDOWN)
+        {
+            self.last_warn_at = Some(now);
+            tracing::warn!("{msg}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rudis_proto::models::EffectiveNetworkMode;
+
+    fn temp_shm_ring() -> (std::path::PathBuf, Arc<Mutex<ShmVideoRing>>) {
+        let path = std::env::temp_dir().join(format!("rudis-lowbw-test-{}.shm", Uuid::new_v4()));
+        let ring = ShmVideoRing::create(path.clone(), 4, 320 * 240 * 4).expect("create shm ring");
+        (path, Arc::new(Mutex::new(ring)))
+    }
+
+    #[test]
+    fn data_channel_guard_rejects_missing_or_invalid_uuid_unknown_topic_oversized_and_rate_limit() {
+        let mut guard = DataChannelGuard::default();
+        let now = Instant::now();
+        let sender = Uuid::new_v4();
+        let sender_str = sender.to_string();
+
+        // Missing / invalid UUID participant.identity rejected.
+        assert_eq!(
+            guard.validate(None, Some(LOWBW_DATA_TOPIC), b"{}", now),
+            Err(DataGuardReject::MissingOrInvalidSender)
+        );
+        assert_eq!(
+            guard.validate(Some("not-a-uuid"), Some(LOWBW_DATA_TOPIC), b"{}", now),
+            Err(DataGuardReject::MissingOrInvalidSender)
+        );
+
+        // Unknown / missing topic rejected.
+        assert_eq!(
+            guard.validate(Some(&sender_str), None, b"{}", now),
+            Err(DataGuardReject::UnknownTopic)
+        );
+        assert_eq!(
+            guard.validate(Some(&sender_str), Some("rudis.evil.v1"), b"{}", now),
+            Err(DataGuardReject::UnknownTopic)
+        );
+
+        // Oversized payloads rejected.
+        let oversized_ctrl = vec![b'a'; LOWBW_CONTROL_MAX_BYTES + 1];
+        assert_eq!(
+            guard.validate(
+                Some(&sender_str),
+                Some(LOWBW_DATA_TOPIC),
+                &oversized_ctrl,
+                now
+            ),
+            Err(DataGuardReject::Oversized)
+        );
+        let oversized_tile = vec![0u8; SCREEN_TILE_MAX_RECV_BYTES + 1];
+        assert_eq!(
+            guard.validate(
+                Some(&sender_str),
+                Some(SCREEN_TILE_DATA_TOPIC),
+                &oversized_tile,
+                now
+            ),
+            Err(DataGuardReject::Oversized)
+        );
+
+        // Control rate limit: 10 pkt/s allowed, 11th rejected in same second.
+        for _ in 0..LOWBW_CONTROL_MAX_PKT_PER_SEC {
+            assert_eq!(
+                guard.validate(Some(&sender_str), Some(LOWBW_DATA_TOPIC), b"{}", now),
+                Ok((sender, ValidatedTopic::LowBwControl))
+            );
+        }
+        assert_eq!(
+            guard.validate(Some(&sender_str), Some(LOWBW_DATA_TOPIC), b"{}", now),
+            Err(DataGuardReject::RateLimited)
+        );
+
+        // Screen tile rate limit: 60 pkt/s allowed, 61st rejected in same second.
+        for _ in 0..SCREEN_TILE_MAX_PKT_PER_SEC {
+            assert_eq!(
+                guard.validate(
+                    Some(&sender_str),
+                    Some(SCREEN_TILE_DATA_TOPIC),
+                    b"RT\x01",
+                    now
+                ),
+                Ok((sender, ValidatedTopic::ScreenTile))
+            );
+        }
+        assert_eq!(
+            guard.validate(
+                Some(&sender_str),
+                Some(SCREEN_TILE_DATA_TOPIC),
+                b"RT\x01",
+                now
+            ),
+            Err(DataGuardReject::RateLimited)
+        );
+
+        // Next second resets window.
+        let next_sec = now + Duration::from_secs(1);
+        assert_eq!(
+            guard.validate(Some(&sender_str), Some(LOWBW_DATA_TOPIC), b"{}", next_sec),
+            Ok((sender, ValidatedTopic::LowBwControl))
+        );
+    }
+
+    #[test]
+    fn tile_decoder_writes_opaque_rgba8_directly_to_shm_video_ring() {
+        let (shm_path, shm_writer) = temp_shm_ring();
+        let sharer_id = Uuid::new_v4();
+        let viewer_id = Uuid::new_v4();
+        let t0 = Instant::now();
+
+        let mut sender_engine = LowBwDataEngine::new(sharer_id);
+        let mut viewer_engine = LowBwDataEngine::new(viewer_id);
+
+        // Viewer subscribes to sharer -> emits WantScreenTiles.
+        let want_pkts = viewer_engine.set_tile_subscription(Some(TileScreenSubscription {
+            sharer_id,
+            max_w: 160,
+            max_h: 90,
+            budget_kbps: 120,
+        }));
+        assert_eq!(want_pkts.len(), 1);
+        assert_eq!(want_pkts[0].topic, LOWBW_DATA_TOPIC);
+
+        // Sharer receives WantScreenTiles via DataReceived (sender identity = viewer_id).
+        let viewer_str = viewer_id.to_string();
+        assert_eq!(
+            sender_engine.on_data_received(
+                Some(&viewer_str),
+                Some(LOWBW_DATA_TOPIC),
+                &want_pkts[0].payload,
+                &shm_writer,
+                t0,
+            ),
+            DataReceivedAction::Handled
+        );
+        assert!(sender_engine.encoder_hook().has_subscribers());
+
+        // Sharer pushes a 160x90 RGBA frame (alpha intentionally 0 to verify decoder writes 0xFF).
+        let mut src_rgba = vec![0u8; 160 * 90 * 4];
+        for px in src_rgba.chunks_exact_mut(4) {
+            px[0] = 0x22;
+            px[1] = 0x88;
+            px[2] = 0xCC;
+            px[3] = 0x00;
+        }
+        sender_engine
+            .encoder_hook()
+            .push_frame_rgba(&src_rgba, 160, 90, t0);
+
+        // Poll outgoing TileBatch packets after token refill and feed into viewer.
+        let sharer_str = sharer_id.to_string();
+        let batches = sender_engine.poll_outgoing(false, t0 + Duration::from_millis(200));
+        assert!(
+            !batches.is_empty(),
+            "expected at least one TileBatch packet"
+        );
+        for pkt in &batches {
+            assert_eq!(pkt.topic, SCREEN_TILE_DATA_TOPIC);
+            assert!(!pkt.reliable);
+            assert_eq!(
+                viewer_engine.on_data_received(
+                    Some(&sharer_str),
+                    Some(SCREEN_TILE_DATA_TOPIC),
+                    &pkt.payload,
+                    &shm_writer,
+                    t0 + Duration::from_millis(210),
+                ),
+                DataReceivedAction::Handled
+            );
+        }
+
+        // Verify ShmVideoRing now contains an opaque RGBA8 frame in VideoSlot::RemoteScreen(sharer_id).
+        let mut reader = ShmVideoRing::open(&shm_path).expect("open shm ring reader");
+        let mut found = false;
+        let _ = reader
+            .read_new_frames(|meta, pixels| {
+                if meta.slot == VideoSlot::RemoteScreen(sharer_id) {
+                    found = true;
+                    assert_eq!((meta.width, meta.height), (160, 90));
+                    assert_eq!(pixels.len(), 160 * 90 * 4);
+                    assert!(
+                        pixels.chunks_exact(4).all(|px| px[3] == 0xFF),
+                        "decoded tile canvas written to SHM must be opaque RGBA8 (alpha=0xFF)"
+                    );
+                }
+            })
+            .expect("read shm ring frames");
+        assert!(found, "expected VideoSlot::RemoteScreen frame in SHM ring");
+
+        // Viewer poll_outgoing emits TileAck (and 3s keepalive later).
+        let acks = viewer_engine.poll_outgoing(false, t0 + Duration::from_millis(450));
+        assert_eq!(acks.len(), 1);
+        assert_eq!(acks[0].topic, SCREEN_TILE_DATA_TOPIC);
+        assert_eq!(acks[0].payload[2], PACKET_TYPE_ACK);
+
+        let _ = std::fs::remove_file(&shm_path);
+    }
+
+    #[test]
+    fn lowbw_data_rejects_spoofed_sender_id_corrupt_tile_bytes_and_invalid_json() {
+        let (shm_path, shm_writer) = temp_shm_ring();
+        let sharer_id = Uuid::new_v4();
+        let attacker_id = Uuid::new_v4();
+        let viewer_id = Uuid::new_v4();
+        let t0 = Instant::now();
+
+        let mut viewer_engine = LowBwDataEngine::new(viewer_id);
+        let _ = viewer_engine.set_tile_subscription(Some(TileScreenSubscription {
+            sharer_id,
+            max_w: 160,
+            max_h: 90,
+            budget_kbps: 60,
+        }));
+
+        // 1. Spoofed sender_id: valid TileBatch encoded by attacker must be rejected because
+        //    participant.identity != active_sharer_id.
+        let mut attacker_enc = TileEncoder::new();
+        attacker_enc.on_want_tiles(
+            viewer_id,
+            TileSubscriberParams {
+                max_w: 160,
+                max_h: 90,
+                budget_kbps: 120,
+            },
+            t0,
+        );
+        let frame = vec![0xFFu8; 160 * 90 * 4];
+        attacker_enc.push_frame_rgba(&frame, 160, 90, t0);
+        let attacker_pkts =
+            attacker_enc.poll_outgoing_packets(false, t0 + Duration::from_millis(200));
+        assert!(!attacker_pkts.is_empty());
+
+        let attacker_str = attacker_id.to_string();
+        assert_eq!(
+            viewer_engine.on_data_received(
+                Some(&attacker_str),
+                Some(SCREEN_TILE_DATA_TOPIC),
+                &attacker_pkts[0].1,
+                &shm_writer,
+                t0 + Duration::from_millis(210),
+            ),
+            DataReceivedAction::InvalidPayload
+        );
+        assert!(viewer_engine.decoder.rgba_frame().is_none());
+
+        // 2. Corrupt / truncated bytes on rudis.screen_tile.v1 from real sharer are dropped cleanly.
+        let sharer_str = sharer_id.to_string();
+        for bad_bytes in [
+            b"".as_slice(),
+            b"RT",
+            b"BAD\x01\x00\x00\x00\x01",
+            b"RT\x01\x00\x00\x00\x01\x00\xA0", // truncated header
+            b"RT\x99\x00\x00\x00\x01",         // unknown packet type
+        ] {
+            assert_eq!(
+                viewer_engine.on_data_received(
+                    Some(&sharer_str),
+                    Some(SCREEN_TILE_DATA_TOPIC),
+                    bad_bytes,
+                    &shm_writer,
+                    t0 + Duration::from_millis(220),
+                ),
+                DataReceivedAction::InvalidPayload
+            );
+        }
+
+        // 3. Invalid JSON on rudis.lowbw.v1 is rejected.
+        assert_eq!(
+            viewer_engine.on_data_received(
+                Some(&sharer_str),
+                Some(LOWBW_DATA_TOPIC),
+                b"{not valid json",
+                &shm_writer,
+                t0 + Duration::from_millis(230),
+            ),
+            DataReceivedAction::InvalidPayload
+        );
+
+        // 4. Payload containing a fake sender_id field still uses participant.identity (attacker_id).
+        let announce_with_fake_sender = serde_json::json!({
+            "type": "peer_mode_announce",
+            "mode": EffectiveNetworkMode::Survival,
+            "max_video_kbps": 48,
+            "sender_id": sharer_id,
+        });
+        let payload = serde_json::to_vec(&announce_with_fake_sender).expect("serialize");
+        match viewer_engine.on_data_received(
+            Some(&attacker_str),
+            Some(LOWBW_DATA_TOPIC),
+            &payload,
+            &shm_writer,
+            t0 + Duration::from_millis(240),
+        ) {
+            DataReceivedAction::ForwardToCore(WorkerEvent::RoomDataReceived {
+                sender_id,
+                topic,
+                ..
+            }) => {
+                assert_eq!(
+                    sender_id, attacker_id,
+                    "must trust LiveKit identity, never payload"
+                );
+                assert_eq!(topic, LOWBW_DATA_TOPIC);
+            }
+            other => panic!("expected ForwardToCore(RoomDataReceived), got {other:?}"),
+        }
+
+        let _ = std::fs::remove_file(&shm_path);
+    }
+}
