@@ -825,7 +825,6 @@ pub async fn download_attachment(
     let storage_rel_path: String = row.try_get("storage_rel_path")?;
     let sha256: Vec<u8> = row.try_get("sha256")?;
 
-    let total_bytes = u64::try_from(size_bytes).unwrap_or(0);
     let etag_val = format!("\"{}\"", hex_encode(&sha256));
 
     let full_path = state.config.storage_dir.join(&storage_rel_path);
@@ -837,6 +836,11 @@ pub async fn download_attachment(
             AppError::new(ErrorCode::InternalError, "storage error")
         }
     })?;
+    let total_bytes = file
+        .metadata()
+        .await
+        .map(|m| m.len())
+        .unwrap_or_else(|_| u64::try_from(size_bytes).unwrap_or(0));
 
     let if_range_ok = match req_headers.get(IF_RANGE) {
         None => true,
