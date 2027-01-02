@@ -815,6 +815,132 @@ fn outbox_persists_per_account_normalizes_sending_on_restart_and_enforces_per_ch
     assert_eq!(outbox_backoff_delay(9), Duration::from_secs(30));
 }
 
+#[test]
+fn outbox_enforces_head_of_line_per_chat_fifo_during_backoff_and_explicit_retry() {
+    let user_id = Uuid::new_v4();
+    let chat_1 = Uuid::new_v4();
+    let chat_2 = Uuid::new_v4();
+    let chat_3 = Uuid::new_v4();
+    let t0 = Utc::now();
+
+    let m1 = Uuid::new_v4();
+    let m2 = Uuid::new_v4();
+    let m2_earlier_timer = Uuid::new_v4();
+    let m_other_chat = Uuid::new_v4();
+
+    let mut ob = DiskOutbox::new("https://a.example", user_id);
+    ob.enqueue(DiskOutboxEntry::new_queued(
+        m1,
+        chat_1,
+        "M1".into(),
+        None,
+        vec![],
+    ));
+
+    // Dispatch M1 and fail it with transient 503 -> enters 1s backoff (Queued).
+    let first = ob.take_next_ready(t0);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].client_msg_id, m1);
+    assert!(ob.on_failure(m1, "503 Service Unavailable".into(), true, t0));
+    let m1_due = t0 + chrono::Duration::seconds(1);
+
+    // Enqueue M2 (ready now), M2_earlier (with an earlier retry timestamp behind M1),
+    // and an unrelated chat_2 message.
+    ob.enqueue(DiskOutboxEntry::new_queued(
+        m2,
+        chat_1,
+        "M2".into(),
+        None,
+        vec![],
+    ));
+    let mut m2_early_entry =
+        DiskOutboxEntry::new_queued(m2_earlier_timer, chat_1, "M2-early".into(), None, vec![]);
+    m2_early_entry.attempts = 1;
+    m2_early_entry.status = DiskOutboxStatus::Queued {
+        attempts: 1,
+        next_retry_at: Some(t0 - chrono::Duration::seconds(5)),
+    };
+    ob.enqueue(m2_early_entry);
+    ob.enqueue(DiskOutboxEntry::new_queued(
+        m_other_chat,
+        chat_2,
+        "other-chat".into(),
+        None,
+        vec![],
+    ));
+
+    // While M1 is in backoff, take_next_ready(t0) must NOT dispatch M2 (only chat_2 dispatches).
+    let batch = ob.take_next_ready(t0);
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].client_msg_id, m_other_chat);
+    assert!(!ob.is_sending(m2));
+    assert!(ob.on_ack(m_other_chat));
+
+    // Explicit retry on M2 must NOT bypass earlier Queued M1.
+    assert!(ob.retry_explicit(m2).is_none());
+    assert!(!ob.is_sending(m2));
+
+    // next_retry_at() must return M1's timer (ignoring the blocked earlier timer behind M1).
+    assert_eq!(ob.next_retry_at(), Some(m1_due));
+
+    // Once M1's backoff expires, M1 dispatches first; M2 still waits until M1 is ACKed.
+    let retry_batch = ob.take_next_ready(m1_due);
+    assert_eq!(retry_batch.len(), 1);
+    assert_eq!(retry_batch[0].client_msg_id, m1);
+    assert!(ob.take_next_ready(m1_due).is_empty());
+
+    assert!(ob.on_ack(m1));
+    let after_m1_ack = ob.take_next_ready(m1_due);
+    assert_eq!(after_m1_ack.len(), 1);
+    assert_eq!(after_m1_ack[0].client_msg_id, m2);
+
+    // Permanently Failed M1 must NOT block subsequent M2 in the same chat.
+    let f1 = Uuid::new_v4();
+    let f2 = Uuid::new_v4();
+    ob.enqueue(DiskOutboxEntry::new_queued(
+        f1,
+        chat_3,
+        "expired-att".into(),
+        None,
+        vec![],
+    ));
+    ob.enqueue(DiskOutboxEntry::new_queued(
+        f2,
+        chat_3,
+        "after-failed".into(),
+        None,
+        vec![],
+    ));
+    let f1_dispatch = ob.take_next_ready(m1_due);
+    assert_eq!(f1_dispatch.len(), 1);
+    assert_eq!(f1_dispatch[0].client_msg_id, f1);
+    assert!(ob.on_failure(
+        f1,
+        OUTBOX_ATTACHMENT_EXPIRED_MESSAGE.to_string(),
+        false,
+        m1_due
+    ));
+
+    // F2 dispatches immediately despite F1 being Failed.
+    let f2_dispatch = ob.take_next_ready(m1_due);
+    assert_eq!(f2_dispatch.len(), 1);
+    assert_eq!(f2_dispatch[0].client_msg_id, f2);
+
+    // If F2 transiently fails, next_retry_at() still sees F2 past permanently Failed F1,
+    // and retry_explicit(F2) is allowed because F1 is Failed (not Sending/Queued).
+    assert!(ob.on_failure(f2, "503 Service Unavailable".into(), true, m1_due));
+    assert_eq!(
+        ob.next_retry_at(),
+        Some(m1_due + chrono::Duration::seconds(1))
+    );
+    let f2_explicit = ob.retry_explicit(f2);
+    assert_eq!(
+        f2_explicit.as_ref().map(|e| e.client_msg_id),
+        Some(f2),
+        "permanently Failed F1 must not block explicit retry of F2"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 2. HelloAck skips Sending + Logout discards stale session_epoch & outbox.json
 // ---------------------------------------------------------------------------

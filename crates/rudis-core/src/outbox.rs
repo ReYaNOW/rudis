@@ -351,6 +351,9 @@ impl DiskOutbox {
 
     /// Selects and marks as `Sending` the next ready entry for each idle chat in strict per-chat
     /// FIFO order (at most one `Sending` entry per `chat_id` at any time).
+    ///
+    /// A head-of-line `Queued` entry that is still in retry backoff blocks subsequent entries in
+    /// the same chat; permanently `Failed` entries do not block subsequent entries.
     pub fn take_next_ready(&mut self, now: DateTime<Utc>) -> Vec<DiskOutboxEntry> {
         let mut busy_chats: HashSet<Uuid> = self
             .entries
@@ -364,19 +367,20 @@ impl DiskOutbox {
             if busy_chats.contains(&entry.chat_id) {
                 continue;
             }
-            if let DiskOutboxStatus::Queued { next_retry_at, .. } = entry.status
-                && next_retry_at.is_none_or(|due| due <= now)
-            {
-                entry.status = DiskOutboxStatus::Sending;
+            if let DiskOutboxStatus::Queued { next_retry_at, .. } = entry.status {
                 busy_chats.insert(entry.chat_id);
-                dispatched.push(entry.clone());
+                if next_retry_at.is_none_or(|due| due <= now) {
+                    entry.status = DiskOutboxStatus::Sending;
+                    dispatched.push(entry.clone());
+                }
             }
         }
         dispatched
     }
 
     /// Handles an explicit user retry (`CoreCommand::RetryOutbox`), skipping entries that are
-    /// already `Sending` and respecting per-chat FIFO if another entry in the same chat is in flight.
+    /// already `Sending` and respecting per-chat FIFO if another entry in the same chat is in
+    /// flight or an earlier `Queued` entry is ahead of it.
     pub fn retry_explicit(&mut self, client_msg_id: Uuid) -> Option<DiskOutboxEntry> {
         let idx = self
             .entries
@@ -386,7 +390,10 @@ impl DiskOutbox {
             return None;
         }
         let chat_id = self.entries[idx].chat_id;
-        if self.has_sending_in_chat(chat_id) {
+        let has_earlier_queued = self.entries[..idx]
+            .iter()
+            .any(|e| e.chat_id == chat_id && matches!(e.status, DiskOutboxStatus::Queued { .. }));
+        if self.has_sending_in_chat(chat_id) || has_earlier_queued {
             self.entries[idx].status = DiskOutboxStatus::Queued {
                 attempts: 0,
                 next_retry_at: None,
@@ -456,24 +463,31 @@ impl DiskOutbox {
         any_ready
     }
 
-    /// Returns the earliest scheduled retry timestamp among `Queued` entries whose chat is idle.
+    /// Returns the earliest scheduled retry timestamp among head-of-line `Queued` entries whose
+    /// chat is idle (ignoring permanently `Failed` entries and any `Queued` entries blocked behind
+    /// an earlier `Queued` entry in the same chat).
     #[must_use]
     pub fn next_retry_at(&self) -> Option<DateTime<Utc>> {
-        let busy_chats: HashSet<Uuid> = self
+        let mut seen_chats: HashSet<Uuid> = self
             .entries
             .iter()
             .filter(|e| matches!(e.status, DiskOutboxStatus::Sending))
             .map(|e| e.chat_id)
             .collect();
 
-        self.entries
-            .iter()
-            .filter(|e| !busy_chats.contains(&e.chat_id))
-            .filter_map(|e| match e.status {
-                DiskOutboxStatus::Queued { next_retry_at, .. } => next_retry_at,
-                DiskOutboxStatus::Sending | DiskOutboxStatus::Failed { .. } => None,
-            })
-            .min()
+        let mut earliest: Option<DateTime<Utc>> = None;
+        for entry in &self.entries {
+            if seen_chats.contains(&entry.chat_id) {
+                continue;
+            }
+            if let DiskOutboxStatus::Queued { next_retry_at, .. } = entry.status {
+                seen_chats.insert(entry.chat_id);
+                if let Some(due) = next_retry_at {
+                    earliest = Some(earliest.map_or(due, |cur| cur.min(due)));
+                }
+            }
+        }
+        earliest
     }
 
     /// Projects all entries to [`OutboxEntry`] records for `AppState::outbox`.
