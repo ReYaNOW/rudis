@@ -523,6 +523,7 @@ async fn drive_ws(mut socket: WebSocket, st: Arc<LoopbackServer>) {
                 }],
                 online_user_ids: vec![st.me.id, st.peer.id],
                 active_calls: Vec::new(),
+                negotiated_capabilities: Vec::new(),
             };
             let payload = serde_json::to_string(&ack).unwrap();
             if socket

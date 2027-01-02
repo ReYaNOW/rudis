@@ -382,6 +382,7 @@ async fn ch_ws(
                     }],
                     online_user_ids: vec![st.me.id, st.peer.id],
                     active_calls: Vec::new(),
+                    negotiated_capabilities: Vec::new(),
                 };
                 let _ = socket
                     .send(AxumWsMessage::Text(
@@ -870,6 +871,7 @@ async fn cr_ws(ws: WebSocketUpgrade, State(st): State<Arc<CallResyncServer>>) ->
                     }],
                     online_user_ids: vec![st.me.id, st.peer.id],
                     active_calls,
+                    negotiated_capabilities: Vec::new(),
                 };
                 let _ = socket
                     .send(AxumWsMessage::Text(

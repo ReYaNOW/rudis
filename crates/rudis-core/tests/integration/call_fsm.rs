@@ -368,6 +368,7 @@ async fn drive_ws(mut socket: WebSocket, st: Arc<MockServerState>) {
                 chats,
                 online_user_ids: vec![st.me.id, st.peer.id],
                 active_calls,
+                negotiated_capabilities: Vec::new(),
             };
             let _ = socket
                 .send(AxumWsMessage::Text(

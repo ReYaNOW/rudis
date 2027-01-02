@@ -12,6 +12,7 @@ rudis-core = { path = "../rudis-core" }
 rudis-denoise = { path = "../rudis-denoise" }
 rudis-draw = { path = "../rudis-draw" }
 rudis-gl = { path = "../rudis-gl" }
+rudis-media = { path = "../rudis-media", default-features = false, features = ["tile-codec"] }
 rudis-proto = { path = "../rudis-proto" }
 rudis-text = { path = "../rudis-text" }
 rudis-ui = { path = "../rudis-ui" }

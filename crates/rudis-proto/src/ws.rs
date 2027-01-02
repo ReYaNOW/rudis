@@ -17,6 +17,10 @@ pub const WS_CAP_USER_UPDATED: &str = "user_updated";
 /// [`ServerWsFrame::CallPeerTelemetry`] and [`ServerWsFrame::CallRemoteAudioControl`] frames.
 pub const WS_CAP_CALL_TELEMETRY: &str = "call_telemetry";
 
+/// Capability advertised by clients in [`ClientWsFrame::Hello`] that support
+/// zstd-compressed binary WebSocket frames after [`ServerWsFrame::HelloAck`].
+pub const WS_CAP_ZSTD_V1: &str = "ws_zstd_v1";
+
 /// Frames sent by a client over `/api/v1/ws`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -83,6 +87,8 @@ pub enum ServerWsFrame {
         chats: Vec<ChatSyncSummary>,
         online_user_ids: Vec<Uuid>,
         active_calls: Vec<CallSummaryDto>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        negotiated_capabilities: Vec<String>,
     },
     Pong {
         seq: u64,

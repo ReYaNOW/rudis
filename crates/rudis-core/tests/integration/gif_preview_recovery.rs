@@ -345,6 +345,7 @@ async fn drive_ws(mut socket: WebSocket, st: Arc<PreviewMockServer>) {
                 }],
                 online_user_ids: vec![st.me.id, st.peer.id],
                 active_calls: Vec::new(),
+                negotiated_capabilities: Vec::new(),
             };
             let _ = socket
                 .send(AxumWsMessage::Text(

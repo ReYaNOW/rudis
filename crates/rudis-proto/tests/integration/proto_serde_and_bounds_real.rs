@@ -392,6 +392,7 @@ fn ws_server_frames_all_variants_roundtrip_and_cursors() {
             }],
             online_user_ids: vec![user_id],
             active_calls: vec![call_summary.clone()],
+            negotiated_capabilities: Vec::new(),
         },
         ServerWsFrame::Pong { seq: 42 },
         ServerWsFrame::Error {
@@ -1021,6 +1022,7 @@ fn forward_compat_unknown_fields_ignored_on_dtos_and_ws_frames() {
             }],
             online_user_ids: vec![user_id],
             active_calls: vec![sample_call_summary(chat_id, user_id)],
+            negotiated_capabilities: Vec::new(),
         },
         ServerWsFrame::Pong { seq: 9 },
         ServerWsFrame::Error {

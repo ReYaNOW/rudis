@@ -1514,6 +1514,7 @@ async fn handle_ws_connection(state: AppState, mut socket: WebSocket) {
         chats: snapshot.summaries,
         online_user_ids: hub.online_user_ids_sync(),
         active_calls: snapshot.active_calls,
+        negotiated_capabilities: Vec::new(),
     };
     if !send_ws_frame(&mut socket, &hello_ack).await {
         hub.unregister_connection(conn_id);

@@ -420,6 +420,7 @@ async fn handle_ws(mut socket: WebSocket, st: HarnessState) {
             }],
             online_user_ids: vec![st.user_id, st.peer_id],
             active_calls: Vec::new(),
+            negotiated_capabilities: Vec::new(),
         };
         let payload = serde_json::to_string(&ack).unwrap();
         if socket

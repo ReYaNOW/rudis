@@ -50,6 +50,7 @@ memmap2 = { workspace = true }
 nokhwa = { workspace = true, optional = true }
 rudis-core = { path = "../rudis-core" }
 rudis-denoise = { path = "../rudis-denoise", default-features = false }
+rudis-media = { path = "../rudis-media", default-features = false, features = ["tile-codec"] }
 rudis-platform = { path = "../rudis-platform", default-features = false }
 rudis-proto = { path = "../rudis-proto" }
 serde = { workspace = true }

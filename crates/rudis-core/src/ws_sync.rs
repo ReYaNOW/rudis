@@ -508,6 +508,7 @@ impl WsSyncClient {
                                     chats,
                                     online_user_ids,
                                     active_calls,
+                                    ..
                                 } => return Ok((chats, online_user_ids, active_calls)),
                                 frame @ ServerWsFrame::SessionRevoked { .. } => {
                                     let _ = event_tx.send(WsSyncEvent::Frame(frame));
