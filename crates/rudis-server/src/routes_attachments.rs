@@ -1,6 +1,7 @@
 //! Streaming attachment upload (WebP image transcoding + raw file), authorized download,
 //! orphan attachment GC, and 7-day `chat_events` pruning.
 
+use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -9,9 +10,10 @@ use axum::Json;
 use axum::body::Body;
 use axum::extract::{Multipart, Path as AxumPath, Query, State};
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, X_CONTENT_TYPE_OPTIONS,
+    ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
+    ETAG, IF_RANGE, RANGE, X_CONTENT_TYPE_OPTIONS,
 };
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use rudis_media::{
@@ -24,7 +26,7 @@ use rudis_proto::{
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 use tokio::fs::File;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
@@ -202,6 +204,255 @@ pub(crate) fn map_media_error(err: MediaError) -> AppError {
     }
 }
 
+/// Result of validating, optionally transcoding, and persisting a staged attachment file.
+pub(crate) struct FinalizedAttachment {
+    pub kind: AttachmentKind,
+    pub kind_str: &'static str,
+    pub mime_type: String,
+    pub size_bytes: i64,
+    pub storage_rel_path: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub thumbhash: Option<Vec<u8>>,
+    pub sha256_bytes: Vec<u8>,
+    pub final_path: PathBuf,
+}
+
+/// Input parameters for [`finalize_staged_attachment`].
+pub(crate) struct StagedAttachmentInput<'a> {
+    pub source_path: &'a Path,
+    pub mode: AttachmentUploadMode,
+    pub attachment_id: Uuid,
+    pub total_bytes: u64,
+    pub magic_prefix: &'a [u8],
+    pub raw_sha256_bytes: Vec<u8>,
+    pub raw_mime: Option<&'a str>,
+    pub storage_dir: &'a Path,
+    pub image_transcode_sem: &'a Arc<tokio::sync::Semaphore>,
+    pub move_source: bool,
+}
+
+/// Validates and finalizes a staged upload file on disk (from multipart or resumable upload)
+/// into its sharded storage destination, outside any DB transaction.
+///
+/// When `move_source` is `true`, `source_path` is moved via `rename` (or removed after WebP
+/// transcoding). When `move_source` is `false`, `source_path` is left intact (using `hard_link`
+/// with a `copy` fallback for GIF/file) so the caller can remove it only after the DB transaction
+/// commits.
+pub(crate) async fn finalize_staged_attachment(
+    input: StagedAttachmentInput<'_>,
+) -> Result<FinalizedAttachment, AppError> {
+    let StagedAttachmentInput {
+        source_path,
+        mode,
+        attachment_id,
+        total_bytes,
+        magic_prefix,
+        raw_sha256_bytes,
+        raw_mime,
+        storage_dir,
+        image_transcode_sem,
+        move_source,
+    } = input;
+    match mode {
+        AttachmentUploadMode::Image => {
+            let Some(detected_fmt) = detect_image_format(magic_prefix) else {
+                return Err(AppError::new(
+                    ErrorCode::AttachmentInvalid,
+                    "unsupported image format",
+                ));
+            };
+
+            let raw_bytes = tokio::fs::read(source_path).await.map_err(|err| {
+                tracing::error!(error = %err, "failed to read uploaded image temp file");
+                AppError::new(ErrorCode::InternalError, "storage error")
+            })?;
+
+            let permit =
+                acquire_transcode_permit(image_transcode_sem, IMAGE_TRANSCODE_ACQUIRE_TIMEOUT)
+                    .await?;
+
+            if detected_fmt == ImageFormat::Gif {
+                let validated = match tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    validate_gif_and_thumbhash(
+                        &raw_bytes,
+                        MAX_GIF_UPLOAD_DIM,
+                        MAX_GIF_UPLOAD_PIXELS,
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(v)) => v,
+                    Ok(Err(err)) => return Err(map_media_error(err)),
+                    Err(err) => {
+                        tracing::error!(error = %err, "gif validation task panicked");
+                        return Err(AppError::new(
+                            ErrorCode::InternalError,
+                            "gif validation failed",
+                        ));
+                    }
+                };
+
+                let gif_len = i64::try_from(total_bytes).map_err(|_| {
+                    AppError::new(ErrorCode::PayloadTooLarge, "attachment too large")
+                })?;
+
+                let rel_path = storage_relative_path(attachment_id, "gif");
+                let dest_path = storage_dir.join(&rel_path);
+                if let Some(parent) = dest_path.parent() {
+                    tokio::fs::create_dir_all(parent).await.map_err(|err| {
+                        tracing::error!(error = %err, "failed to create attachment shard dir");
+                        AppError::new(ErrorCode::InternalError, "storage error")
+                    })?;
+                }
+
+                place_staged_file(source_path, &dest_path, move_source).await?;
+
+                Ok(FinalizedAttachment {
+                    kind: AttachmentKind::Image,
+                    kind_str: "image",
+                    mime_type: "image/gif".to_owned(),
+                    size_bytes: gif_len,
+                    storage_rel_path: rel_path,
+                    width: Some(validated.width),
+                    height: Some(validated.height),
+                    thumbhash: Some(validated.thumbhash),
+                    sha256_bytes: raw_sha256_bytes,
+                    final_path: dest_path,
+                })
+            } else {
+                let processed = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    transcode_to_webp(
+                        &raw_bytes,
+                        MAX_UPLOAD_IMAGE_DIM,
+                        MAX_UPLOAD_IMAGE_PIXELS,
+                        TARGET_IMAGE_MAX_DIM,
+                    )
+                })
+                .await
+                .map_err(|err| {
+                    tracing::error!(error = %err, "image transcode task panicked");
+                    AppError::new(ErrorCode::InternalError, "image transcoding failed")
+                })?
+                .map_err(map_media_error)?;
+
+                let webp_len = i64::try_from(processed.webp_bytes.len()).map_err(|_| {
+                    AppError::new(ErrorCode::PayloadTooLarge, "transcoded image too large")
+                })?;
+                let webp_sha256: Vec<u8> = Sha256::digest(&processed.webp_bytes).to_vec();
+
+                let rel_path = storage_relative_path(attachment_id, "webp");
+                let dest_path = storage_dir.join(&rel_path);
+                if let Some(parent) = dest_path.parent() {
+                    tokio::fs::create_dir_all(parent).await.map_err(|err| {
+                        tracing::error!(error = %err, "failed to create attachment shard dir");
+                        AppError::new(ErrorCode::InternalError, "storage error")
+                    })?;
+                }
+
+                let tmp_dir = storage_dir.join(".tmp");
+                tokio::fs::create_dir_all(&tmp_dir).await.map_err(|err| {
+                    tracing::error!(error = %err, dir = %tmp_dir.display(), "failed to create attachment temp dir");
+                    AppError::new(ErrorCode::InternalError, "storage error")
+                })?;
+
+                let webp_tmp = tmp_dir.join(format!("webp-{attachment_id}.part"));
+                let mut webp_guard = TempFileGuard::new(webp_tmp.clone());
+                let mut out_file = File::create(&webp_tmp).await.map_err(|err| {
+                    tracing::error!(error = %err, "failed to create temp webp file");
+                    AppError::new(ErrorCode::InternalError, "storage error")
+                })?;
+                out_file
+                    .write_all(&processed.webp_bytes)
+                    .await
+                    .map_err(|err| {
+                        tracing::error!(error = %err, "failed to write webp bytes");
+                        AppError::new(ErrorCode::InternalError, "storage error")
+                    })?;
+                out_file.sync_all().await.map_err(|err| {
+                    tracing::error!(error = %err, "failed to sync webp file");
+                    AppError::new(ErrorCode::InternalError, "storage error")
+                })?;
+                drop(out_file);
+
+                tokio::fs::rename(&webp_tmp, &dest_path)
+                    .await
+                    .map_err(|err| {
+                        tracing::error!(error = %err, "failed to move webp file into storage");
+                        AppError::new(ErrorCode::InternalError, "storage error")
+                    })?;
+                webp_guard.disarm();
+
+                Ok(FinalizedAttachment {
+                    kind: AttachmentKind::Image,
+                    kind_str: "image",
+                    mime_type: "image/webp".to_owned(),
+                    size_bytes: webp_len,
+                    storage_rel_path: rel_path,
+                    width: Some(processed.width),
+                    height: Some(processed.height),
+                    thumbhash: Some(processed.thumbhash),
+                    sha256_bytes: webp_sha256,
+                    final_path: dest_path,
+                })
+            }
+        }
+        AttachmentUploadMode::File => {
+            let file_len = i64::try_from(total_bytes)
+                .map_err(|_| AppError::new(ErrorCode::PayloadTooLarge, "attachment too large"))?;
+            let mime = sanitize_file_mime(raw_mime);
+            let rel_path = storage_relative_path(attachment_id, "bin");
+            let dest_path = storage_dir.join(&rel_path);
+            if let Some(parent) = dest_path.parent() {
+                tokio::fs::create_dir_all(parent).await.map_err(|err| {
+                    tracing::error!(error = %err, "failed to create attachment shard dir");
+                    AppError::new(ErrorCode::InternalError, "storage error")
+                })?;
+            }
+
+            place_staged_file(source_path, &dest_path, move_source).await?;
+
+            Ok(FinalizedAttachment {
+                kind: AttachmentKind::File,
+                kind_str: "file",
+                mime_type: mime,
+                size_bytes: file_len,
+                storage_rel_path: rel_path,
+                width: None,
+                height: None,
+                thumbhash: None,
+                sha256_bytes: raw_sha256_bytes,
+                final_path: dest_path,
+            })
+        }
+    }
+}
+
+async fn place_staged_file(
+    source_path: &Path,
+    dest_path: &Path,
+    move_source: bool,
+) -> Result<(), AppError> {
+    if move_source {
+        tokio::fs::rename(source_path, dest_path)
+            .await
+            .map_err(|err| {
+                tracing::error!(error = %err, "failed to move uploaded file into storage");
+                AppError::new(ErrorCode::InternalError, "storage error")
+            })?;
+    } else if tokio::fs::hard_link(source_path, dest_path).await.is_err() {
+        tokio::fs::copy(source_path, dest_path)
+            .await
+            .map_err(|err| {
+                tracing::error!(error = %err, "failed to copy uploaded file into storage");
+                AppError::new(ErrorCode::InternalError, "storage error")
+            })?;
+    }
+    Ok(())
+}
+
 /// `POST /api/v1/chats/{chat_id}/attachments?mode=image|file` — streaming attachment upload.
 pub async fn upload_attachment(
     State(state): State<AppState>,
@@ -325,8 +576,37 @@ pub async fn upload_attachment(
     drop(tmp_file);
 
     let attachment_id = Uuid::new_v4();
+    let raw_sha256_bytes: Vec<u8> = hasher.finalize().to_vec();
 
-    let (
+    let finalized = match finalize_staged_attachment(StagedAttachmentInput {
+        source_path: &tmp_path,
+        mode: query.mode,
+        attachment_id,
+        total_bytes,
+        magic_prefix: &magic_prefix,
+        raw_sha256_bytes,
+        raw_mime: field_content_type.as_deref(),
+        storage_dir: &state.config.storage_dir,
+        image_transcode_sem: &state.image_transcode_sem,
+        move_source: true,
+    })
+    .await
+    {
+        Ok(f) => {
+            if f.mime_type == "image/webp" {
+                tmp_guard.cleanup().await;
+            } else {
+                tmp_guard.disarm();
+            }
+            f
+        }
+        Err(err) => {
+            tmp_guard.cleanup().await;
+            return Err(err);
+        }
+    };
+
+    let FinalizedAttachment {
         kind,
         kind_str,
         mime_type,
@@ -337,205 +617,7 @@ pub async fn upload_attachment(
         thumbhash,
         sha256_bytes,
         final_path,
-    ) = match query.mode {
-        AttachmentUploadMode::Image => {
-            let Some(detected_fmt) = detect_image_format(&magic_prefix) else {
-                tmp_guard.cleanup().await;
-                return Err(AppError::new(
-                    ErrorCode::AttachmentInvalid,
-                    "unsupported image format",
-                ));
-            };
-
-            let raw_bytes = tokio::fs::read(&tmp_path).await.map_err(|err| {
-                tracing::error!(error = %err, "failed to read uploaded image temp file");
-                AppError::new(ErrorCode::InternalError, "storage error")
-            })?;
-
-            let permit = acquire_transcode_permit(
-                &state.image_transcode_sem,
-                IMAGE_TRANSCODE_ACQUIRE_TIMEOUT,
-            )
-            .await?;
-
-            if detected_fmt == ImageFormat::Gif {
-                let validated = match tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    validate_gif_and_thumbhash(
-                        &raw_bytes,
-                        MAX_GIF_UPLOAD_DIM,
-                        MAX_GIF_UPLOAD_PIXELS,
-                    )
-                })
-                .await
-                {
-                    Ok(Ok(v)) => v,
-                    Ok(Err(err)) => {
-                        tmp_guard.cleanup().await;
-                        return Err(map_media_error(err));
-                    }
-                    Err(err) => {
-                        tracing::error!(error = %err, "gif validation task panicked");
-                        tmp_guard.cleanup().await;
-                        return Err(AppError::new(
-                            ErrorCode::InternalError,
-                            "gif validation failed",
-                        ));
-                    }
-                };
-
-                let gif_len = match i64::try_from(total_bytes) {
-                    Ok(len) => len,
-                    Err(_) => {
-                        tmp_guard.cleanup().await;
-                        return Err(AppError::new(
-                            ErrorCode::PayloadTooLarge,
-                            "attachment too large",
-                        ));
-                    }
-                };
-                let gif_sha256: Vec<u8> = hasher.finalize().to_vec();
-
-                let rel_path = storage_relative_path(attachment_id, "gif");
-                let dest_path = state.config.storage_dir.join(&rel_path);
-                if let Some(parent) = dest_path.parent() {
-                    tokio::fs::create_dir_all(parent).await.map_err(|err| {
-                        tracing::error!(error = %err, "failed to create attachment shard dir");
-                        AppError::new(ErrorCode::InternalError, "storage error")
-                    })?;
-                }
-
-                tokio::fs::rename(&tmp_path, &dest_path)
-                    .await
-                    .map_err(|err| {
-                        tracing::error!(error = %err, "failed to move gif file into storage");
-                        AppError::new(ErrorCode::InternalError, "storage error")
-                    })?;
-                tmp_guard.disarm();
-
-                (
-                    AttachmentKind::Image,
-                    "image",
-                    "image/gif".to_owned(),
-                    gif_len,
-                    rel_path,
-                    Some(validated.width),
-                    Some(validated.height),
-                    Some(validated.thumbhash),
-                    gif_sha256,
-                    dest_path,
-                )
-            } else {
-                tmp_guard.cleanup().await;
-
-                let processed = tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    transcode_to_webp(
-                        &raw_bytes,
-                        MAX_UPLOAD_IMAGE_DIM,
-                        MAX_UPLOAD_IMAGE_PIXELS,
-                        TARGET_IMAGE_MAX_DIM,
-                    )
-                })
-                .await
-                .map_err(|err| {
-                    tracing::error!(error = %err, "image transcode task panicked");
-                    AppError::new(ErrorCode::InternalError, "image transcoding failed")
-                })?
-                .map_err(map_media_error)?;
-
-                let webp_len = i64::try_from(processed.webp_bytes.len()).map_err(|_| {
-                    AppError::new(ErrorCode::PayloadTooLarge, "transcoded image too large")
-                })?;
-                let webp_sha256: Vec<u8> = Sha256::digest(&processed.webp_bytes).to_vec();
-
-                let rel_path = storage_relative_path(attachment_id, "webp");
-                let dest_path = state.config.storage_dir.join(&rel_path);
-                if let Some(parent) = dest_path.parent() {
-                    tokio::fs::create_dir_all(parent).await.map_err(|err| {
-                        tracing::error!(error = %err, "failed to create attachment shard dir");
-                        AppError::new(ErrorCode::InternalError, "storage error")
-                    })?;
-                }
-
-                let webp_tmp = tmp_dir.join(format!("webp-{attachment_id}.part"));
-                let mut webp_guard = TempFileGuard::new(webp_tmp.clone());
-                let mut out_file = File::create(&webp_tmp).await.map_err(|err| {
-                    tracing::error!(error = %err, "failed to create temp webp file");
-                    AppError::new(ErrorCode::InternalError, "storage error")
-                })?;
-                out_file
-                    .write_all(&processed.webp_bytes)
-                    .await
-                    .map_err(|err| {
-                        tracing::error!(error = %err, "failed to write webp bytes");
-                        AppError::new(ErrorCode::InternalError, "storage error")
-                    })?;
-                out_file.sync_all().await.map_err(|err| {
-                    tracing::error!(error = %err, "failed to sync webp file");
-                    AppError::new(ErrorCode::InternalError, "storage error")
-                })?;
-                drop(out_file);
-
-                tokio::fs::rename(&webp_tmp, &dest_path)
-                    .await
-                    .map_err(|err| {
-                        tracing::error!(error = %err, "failed to move webp file into storage");
-                        AppError::new(ErrorCode::InternalError, "storage error")
-                    })?;
-                webp_guard.disarm();
-
-                (
-                    AttachmentKind::Image,
-                    "image",
-                    "image/webp".to_owned(),
-                    webp_len,
-                    rel_path,
-                    Some(processed.width),
-                    Some(processed.height),
-                    Some(processed.thumbhash),
-                    webp_sha256,
-                    dest_path,
-                )
-            }
-        }
-        AttachmentUploadMode::File => {
-            let rel_path = storage_relative_path(attachment_id, "bin");
-            let dest_path = state.config.storage_dir.join(&rel_path);
-            if let Some(parent) = dest_path.parent() {
-                tokio::fs::create_dir_all(parent).await.map_err(|err| {
-                    tracing::error!(error = %err, "failed to create attachment shard dir");
-                    AppError::new(ErrorCode::InternalError, "storage error")
-                })?;
-            }
-
-            tokio::fs::rename(&tmp_path, &dest_path)
-                .await
-                .map_err(|err| {
-                    tracing::error!(error = %err, "failed to move uploaded file into storage");
-                    AppError::new(ErrorCode::InternalError, "storage error")
-                })?;
-            tmp_guard.disarm();
-
-            let file_len = i64::try_from(total_bytes)
-                .map_err(|_| AppError::new(ErrorCode::PayloadTooLarge, "attachment too large"))?;
-            let mime = sanitize_file_mime(field_content_type.as_deref());
-            let sha256_bytes: Vec<u8> = hasher.finalize().to_vec();
-
-            (
-                AttachmentKind::File,
-                "file",
-                mime,
-                file_len,
-                rel_path,
-                None,
-                None,
-                None,
-                sha256_bytes,
-                dest_path,
-            )
-        }
-    };
+    } = finalized;
 
     let width_i32 = width.and_then(|v| i32::try_from(v).ok());
     let height_i32 = height.and_then(|v| i32::try_from(v).ok());
@@ -597,11 +679,108 @@ pub async fn upload_attachment(
     Ok((StatusCode::CREATED, Json(dto)))
 }
 
-/// `GET /api/v1/attachments/{attachment_id}` — authorized streaming download.
+/// Result of parsing a `Range` HTTP request header for a single byte range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ParsedRange {
+    Satisfiable { start: u64, end: u64 },
+    Unsatisfiable,
+    Ignore,
+}
+
+pub(crate) fn parse_single_byte_range(raw_header: &str, total_bytes: u64) -> ParsedRange {
+    let trimmed = raw_header.trim();
+    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes=") {
+        return ParsedRange::Unsatisfiable;
+    }
+    let spec = trimmed[6..].trim();
+    if spec.contains(',') {
+        return ParsedRange::Ignore;
+    }
+    let Some((start_str, end_str)) = spec.split_once('-') else {
+        return ParsedRange::Unsatisfiable;
+    };
+    if end_str.contains('-') {
+        return ParsedRange::Unsatisfiable;
+    }
+    let start_str = start_str.trim();
+    let end_str = end_str.trim();
+
+    if total_bytes == 0 {
+        return ParsedRange::Unsatisfiable;
+    }
+
+    if start_str.is_empty() {
+        // Suffix byte range: `bytes=-N`
+        if end_str.is_empty() || !end_str.bytes().all(|b| b.is_ascii_digit()) {
+            return ParsedRange::Unsatisfiable;
+        }
+        let Ok(suffix) = end_str.parse::<u64>() else {
+            return ParsedRange::Unsatisfiable;
+        };
+        if suffix == 0 {
+            return ParsedRange::Unsatisfiable;
+        }
+        let len = suffix.min(total_bytes);
+        return ParsedRange::Satisfiable {
+            start: total_bytes - len,
+            end: total_bytes - 1,
+        };
+    }
+
+    if !start_str.bytes().all(|b| b.is_ascii_digit()) {
+        return ParsedRange::Unsatisfiable;
+    }
+    let Ok(start) = start_str.parse::<u64>() else {
+        return ParsedRange::Unsatisfiable;
+    };
+    if start >= total_bytes {
+        return ParsedRange::Unsatisfiable;
+    }
+
+    if end_str.is_empty() {
+        // Open-ended range: `bytes=S-`
+        return ParsedRange::Satisfiable {
+            start,
+            end: total_bytes - 1,
+        };
+    }
+
+    if !end_str.bytes().all(|b| b.is_ascii_digit()) {
+        return ParsedRange::Unsatisfiable;
+    }
+    let Ok(end) = end_str.parse::<u64>() else {
+        return ParsedRange::Unsatisfiable;
+    };
+    if start > end {
+        return ParsedRange::Unsatisfiable;
+    }
+
+    ParsedRange::Satisfiable {
+        start,
+        end: end.min(total_bytes - 1),
+    }
+}
+
+/// RFC 9110 strong comparison for `If-Range`: weak ETags (`W/"..."`) and mismatches return `false`.
+pub(crate) fn if_range_matches_strong(raw_if_range: &str, strong_etag: &str) -> bool {
+    let trimmed = raw_if_range.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("W/")
+        || trimmed.starts_with("w/")
+        || !trimmed.starts_with('"')
+        || !trimmed.ends_with('"')
+    {
+        return false;
+    }
+    trimmed == strong_etag
+}
+
+/// `GET /api/v1/attachments/{attachment_id}` — authorized streaming download with HTTP Range support.
 pub async fn download_attachment(
     State(state): State<AppState>,
     auth: AuthUser,
     AxumPath(attachment_id): AxumPath<Uuid>,
+    req_headers: HeaderMap,
 ) -> Result<Response, AppError> {
     let row = sqlx::query(
         "SELECT a.chat_id, a.uploader_id, a.message_id, a.kind, a.original_filename, \
@@ -646,8 +825,11 @@ pub async fn download_attachment(
     let storage_rel_path: String = row.try_get("storage_rel_path")?;
     let sha256: Vec<u8> = row.try_get("sha256")?;
 
+    let total_bytes = u64::try_from(size_bytes).unwrap_or(0);
+    let etag_val = format!("\"{}\"", hex_encode(&sha256));
+
     let full_path = state.config.storage_dir.join(&storage_rel_path);
-    let file = File::open(&full_path).await.map_err(|err| {
+    let mut file = File::open(&full_path).await.map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             AppError::new(ErrorCode::NotFound, "attachment not found")
         } else {
@@ -656,13 +838,89 @@ pub async fn download_attachment(
         }
     })?;
 
-    let stream = ReaderStream::new(file);
-    let body = Body::from_stream(stream);
+    let if_range_ok = match req_headers.get(IF_RANGE) {
+        None => true,
+        Some(val) => val
+            .to_str()
+            .is_ok_and(|raw| if_range_matches_strong(raw, &etag_val)),
+    };
 
-    let mut resp = body.into_response();
-    let headers = resp.headers_mut();
+    let range_decision = if if_range_ok {
+        match req_headers.get(RANGE) {
+            None => ParsedRange::Ignore,
+            Some(val) => match val.to_str() {
+                Ok(raw) => parse_single_byte_range(raw, total_bytes),
+                Err(_) => ParsedRange::Unsatisfiable,
+            },
+        }
+    } else {
+        ParsedRange::Ignore
+    };
 
-    if let Ok(val) = HeaderValue::from_str(&mime_type) {
+    match range_decision {
+        ParsedRange::Unsatisfiable => {
+            let mut resp = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            let headers = resp.headers_mut();
+            headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+            if let Ok(val) = HeaderValue::from_str(&format!("bytes */{total_bytes}")) {
+                headers.insert(CONTENT_RANGE, val);
+            }
+            if let Ok(val) = HeaderValue::from_str(&etag_val) {
+                headers.insert(ETAG, val);
+            }
+            Ok(resp)
+        }
+        ParsedRange::Satisfiable { start, end } => {
+            let range_len = end.saturating_sub(start).saturating_add(1);
+            file.seek(SeekFrom::Start(start)).await.map_err(|err| {
+                tracing::error!(error = %err, path = %full_path.display(), start, "failed to seek attachment");
+                AppError::new(ErrorCode::InternalError, "storage error")
+            })?;
+            let stream = ReaderStream::new(file.take(range_len));
+            let body = Body::from_stream(stream);
+            let mut resp = (StatusCode::PARTIAL_CONTENT, body).into_response();
+            let headers = resp.headers_mut();
+            apply_attachment_download_headers(
+                headers,
+                &mime_type,
+                range_len,
+                &etag_val,
+                &kind_str,
+                &original_filename,
+            );
+            if let Ok(val) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total_bytes}")) {
+                headers.insert(CONTENT_RANGE, val);
+            }
+            Ok(resp)
+        }
+        ParsedRange::Ignore => {
+            let stream = ReaderStream::new(file);
+            let body = Body::from_stream(stream);
+            let mut resp = body.into_response();
+            apply_attachment_download_headers(
+                resp.headers_mut(),
+                &mime_type,
+                total_bytes,
+                &etag_val,
+                &kind_str,
+                &original_filename,
+            );
+            Ok(resp)
+        }
+    }
+}
+
+fn apply_attachment_download_headers(
+    headers: &mut HeaderMap,
+    mime_type: &str,
+    content_length: u64,
+    etag_val: &str,
+    kind_str: &str,
+    original_filename: &str,
+) {
+    headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Ok(val) = HeaderValue::from_str(mime_type) {
         headers.insert(CONTENT_TYPE, val);
     } else {
         headers.insert(
@@ -670,7 +928,7 @@ pub async fn download_attachment(
             HeaderValue::from_static("application/octet-stream"),
         );
     }
-    if let Ok(val) = HeaderValue::from_str(&size_bytes.to_string()) {
+    if let Ok(val) = HeaderValue::from_str(&content_length.to_string()) {
         headers.insert(CONTENT_LENGTH, val);
     }
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
@@ -678,20 +936,15 @@ pub async fn download_attachment(
         CACHE_CONTROL,
         HeaderValue::from_static("private, max-age=604800"),
     );
-
-    let etag_val = format!("\"{}\"", hex_encode(&sha256));
-    if let Ok(val) = HeaderValue::from_str(&etag_val) {
+    if let Ok(val) = HeaderValue::from_str(etag_val) {
         headers.insert(ETAG, val);
     }
-
     if kind_str == "file" {
-        let disp = format_content_disposition(&original_filename);
+        let disp = format_content_disposition(original_filename);
         if let Ok(val) = HeaderValue::from_str(&disp) {
             headers.insert(CONTENT_DISPOSITION, val);
         }
     }
-
-    Ok(resp)
 }
 
 /// Runs one pass of the orphan attachment GC.
@@ -894,6 +1147,19 @@ pub fn spawn_background_maintenance(
                 Ok(_) => {}
                 Err(err) => {
                     tracing::warn!(error = ?err, "link_previews pruning failed");
+                }
+            }
+            match crate::routes_uploads::run_resumable_upload_gc_once(&pool, &storage_dir).await {
+                Ok((deleted_rows, swept_parts)) if deleted_rows > 0 || swept_parts > 0 => {
+                    tracing::info!(
+                        deleted_rows,
+                        swept_parts,
+                        "resumable upload GC sweep completed"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(error = ?err, "resumable upload GC sweep failed");
                 }
             }
         }
@@ -1100,5 +1366,124 @@ mod tests {
         assert!(!zero_age_file.exists());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn range_parser_single_suffix_invalid_zero_byte_and_multirange() {
+        // Normal single byte ranges on 1000-byte file
+        assert_eq!(
+            parse_single_byte_range("bytes=0-99", 1000),
+            ParsedRange::Satisfiable { start: 0, end: 99 }
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=500-", 1000),
+            ParsedRange::Satisfiable {
+                start: 500,
+                end: 999
+            }
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=900-5000", 1000),
+            ParsedRange::Satisfiable {
+                start: 900,
+                end: 999
+            }
+        );
+        // Suffix ranges
+        assert_eq!(
+            parse_single_byte_range("bytes=-100", 1000),
+            ParsedRange::Satisfiable {
+                start: 900,
+                end: 999
+            }
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=-5000", 1000),
+            ParsedRange::Satisfiable { start: 0, end: 999 }
+        );
+        // Case-insensitive unit
+        assert_eq!(
+            parse_single_byte_range("BYTES=10-19", 100),
+            ParsedRange::Satisfiable { start: 10, end: 19 }
+        );
+
+        // Multi-range -> ignore (serve 200 OK)
+        assert_eq!(
+            parse_single_byte_range("bytes=0-9, 20-29", 1000),
+            ParsedRange::Ignore
+        );
+
+        // Zero-byte attachment -> 416
+        assert_eq!(
+            parse_single_byte_range("bytes=0-0", 0),
+            ParsedRange::Unsatisfiable
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=0-", 0),
+            ParsedRange::Unsatisfiable
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=-10", 0),
+            ParsedRange::Unsatisfiable
+        );
+
+        // Invalid / unsatisfiable ranges -> 416
+        assert_eq!(
+            parse_single_byte_range("bytes=1000-1005", 1000),
+            ParsedRange::Unsatisfiable
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=50-10", 1000),
+            ParsedRange::Unsatisfiable
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=-0", 1000),
+            ParsedRange::Unsatisfiable
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=-", 1000),
+            ParsedRange::Unsatisfiable
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=abc-def", 1000),
+            ParsedRange::Unsatisfiable
+        );
+        assert_eq!(
+            parse_single_byte_range("items=0-5", 1000),
+            ParsedRange::Unsatisfiable
+        );
+        assert_eq!(
+            parse_single_byte_range("garbage", 1000),
+            ParsedRange::Unsatisfiable
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=0-1-2", 1000),
+            ParsedRange::Unsatisfiable
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=+0-5", 1000),
+            ParsedRange::Unsatisfiable
+        );
+    }
+
+    #[test]
+    fn if_range_strong_comparison_rejects_weak_etag() {
+        let etag = "\"0123456789abcdef\"";
+        assert!(if_range_matches_strong(etag, etag));
+        assert!(if_range_matches_strong("  \"0123456789abcdef\"  ", etag));
+
+        // Weak ETag must fail strong comparison (RFC 9110)
+        assert!(!if_range_matches_strong("W/\"0123456789abcdef\"", etag));
+        assert!(!if_range_matches_strong("w/\"0123456789abcdef\"", etag));
+
+        // Mismatched, unquoted, empty, wildcard, HTTP-date -> false (serve 200 OK)
+        assert!(!if_range_matches_strong("\"deadbeef\"", etag));
+        assert!(!if_range_matches_strong("0123456789abcdef", etag));
+        assert!(!if_range_matches_strong("*", etag));
+        assert!(!if_range_matches_strong("", etag));
+        assert!(!if_range_matches_strong(
+            "Wed, 21 Oct 2015 07:28:00 GMT",
+            etag
+        ));
     }
 }

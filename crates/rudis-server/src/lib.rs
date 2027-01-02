@@ -18,6 +18,7 @@ pub mod routes_messages;
 pub mod routes_network;
 pub mod routes_stickers;
 pub mod routes_telemetry;
+pub mod routes_uploads;
 pub mod updates;
 pub mod ws_codec;
 pub mod ws_hub;
@@ -75,6 +76,7 @@ pub struct AppState {
     pub gifs: Arc<routes_gifs::GifState>,
     pub link_previews: Arc<routes_link_previews::LinkPreviewState>,
     pub network_probe_payload: Arc<[u8]>,
+    pub upload_locks: Arc<routes_uploads::UploadLockMap>,
 }
 
 impl AppState {
@@ -105,6 +107,7 @@ impl AppState {
             gifs,
             link_previews: Arc::new(routes_link_previews::LinkPreviewState::new()),
             network_probe_payload: routes_network::build_probe_payload(),
+            upload_locks: Arc::new(routes_uploads::UploadLockMap::new()),
         })
     }
 
@@ -136,6 +139,7 @@ impl AppState {
             gifs,
             link_previews: Arc::new(routes_link_previews::LinkPreviewState::new()),
             network_probe_payload: routes_network::build_probe_payload(),
+            upload_locks: Arc::new(routes_uploads::UploadLockMap::new()),
         })
     }
 }
@@ -226,6 +230,18 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/chats/{chat_id}/search",
             get(routes_messages::search_messages),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/uploads/init",
+            post(routes_uploads::init_upload),
+        )
+        .route(
+            "/api/v1/uploads/{upload_id}/complete",
+            post(routes_uploads::complete_upload),
+        )
+        .route(
+            "/api/v1/uploads/{upload_id}",
+            delete(routes_uploads::delete_upload),
         )
         .route("/api/v1/gifs/trending", get(routes_gifs::trending_gifs))
         .route("/api/v1/gifs/search", get(routes_gifs::search_gifs))
@@ -398,11 +414,20 @@ pub fn build_router(state: AppState) -> Router {
         )
         .layer(DefaultBodyLimit::disable());
 
+    // Resumable chunk uploads live outside `CompressionLayer` with a strict 256 KiB body cap.
+    let resumable_chunk_routes = Router::new()
+        .route(
+            "/api/v1/uploads/{upload_id}/chunk",
+            put(routes_uploads::upload_chunk),
+        )
+        .layer(DefaultBodyLimit::max(routes_uploads::MAX_CHUNK_BYTES));
+
     let router = json_routes
         .merge(binary_routes)
         .merge(diagnostics_routes)
         .merge(avatar_routes)
         .merge(upload_routes)
+        .merge(resumable_chunk_routes)
         .with_state(state);
     apply_http_observability(router)
 }
