@@ -11,6 +11,7 @@ pub mod telemetry;
 pub mod traits;
 pub mod ui_contract;
 pub mod updater;
+pub mod ws_codec;
 pub mod ws_sync;
 
 use rudis_proto::AppVersion;
@@ -51,7 +52,10 @@ pub use diagnostics::{
     set_os_version_override, telemetry_queue_storage_path,
 };
 pub use format::format_human_bytes;
-pub use http_client::{HttpClient, HttpError, SessionTokens, TokenRefreshHook};
+pub use http_client::{
+    AvatarFetchOutcome, HttpClient, HttpError, ProbeMeasurement, ResumableDownloadOutcome,
+    ResumableDownloadSpec, ResumableUploadSpec, SessionTokens, TokenRefreshHook,
+};
 pub use runtime::{CoreRuntime, CoreRuntimeConfig};
 pub use store::{
     AppState, AttachmentCache, AvatarImageCache, DEFAULT_ATTACHMENT_CACHE_BYTES, GifPreviewCache,
@@ -74,12 +78,13 @@ pub use traits::{
     CoreStagedArtifactKind, CoreUpdateError, CoreUpdateTargetAccess, CountingUiWaker, DeviceId,
     FrameSink, GlobalHotkeyAction, GlobalHotkeyBackendStatus, GlobalHotkeysConfig, HotkeyBinding,
     HotkeyKey, InMemorySecretStore, InMemoryStorage, JoinParams, LocalScreenShareState,
-    MediaDevice, MediaEngine, MediaEngineError, MediaEvent, MockMediaEngine, MockMediaSnapshot,
-    ModifierSet, NoopNotificationSink, NoopUpdateInstaller, NotificationSink, RemoteScreenState,
-    ScreenAudioMode, ScreenContentType, ScreenFrameRate, ScreenResolution, ScreenShareConfig,
-    ScreenShareDefaults, ScreenSourceInfo, ScreenSourceKind, SecretStore, SecretStoreError,
-    StateStorage, StorageError, StoredFileEntry, UiVideoFrame, UiWaker, UpdateInstaller,
-    VideoColorSpace, VideoSlot, VoiceMode, YuvI420Frame, parse_legacy_ptt_key,
+    MediaDevice, MediaEngine, MediaEngineError, MediaEvent, MemoryPartFileStorage, MockMediaEngine,
+    MockMediaSnapshot, ModifierSet, NoopNotificationSink, NoopUpdateInstaller, NotificationSink,
+    PartFileStorage, RemoteScreenState, ScreenAudioMode, ScreenContentType, ScreenFrameRate,
+    ScreenResolution, ScreenShareConfig, ScreenShareDefaults, ScreenSourceInfo, ScreenSourceKind,
+    SecretStore, SecretStoreError, StateStorage, StorageError, StoredFileEntry, UiVideoFrame,
+    UiWaker, UpdateInstaller, VideoColorSpace, VideoSlot, VoiceMode, YuvI420Frame,
+    parse_legacy_ptt_key,
 };
 pub use ui_contract::{
     ActiveCallState, AppStateSnapshot, AttachmentLoadState, AuthPhase, CallParticipantView,

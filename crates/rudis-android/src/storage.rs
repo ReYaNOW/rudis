@@ -1,13 +1,15 @@
 //! Android file storage (`StateStorage`) and Keystore-backed secret storage (`SecretStore`).
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
-use rudis_core::{SecretStore, SecretStoreError, StateStorage, StorageError, StoredFileEntry};
+use rudis_core::{
+    PartFileStorage, SecretStore, SecretStoreError, StateStorage, StorageError, StoredFileEntry,
+};
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 const TEMP_FILE_PREFIX: &str = ".rudis-tmp.";
@@ -117,7 +119,7 @@ impl AndroidStateStorage {
             let Some(name_str) = name.to_str() else {
                 continue;
             };
-            if name_str.starts_with(TEMP_FILE_PREFIX) {
+            if name_str.starts_with(TEMP_FILE_PREFIX) || name_str == ".parts" {
                 continue;
             }
             let rel_path = if rel_prefix.is_empty() {
@@ -233,6 +235,132 @@ impl StateStorage for AndroidStateStorage {
         self.resolve_rel(rel_path, false)
             .ok()
             .is_some_and(|(_, path)| path.is_file())
+    }
+}
+
+impl AndroidStateStorage {
+    fn resolve_part_paths(&self, key: &str) -> Result<(PathBuf, PathBuf), StorageError> {
+        if key.is_empty()
+            || key == "."
+            || key == ".."
+            || key.contains('/')
+            || key.contains('\\')
+            || key.contains('\0')
+            || key.contains(':')
+            || key.chars().any(char::is_control)
+        {
+            return Err(StorageError::InvalidPath(key.to_string()));
+        }
+        let parts_dir = self.root.join(".parts");
+        let part_path = parts_dir.join(format!("{key}.part"));
+        let meta_path = parts_dir.join(format!("{key}.meta"));
+        if !part_path.starts_with(&parts_dir) || !meta_path.starts_with(&parts_dir) {
+            return Err(StorageError::InvalidPath(key.to_string()));
+        }
+        Ok((part_path, meta_path))
+    }
+}
+
+impl PartFileStorage for AndroidStateStorage {
+    fn file_len(&self, key: &str) -> Result<u64, StorageError> {
+        let (part_path, _) = self.resolve_part_paths(key)?;
+        match fs::metadata(&part_path) {
+            Ok(meta) => Ok(meta.len()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(0),
+            Err(err) => Err(StorageError::Io(err.to_string())),
+        }
+    }
+
+    fn append_chunk(&self, key: &str, chunk: &[u8]) -> Result<u64, StorageError> {
+        let (part_path, _) = self.resolve_part_paths(key)?;
+        if let Some(parent) = part_path.parent() {
+            fs::create_dir_all(parent).map_err(|err| StorageError::Io(err.to_string()))?;
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&part_path)
+            .map_err(|err| StorageError::Io(err.to_string()))?;
+        file.write_all(chunk)
+            .map_err(|err| StorageError::Io(err.to_string()))?;
+        file.flush()
+            .map_err(|err| StorageError::Io(err.to_string()))?;
+        let len = file
+            .metadata()
+            .map_err(|err| StorageError::Io(err.to_string()))?
+            .len();
+        Ok(len)
+    }
+
+    fn truncate(&self, key: &str, len: u64) -> Result<(), StorageError> {
+        let (part_path, _) = self.resolve_part_paths(key)?;
+        match OpenOptions::new().write(true).open(&part_path) {
+            Ok(file) => file
+                .set_len(len)
+                .map_err(|err| StorageError::Io(err.to_string())),
+            Err(err) if err.kind() == io::ErrorKind::NotFound && len == 0 => Ok(()),
+            Err(err) => Err(StorageError::Io(err.to_string())),
+        }
+    }
+
+    fn read_chunk(&self, key: &str, offset: u64, buf: &mut [u8]) -> Result<usize, StorageError> {
+        let (part_path, _) = self.resolve_part_paths(key)?;
+        let mut file = match fs::File::open(&part_path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(err) => return Err(StorageError::Io(err.to_string())),
+        };
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|err| StorageError::Io(err.to_string()))?;
+        file.read(buf)
+            .map_err(|err| StorageError::Io(err.to_string()))
+    }
+
+    fn commit_atomic(&self, key: &str, dest_rel_path: &str) -> Result<(), StorageError> {
+        let (part_path, meta_path) = self.resolve_part_paths(key)?;
+        let (_, dest_path) = self.resolve_rel(dest_rel_path, false)?;
+        if let Some(parent) = dest_path.parent() {
+            fs::create_dir_all(parent).map_err(|err| StorageError::Io(err.to_string()))?;
+        }
+        {
+            let file =
+                fs::File::open(&part_path).map_err(|err| StorageError::Io(err.to_string()))?;
+            file.sync_all()
+                .map_err(|err| StorageError::Io(err.to_string()))?;
+        }
+        #[cfg(windows)]
+        if dest_path.exists() {
+            let _ = fs::remove_file(&dest_path);
+        }
+        fs::rename(&part_path, &dest_path).map_err(|err| StorageError::Io(err.to_string()))?;
+        let _ = fs::remove_file(&meta_path);
+        Ok(())
+    }
+
+    fn delete_part(&self, key: &str) -> Result<(), StorageError> {
+        let (part_path, meta_path) = self.resolve_part_paths(key)?;
+        for path in [part_path, meta_path] {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(StorageError::Io(err.to_string())),
+            }
+        }
+        Ok(())
+    }
+
+    fn read_meta(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        let (_, meta_path) = self.resolve_part_paths(key)?;
+        match fs::read(&meta_path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(StorageError::Io(err.to_string())),
+        }
+    }
+
+    fn write_meta(&self, key: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        let (_, meta_path) = self.resolve_part_paths(key)?;
+        atomic_write_file(&meta_path, bytes)
     }
 }
 

@@ -1611,7 +1611,8 @@ fn run_desktop_session(
     let notifications = Arc::new(PlatformNotificationSink::new(proxy.clone()));
     let waker = Arc::new(EventLoopUiWaker::new(proxy.clone()));
     let update_installer = Arc::new(PlatformUpdateInstaller::new(proxy.clone()));
-    let core_config = CoreRuntimeConfig::for_desktop(update_installer);
+    let core_config =
+        CoreRuntimeConfig::for_desktop(update_installer).with_part_storage(storage.clone());
 
     let core = match CoreRuntime::with_config(
         storage,

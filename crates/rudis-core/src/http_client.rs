@@ -2,7 +2,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::{Method, Response, StatusCode};
 use rudis_proto::{
@@ -15,8 +15,10 @@ use rudis_proto::{
     LinkPreviewBatchRequest, LinkPreviewBatchResponse, LinkPreviewDto, LoginRequest, LogoutRequest,
     MAX_ATTACHMENT_BYTES_SETTING, MarkReadRequest, MarkReadResponse, MessageDto,
     MessagesPageResponse, MessagesQuery, MuteChatRequest, ReadyResponse, RefreshRequest,
-    RegisterRequest, RotateStaticInviteResponse, SearchMessagesQuery, SearchMessagesResponse,
-    SendMessageRequest, ServerInfoDto, StartCallRequest, StartCallResponse, StickerSearchResponse,
+    RegisterRequest, ResumableUploadChunkResponse, ResumableUploadConflict,
+    ResumableUploadInitRequest, ResumableUploadInitResponse, ResumableUploadStatus,
+    RotateStaticInviteResponse, SearchMessagesQuery, SearchMessagesResponse, SendMessageRequest,
+    ServerInfoDto, StartCallRequest, StartCallResponse, StickerSearchResponse,
     TelemetryBatchRequest, TelemetryBatchResponse, UpdateAdminSettingsRequest,
     UpdateAdminUserRequest, UpdateCallStateRequest, UpdateChatRequest, UpdateProfileRequest,
     UpdateRemoteAudioRequest, UpdateRemoteAudioResponse, UpgradeGuestRequest, UserDto,
@@ -24,20 +26,77 @@ use rudis_proto::{
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, RwLock};
 use tokio_util::io::ReaderStream;
 use url::Url;
 use uuid::Uuid;
 
+use crate::traits::PartFileStorage;
+
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+const DEFAULT_STALL_TIMEOUT: Duration = Duration::from_secs(20);
 const ATTACHMENT_TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_ATTACHMENT_DOWNLOAD_BYTES: usize = MAX_ATTACHMENT_BYTES_SETTING as usize;
 const MAX_AVATAR_DOWNLOAD_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PROBE_DOWNLOAD_BYTES: usize = 256 * 1024;
+const MAX_RESUMABLE_CHUNK_BYTES: usize = 256 * 1024;
+const MAX_UPLOAD_CONFLICT_RESYNCS: usize = 5;
 const MAX_PICKER_MEDIA_BYTES: usize = 12 * 1024 * 1024;
 const MAX_JSON_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// Active bandwidth probe measurement returned by [`HttpClient::network_probe`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProbeMeasurement {
+    pub bytes_received: usize,
+    pub elapsed: Duration,
+    pub throughput_kbps: f64,
+}
+
+/// Result of [`HttpClient::download_avatar_conditional`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AvatarFetchOutcome {
+    NotModified,
+    Downloaded {
+        bytes: Vec<u8>,
+        etag: Option<String>,
+    },
+}
+
+/// Parameters for [`HttpClient::download_attachment_resumable`].
+#[derive(Clone, Debug)]
+pub struct ResumableDownloadSpec<'a> {
+    pub attachment_id: Uuid,
+    pub part_key: &'a str,
+    pub dest_rel_path: &'a str,
+    pub expected_sha256: Option<&'a str>,
+    pub if_range_etag: Option<&'a str>,
+    pub max_allowed_bytes: u64,
+}
+
+/// Result of a verified [`HttpClient::download_attachment_resumable`] transfer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResumableDownloadOutcome {
+    pub total_bytes: u64,
+    pub sha256_hex: String,
+    pub resumed_from_bytes: u64,
+}
+
+/// Parameters for [`HttpClient::upload_attachment_resumable`].
+#[derive(Clone, Debug)]
+pub struct ResumableUploadSpec<'a> {
+    pub chat_id: Uuid,
+    pub client_upload_id: Uuid,
+    pub mode: AttachmentUploadMode,
+    pub filename: &'a str,
+    pub mime_type: &'a str,
+    pub sha256_expected: Option<&'a str>,
+    pub chunk_size: usize,
+}
 
 /// Error returned by [`HttpClient`] operations.
 #[derive(Debug, thiserror::Error)]
@@ -146,6 +205,8 @@ struct TokenState {
 pub struct HttpClient {
     base_url: Url,
     client: reqwest::Client,
+    streaming_client: reqwest::Client,
+    stall_timeout: Duration,
     tokens: Arc<RwLock<TokenState>>,
     refresh_lock: Arc<Mutex<()>>,
     on_token_refresh: Arc<RwLock<Option<TokenRefreshHook>>>,
@@ -166,17 +227,30 @@ impl HttpClient {
         let mut builder = reqwest::Client::builder()
             .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
             .timeout(DEFAULT_REQUEST_TIMEOUT)
+            .tcp_keepalive(Some(DEFAULT_TCP_KEEPALIVE))
+            .tcp_nodelay(true)
+            .redirect(reqwest::redirect::Policy::none());
+        let mut streaming_builder = reqwest::Client::builder()
+            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+            .tcp_keepalive(Some(DEFAULT_TCP_KEEPALIVE))
+            .tcp_nodelay(true)
             .redirect(reqwest::redirect::Policy::none());
         if is_loopback_url(&base_url) {
             builder = builder.no_proxy();
+            streaming_builder = streaming_builder.no_proxy();
         }
         let client = builder
+            .build()
+            .map_err(|err| HttpError::Transport(err.to_string()))?;
+        let streaming_client = streaming_builder
             .build()
             .map_err(|err| HttpError::Transport(err.to_string()))?;
 
         Ok(Self {
             base_url,
             client,
+            streaming_client,
+            stall_timeout: DEFAULT_STALL_TIMEOUT,
             tokens: Arc::new(RwLock::new(TokenState {
                 epoch: 0,
                 tokens: None,
@@ -184,6 +258,13 @@ impl HttpClient {
             refresh_lock: Arc::new(Mutex::new(())),
             on_token_refresh: Arc::new(RwLock::new(None)),
         })
+    }
+
+    /// Overrides the per-chunk stall timeout used for streaming downloads and chunk uploads.
+    #[must_use]
+    pub fn with_stall_timeout(mut self, timeout: Duration) -> Self {
+        self.stall_timeout = timeout;
+        self
     }
 
     /// Returns the normalized base server URL.
@@ -730,18 +811,14 @@ impl HttpClient {
         let att_seg = attachment_id.to_string();
         let url = self.endpoint(&["api", "v1", "attachments", &att_seg])?;
         let resp = self
-            .send_authed_raw(|token| {
-                self.client
-                    .get(url.clone())
-                    .timeout(ATTACHMENT_TRANSFER_TIMEOUT)
-                    .bearer_auth(token)
-            })
+            .send_authed_raw(|token| self.streaming_client.get(url.clone()).bearer_auth(token))
             .await?;
-        parse_bytes_response_capped(resp, max_bytes).await
+        parse_bytes_response_capped_with_stall_timeout(resp, max_bytes, self.stall_timeout).await
     }
 
     /// Streams `GET /api/v1/attachments/{id}` directly to `dest_path` without buffering the whole
-    /// payload in memory. Removes `dest_path` if an I/O or transport error occurs mid-transfer.
+    /// payload in memory, enforcing per-chunk stall timeout instead of a total transfer timeout.
+    /// Removes `dest_path` if an I/O or transport error occurs mid-transfer.
     pub async fn download_attachment_to_path(
         &self,
         attachment_id: Uuid,
@@ -750,29 +827,12 @@ impl HttpClient {
         let att_seg = attachment_id.to_string();
         let url = self.endpoint(&["api", "v1", "attachments", &att_seg])?;
         let mut resp = self
-            .send_authed_raw(|token| {
-                self.client
-                    .get(url.clone())
-                    .timeout(ATTACHMENT_TRANSFER_TIMEOUT)
-                    .bearer_auth(token)
-            })
+            .send_authed_raw(|token| self.streaming_client.get(url.clone()).bearer_auth(token))
             .await?;
 
         let status = resp.status();
         if !status.is_success() {
-            let mut err_buf = Vec::new();
-            while let Some(chunk) = resp
-                .chunk()
-                .await
-                .map_err(|err| HttpError::Transport(err.to_string()))?
-            {
-                let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(err_buf.len());
-                if remaining == 0 {
-                    break;
-                }
-                let take = chunk.len().min(remaining);
-                err_buf.extend_from_slice(&chunk[..take]);
-            }
+            let err_buf = read_error_body_capped(&mut resp, self.stall_timeout).await?;
             return Err(decode_error_body(status, &err_buf));
         }
 
@@ -789,15 +849,14 @@ impl HttpClient {
 
         let mut total_bytes = 0u64;
         let stream_res: Result<(), HttpError> = async {
-            while let Some(chunk) = resp
-                .chunk()
-                .await
-                .map_err(|err| HttpError::Transport(err.to_string()))?
+            while let Some(chunk) =
+                next_chunk_with_stall_timeout(&mut resp, self.stall_timeout).await?
             {
-                file.write_all(&chunk).await.map_err(|err| {
+                let slice = chunk.as_ref();
+                file.write_all(slice).await.map_err(|err| {
                     HttpError::Transport(format!("failed to write download file: {err}"))
                 })?;
-                total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+                total_bytes = total_bytes.saturating_add(slice.len() as u64);
             }
             file.flush().await.map_err(|err| {
                 HttpError::Transport(format!("failed to flush download file: {err}"))
@@ -812,6 +871,413 @@ impl HttpClient {
             return Err(err);
         }
         Ok(total_bytes)
+    }
+
+    /// Streams `GET /api/v1/attachments/{id}` into [`PartFileStorage`] with `HTTP Range` resume,
+    /// `If-Range` validation, per-chunk `20s` stall timeout, `Content-Range` verification,
+    /// SHA-256 verification, and atomic commit.
+    pub async fn download_attachment_resumable<F>(
+        &self,
+        spec: &ResumableDownloadSpec<'_>,
+        part_storage: &dyn PartFileStorage,
+        mut on_progress: F,
+    ) -> Result<ResumableDownloadOutcome, HttpError>
+    where
+        F: FnMut(u64, Option<u64>),
+    {
+        let mut written_bytes = part_storage
+            .file_len(spec.part_key)
+            .map_err(|err| HttpError::Transport(format!("part storage file_len failed: {err}")))?;
+        if written_bytes > spec.max_allowed_bytes {
+            part_storage.truncate(spec.part_key, 0).map_err(|err| {
+                HttpError::Transport(format!("part storage truncate failed: {err}"))
+            })?;
+            written_bytes = 0;
+        }
+
+        let stored_etag = if written_bytes > 0 {
+            part_storage
+                .read_meta(spec.part_key)
+                .ok()
+                .flatten()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+
+        let if_range_val: Option<String> = if let Some(etag) = spec.if_range_etag {
+            Some(etag.to_string())
+        } else if let Some(sha) = spec.expected_sha256 {
+            let trimmed = sha.trim();
+            if trimmed.starts_with('"') {
+                Some(trimmed.to_string())
+            } else {
+                Some(format!("\"{trimmed}\""))
+            }
+        } else {
+            stored_etag
+        };
+
+        let att_seg = spec.attachment_id.to_string();
+        let url = self.endpoint(&["api", "v1", "attachments", &att_seg])?;
+        let mut resp = self
+            .send_authed_raw(|token| {
+                let mut req = self.streaming_client.get(url.clone()).bearer_auth(token);
+                if written_bytes > 0 {
+                    req = req.header(reqwest::header::RANGE, format!("bytes={written_bytes}-"));
+                    if let Some(ref if_range) = if_range_val {
+                        req = req.header(reqwest::header::IF_RANGE, if_range);
+                    }
+                }
+                req
+            })
+            .await?;
+
+        let status = resp.status();
+        let mut resumed_from_bytes = written_bytes;
+        let expected_total: Option<u64>;
+
+        match status {
+            StatusCode::OK => {
+                if written_bytes > 0 {
+                    part_storage.truncate(spec.part_key, 0).map_err(|err| {
+                        HttpError::Transport(format!("part storage truncate failed: {err}"))
+                    })?;
+                    written_bytes = 0;
+                    resumed_from_bytes = 0;
+                }
+                if let Some(len) = resp.content_length()
+                    && len > spec.max_allowed_bytes
+                {
+                    return Err(HttpError::Transport(format!(
+                        "response body ({len} bytes) exceeds maximum allowed size of {} bytes",
+                        spec.max_allowed_bytes
+                    )));
+                }
+                if let Some(etag) = resp
+                    .headers()
+                    .get(reqwest::header::ETAG)
+                    .and_then(|v| v.to_str().ok())
+                {
+                    let _ = part_storage.write_meta(spec.part_key, etag.as_bytes());
+                }
+                expected_total = resp.content_length();
+            }
+            StatusCode::PARTIAL_CONTENT => {
+                let raw_cr = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| {
+                        HttpError::Transport(
+                            "206 Partial Content missing Content-Range header".to_string(),
+                        )
+                    })?;
+                let Some((start, end, total)) = parse_content_range_header(raw_cr) else {
+                    return Err(HttpError::Transport(format!(
+                        "invalid Content-Range header: {raw_cr}"
+                    )));
+                };
+                if start != written_bytes {
+                    return Err(HttpError::Transport(format!(
+                        "Content-Range start {start} does not match written_bytes {written_bytes}"
+                    )));
+                }
+                if total > spec.max_allowed_bytes {
+                    return Err(HttpError::Transport(format!(
+                        "Content-Range total {total} exceeds max_allowed_bytes {}",
+                        spec.max_allowed_bytes
+                    )));
+                }
+                if end >= total {
+                    return Err(HttpError::Transport(format!(
+                        "Content-Range end {end} out of bounds for total {total}"
+                    )));
+                }
+                expected_total = Some(total);
+            }
+            StatusCode::RANGE_NOT_SATISFIABLE => {
+                let raw_cr = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if written_bytes > 0
+                    && parse_content_range_unsatisfied(raw_cr) == Some(written_bytes)
+                {
+                    expected_total = Some(written_bytes);
+                } else {
+                    let _ = part_storage.truncate(spec.part_key, 0);
+                    let err_buf = read_error_body_capped(&mut resp, self.stall_timeout).await?;
+                    return Err(decode_error_body(status, &err_buf));
+                }
+            }
+            _ => {
+                let err_buf = read_error_body_capped(&mut resp, self.stall_timeout).await?;
+                return Err(decode_error_body(status, &err_buf));
+            }
+        }
+
+        if status != StatusCode::RANGE_NOT_SATISFIABLE {
+            while let Some(chunk) =
+                next_chunk_with_stall_timeout(&mut resp, self.stall_timeout).await?
+            {
+                let slice = chunk.as_ref();
+                let next_len = written_bytes.saturating_add(slice.len() as u64);
+                if next_len > spec.max_allowed_bytes {
+                    return Err(HttpError::Transport(format!(
+                        "download exceeded max_allowed_bytes ({})",
+                        spec.max_allowed_bytes
+                    )));
+                }
+                written_bytes = part_storage
+                    .append_chunk(spec.part_key, slice)
+                    .map_err(|err| {
+                        HttpError::Transport(format!("part storage append_chunk failed: {err}"))
+                    })?;
+                on_progress(written_bytes, expected_total);
+            }
+        }
+
+        if let Some(total) = expected_total
+            && written_bytes != total
+        {
+            return Err(HttpError::Transport(format!(
+                "incomplete download: received {written_bytes} of {total} bytes"
+            )));
+        }
+
+        let actual_sha256 = compute_part_sha256_hex(part_storage, spec.part_key)?;
+        if let Some(expected) = spec.expected_sha256 {
+            let expected_clean = expected.trim().trim_matches('"');
+            if !actual_sha256.eq_ignore_ascii_case(expected_clean) {
+                return Err(HttpError::Transport(format!(
+                    "attachment sha256 mismatch: expected {expected_clean}, got {actual_sha256}"
+                )));
+            }
+        }
+
+        part_storage
+            .commit_atomic(spec.part_key, spec.dest_rel_path)
+            .map_err(|err| {
+                HttpError::Transport(format!("part storage commit_atomic failed: {err}"))
+            })?;
+
+        Ok(ResumableDownloadOutcome {
+            total_bytes: written_bytes,
+            sha256_hex: actual_sha256,
+            resumed_from_bytes,
+        })
+    }
+
+    /// Uploads an attachment using the resumable chunked protocol (`uploads/init` ->
+    /// `uploads/{id}/chunk?offset=N` -> `uploads/{id}/complete`), recovering from `409 Conflict`
+    /// offset mismatches and calling `DELETE /api/v1/uploads/{id}` on fatal errors.
+    pub async fn upload_attachment_resumable<F>(
+        &self,
+        spec: &ResumableUploadSpec<'_>,
+        data: &[u8],
+        mut on_progress: F,
+    ) -> Result<AttachmentDto, HttpError>
+    where
+        F: FnMut(u64, u64),
+    {
+        if data.is_empty() {
+            return Err(HttpError::Validation(
+                "resumable upload payload must not be empty".to_string(),
+            ));
+        }
+        let total_bytes_i64 = i64::try_from(data.len())
+            .map_err(|_| HttpError::Validation("upload size overflows i64".to_string()))?;
+        let total_bytes_u64 = data.len() as u64;
+
+        let chat_seg = spec.chat_id.to_string();
+        let init_url = self.endpoint(&["api", "v1", "chats", &chat_seg, "uploads", "init"])?;
+        let init_req = ResumableUploadInitRequest {
+            client_upload_id: spec.client_upload_id,
+            mode: spec.mode,
+            filename: spec.filename.to_string(),
+            mime_type: spec.mime_type.to_string(),
+            total_bytes: total_bytes_i64,
+            sha256_expected: spec.sha256_expected.map(ToOwned::to_owned),
+        };
+        let init_resp: ResumableUploadInitResponse = self
+            .send_authed_json(Method::POST, init_url, Some(&init_req))
+            .await?;
+
+        if init_resp.status == ResumableUploadStatus::Completed
+            && let Some(attachment) = init_resp.attachment
+        {
+            on_progress(total_bytes_u64, total_bytes_u64);
+            return Ok(attachment);
+        }
+
+        let upload_id = init_resp.upload_id;
+        let server_chunk_size = usize::try_from(init_resp.chunk_size)
+            .unwrap_or(MAX_RESUMABLE_CHUNK_BYTES)
+            .max(1);
+        let requested_chunk = spec.chunk_size.max(1);
+        let effective_chunk_size = requested_chunk
+            .min(server_chunk_size)
+            .min(MAX_RESUMABLE_CHUNK_BYTES);
+
+        let mut offset = usize::try_from(init_resp.received_bytes).map_err(|_| {
+            HttpError::Transport(format!(
+                "invalid negative received_bytes from upload init: {}",
+                init_resp.received_bytes
+            ))
+        })?;
+        if offset > data.len() {
+            let _ = self.abort_resumable_upload(upload_id).await;
+            return Err(HttpError::Transport(format!(
+                "server received_bytes {offset} exceeds local payload length {}",
+                data.len()
+            )));
+        }
+
+        on_progress(offset as u64, total_bytes_u64);
+
+        let upload_seg = upload_id.to_string();
+        let mut conflict_resyncs = 0usize;
+
+        while offset < data.len() {
+            let end = offset.saturating_add(effective_chunk_size).min(data.len());
+            let chunk = data[offset..end].to_vec();
+            let mut chunk_url = self.endpoint(&["api", "v1", "uploads", &upload_seg, "chunk"])?;
+            chunk_url
+                .query_pairs_mut()
+                .append_pair("offset", &offset.to_string());
+
+            let send_fut = self.send_authed_raw(|token| {
+                self.streaming_client
+                    .put(chunk_url.clone())
+                    .bearer_auth(token)
+                    .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                    .body(chunk.clone())
+            });
+            let mut resp = tokio::time::timeout(self.stall_timeout, send_fut)
+                .await
+                .map_err(|_| {
+                    HttpError::Transport(format!(
+                        "upload chunk stalled after {}s",
+                        self.stall_timeout.as_secs()
+                    ))
+                })??;
+
+            let status = resp.status();
+            if status.is_success() {
+                let parsed: ResumableUploadChunkResponse = parse_json_response(resp).await?;
+                let next_offset = usize::try_from(parsed.received_bytes).map_err(|_| {
+                    HttpError::Transport(format!(
+                        "invalid received_bytes in chunk response: {}",
+                        parsed.received_bytes
+                    ))
+                })?;
+                if next_offset <= offset || next_offset > data.len() {
+                    return Err(HttpError::Transport(format!(
+                        "server returned out-of-range received_bytes {next_offset} (prev {offset}, total {})",
+                        data.len()
+                    )));
+                }
+                offset = next_offset;
+                on_progress(offset as u64, total_bytes_u64);
+                continue;
+            }
+
+            if status == StatusCode::CONFLICT {
+                let err_bytes = read_error_body_capped(&mut resp, self.stall_timeout).await?;
+                if let Ok(conflict) = serde_json::from_slice::<ResumableUploadConflict>(&err_bytes)
+                {
+                    let server_offset = usize::try_from(conflict.received_bytes).ok();
+                    if let Some(valid_offset) = server_offset
+                        && valid_offset <= data.len()
+                        && conflict_resyncs < MAX_UPLOAD_CONFLICT_RESYNCS
+                    {
+                        conflict_resyncs += 1;
+                        offset = valid_offset;
+                        on_progress(offset as u64, total_bytes_u64);
+                        continue;
+                    }
+                }
+                return Err(decode_error_body(status, &err_bytes));
+            }
+
+            let err_bytes = read_error_body_capped(&mut resp, self.stall_timeout).await?;
+            let err = decode_error_body(status, &err_bytes);
+            if status.is_client_error()
+                && status != StatusCode::GONE
+                && status != StatusCode::NOT_FOUND
+                && status != StatusCode::TOO_MANY_REQUESTS
+                && status != StatusCode::REQUEST_TIMEOUT
+            {
+                let _ = self.abort_resumable_upload(upload_id).await;
+            }
+            return Err(err);
+        }
+
+        let complete_url = self.endpoint(&["api", "v1", "uploads", &upload_seg, "complete"])?;
+        self.send_authed_json(Method::POST, complete_url, Option::<&()>::None)
+            .await
+    }
+
+    /// Aborts a resumable upload on the server (`DELETE /api/v1/uploads/{upload_id}`).
+    pub async fn abort_resumable_upload(&self, upload_id: Uuid) -> Result<(), HttpError> {
+        let upload_seg = upload_id.to_string();
+        let url = self.endpoint(&["api", "v1", "uploads", &upload_seg])?;
+        self.send_authed_empty(Method::DELETE, url, Option::<&()>::None)
+            .await
+    }
+
+    /// Runs an active bandwidth probe (`GET /api/v1/network/probe`) bounded by `timeout`.
+    pub async fn network_probe(&self, timeout: Duration) -> Result<ProbeMeasurement, HttpError> {
+        let url = self.endpoint(&["api", "v1", "network", "probe"])?;
+        let started = Instant::now();
+        let probe_fut = async {
+            let mut resp = self
+                .send_authed_raw(|token| self.streaming_client.get(url.clone()).bearer_auth(token))
+                .await?;
+            let status = resp.status();
+            if !status.is_success() {
+                let err_buf = read_error_body_capped(&mut resp, timeout).await?;
+                return Err(decode_error_body(status, &err_buf));
+            }
+            let mut bytes_received = 0usize;
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|err| HttpError::Transport(err.to_string()))?
+            {
+                bytes_received = bytes_received.saturating_add(chunk.len());
+                if bytes_received > MAX_PROBE_DOWNLOAD_BYTES {
+                    return Err(HttpError::Transport(format!(
+                        "network probe response exceeded {MAX_PROBE_DOWNLOAD_BYTES} bytes"
+                    )));
+                }
+            }
+            let elapsed = started.elapsed();
+            let secs = elapsed.as_secs_f64();
+            let throughput_kbps = if secs > 0.0 {
+                (bytes_received as f64 * 8.0) / (secs * 1000.0)
+            } else {
+                0.0
+            };
+            Ok(ProbeMeasurement {
+                bytes_received,
+                elapsed,
+                throughput_kbps,
+            })
+        };
+
+        tokio::time::timeout(timeout, probe_fut)
+            .await
+            .map_err(|_| {
+                HttpError::Transport(format!(
+                    "network probe timed out after {}ms",
+                    timeout.as_millis()
+                ))
+            })?
     }
 
     pub async fn fetch_link_previews(
@@ -1027,6 +1493,42 @@ impl HttpClient {
             })
             .await?;
         parse_bytes_response_capped(resp, MAX_AVATAR_DOWNLOAD_BYTES).await
+    }
+
+    /// Downloads a user avatar with optional `If-None-Match` conditional caching (`304 Not Modified`).
+    pub async fn download_avatar_conditional(
+        &self,
+        user_id: Uuid,
+        if_none_match: Option<&str>,
+    ) -> Result<AvatarFetchOutcome, HttpError> {
+        let user_seg = user_id.to_string();
+        let url = self.endpoint(&["api", "v1", "users", &user_seg, "avatar"])?;
+        let etag_hdr = if_none_match.map(ToOwned::to_owned);
+        let resp = self
+            .send_authed_raw(|token| {
+                let mut req = self
+                    .client
+                    .get(url.clone())
+                    .timeout(DEFAULT_REQUEST_TIMEOUT)
+                    .bearer_auth(token);
+                if let Some(ref val) = etag_hdr {
+                    req = req.header(reqwest::header::IF_NONE_MATCH, val);
+                }
+                req
+            })
+            .await?;
+
+        if resp.status() == StatusCode::NOT_MODIFIED {
+            return Ok(AvatarFetchOutcome::NotModified);
+        }
+
+        let etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+        let bytes = parse_bytes_response_capped(resp, MAX_AVATAR_DOWNLOAD_BYTES).await?;
+        Ok(AvatarFetchOutcome::Downloaded { bytes, etag })
     }
 
     // -----------------------------------------------------------------------
@@ -1468,6 +1970,128 @@ async fn parse_empty_response(resp: Response) -> Result<(), HttpError> {
     Err(decode_error_body(status, &bytes))
 }
 
+async fn next_chunk_with_stall_timeout(
+    resp: &mut Response,
+    stall_timeout: Duration,
+) -> Result<Option<impl AsRef<[u8]>>, HttpError> {
+    tokio::time::timeout(stall_timeout, resp.chunk())
+        .await
+        .map_err(|_| {
+            HttpError::Transport(format!(
+                "download stalled: no chunk received within {}ms",
+                stall_timeout.as_millis()
+            ))
+        })?
+        .map_err(|err| HttpError::Transport(err.to_string()))
+}
+
+async fn read_error_body_capped(
+    resp: &mut Response,
+    stall_timeout: Duration,
+) -> Result<Vec<u8>, HttpError> {
+    let mut err_buf = Vec::new();
+    while let Some(chunk) = next_chunk_with_stall_timeout(resp, stall_timeout).await? {
+        let slice = chunk.as_ref();
+        let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(err_buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = slice.len().min(remaining);
+        err_buf.extend_from_slice(&slice[..take]);
+    }
+    Ok(err_buf)
+}
+
+async fn parse_bytes_response_capped_with_stall_timeout(
+    mut resp: Response,
+    max_bytes: usize,
+    stall_timeout: Duration,
+) -> Result<Vec<u8>, HttpError> {
+    let status = resp.status();
+    if !status.is_success() {
+        let err_buf = read_error_body_capped(&mut resp, stall_timeout).await?;
+        return Err(decode_error_body(status, &err_buf));
+    }
+
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err(HttpError::Transport(format!(
+            "response body exceeds maximum allowed size of {max_bytes} bytes"
+        )));
+    }
+
+    let initial_cap = resp
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .unwrap_or(0)
+        .min(max_bytes)
+        .min(256 * 1024);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = next_chunk_with_stall_timeout(&mut resp, stall_timeout).await? {
+        let slice = chunk.as_ref();
+        if buf.len().saturating_add(slice.len()) > max_bytes {
+            return Err(HttpError::Transport(format!(
+                "response body exceeds maximum allowed size of {max_bytes} bytes"
+            )));
+        }
+        buf.extend_from_slice(slice);
+    }
+    Ok(buf)
+}
+
+fn parse_content_range_header(raw: &str) -> Option<(u64, u64, u64)> {
+    let rest = raw.trim().strip_prefix("bytes ")?;
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_str, end_str) = range_part.split_once('-')?;
+    let start: u64 = start_str.parse().ok()?;
+    let end: u64 = end_str.parse().ok()?;
+    let total: u64 = total_part.parse().ok()?;
+    if end < start || total == 0 || end >= total {
+        return None;
+    }
+    Some((start, end, total))
+}
+
+fn parse_content_range_unsatisfied(raw: &str) -> Option<u64> {
+    let rest = raw.trim().strip_prefix("bytes */")?;
+    rest.parse::<u64>().ok()
+}
+
+fn compute_part_sha256_hex(
+    part_storage: &dyn PartFileStorage,
+    key: &str,
+) -> Result<String, HttpError> {
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut offset = 0u64;
+    loop {
+        let n = part_storage
+            .read_chunk(key, offset, &mut buf)
+            .map_err(|err| {
+                HttpError::Transport(format!("part storage read_chunk failed: {err}"))
+            })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        offset = offset.saturating_add(n as u64);
+    }
+    let digest = hasher.finalize();
+    Ok(encode_hex_lower(&digest))
+}
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 async fn parse_bytes_response_capped(
     mut resp: Response,
     max_bytes: usize,
@@ -1724,5 +2348,534 @@ mod tests {
             .await
             .expect_err("chunked attachment exceeding limit must be rejected");
         assert!(matches!(err, HttpError::Transport(_)), "got {err:?}");
+    }
+
+    fn test_tokens() -> SessionTokens {
+        SessionTokens {
+            access_token: "tok".to_string(),
+            refresh_token: "ref".to_string(),
+            session_id: Uuid::new_v4(),
+            expires_in_secs: 3600,
+        }
+    }
+
+    #[tokio::test]
+    async fn http_client_per_chunk_20s_stall_timeout_allows_slow_stream_and_aborts_stalled() {
+        use axum::response::IntoResponse;
+
+        let slow_id = Uuid::new_v4();
+        let stalled_id = Uuid::new_v4();
+        let slow_route = format!("/api/v1/attachments/{slow_id}");
+        let stalled_route = format!("/api/v1/attachments/{stalled_id}");
+
+        let app = Router::new()
+            .route(
+                &slow_route,
+                get(|| async {
+                    // 5 chunks spaced 45ms apart = 225ms total > 120ms per-chunk timeout,
+                    // but every individual chunk arrives well within 120ms.
+                    let s = stream::unfold(0u8, |i| async move {
+                        if i >= 5 {
+                            return None;
+                        }
+                        tokio::time::sleep(Duration::from_millis(45)).await;
+                        Some((Ok::<Vec<u8>, std::io::Error>(vec![b'a' + i; 16]), i + 1))
+                    });
+                    Body::from_stream(s).into_response()
+                }),
+            )
+            .route(
+                &stalled_route,
+                get(|| async {
+                    // First chunk immediate, second chunk stalls for 400ms (> 120ms stall timeout).
+                    let s = stream::unfold(0u8, |i| async move {
+                        if i == 0 {
+                            Some((Ok::<Vec<u8>, std::io::Error>(vec![0xAA; 16]), 1))
+                        } else if i == 1 {
+                            tokio::time::sleep(Duration::from_millis(400)).await;
+                            Some((Ok::<Vec<u8>, std::io::Error>(vec![0xBB; 16]), 2))
+                        } else {
+                            None
+                        }
+                    });
+                    Body::from_stream(s).into_response()
+                }),
+            );
+
+        let base = spawn_test_server(app).await;
+        let client = HttpClient::new(&base)
+            .unwrap()
+            .with_stall_timeout(Duration::from_millis(120));
+        client.set_tokens(Some(test_tokens())).await;
+
+        let ok_bytes = client.download_attachment(slow_id).await.unwrap();
+        assert_eq!(ok_bytes.len(), 80);
+
+        let err = client
+            .download_attachment(stalled_id)
+            .await
+            .expect_err("stalled stream must abort on per-chunk timeout");
+        assert!(matches!(err, HttpError::Transport(ref m) if m.contains("stalled")));
+    }
+
+    #[tokio::test]
+    async fn http_client_range_download_resumes_and_truncates_on_200_ok() {
+        use crate::traits::MemoryPartFileStorage;
+        use axum::http::{HeaderMap, HeaderValue, header};
+        use axum::response::IntoResponse;
+
+        let payload = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".to_vec();
+        let sha_hex = encode_hex_lower(&Sha256::digest(&payload));
+        let etag = format!("\"{sha_hex}\"");
+
+        let resume_id = Uuid::new_v4();
+        let full200_id = Uuid::new_v4();
+        let resume_route = format!("/api/v1/attachments/{resume_id}");
+        let full200_route = format!("/api/v1/attachments/{full200_id}");
+        let payload_r = payload.clone();
+        let etag_r = etag.clone();
+        let payload_200 = payload.clone();
+        let etag_200 = etag.clone();
+
+        let app = Router::new()
+            .route(
+                &resume_route,
+                get(move |headers: HeaderMap| {
+                    let data = payload_r.clone();
+                    let etag = etag_r.clone();
+                    async move {
+                        let range = headers
+                            .get(header::RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        let start: usize = range
+                            .strip_prefix("bytes=")
+                            .and_then(|s| s.strip_suffix('-'))
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
+                        let slice = data[start..].to_vec();
+                        let end = data.len() - 1;
+                        let cr = format!("bytes {start}-{end}/{}", data.len());
+                        (
+                            StatusCode::PARTIAL_CONTENT,
+                            [
+                                (header::CONTENT_RANGE, HeaderValue::from_str(&cr).unwrap()),
+                                (header::ETAG, HeaderValue::from_str(&etag).unwrap()),
+                            ],
+                            slice,
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                &full200_route,
+                get(move |_headers: HeaderMap| {
+                    let data = payload_200.clone();
+                    let etag = etag_200.clone();
+                    async move {
+                        // Ignore Range and return full 200 OK (e.g. If-Range mismatch).
+                        (
+                            StatusCode::OK,
+                            [(header::ETAG, HeaderValue::from_str(&etag).unwrap())],
+                            data,
+                        )
+                            .into_response()
+                    }
+                }),
+            );
+
+        let base = spawn_test_server(app).await;
+        let client = HttpClient::new(&base).unwrap();
+        client.set_tokens(Some(test_tokens())).await;
+        let storage = MemoryPartFileStorage::new();
+
+        // Case 1: Pre-populate first 20 bytes in .part and resume via 206 Partial Content.
+        storage.append_chunk("k-resume", &payload[..20]).unwrap();
+        let mut progress = Vec::new();
+        let out = client
+            .download_attachment_resumable(
+                &ResumableDownloadSpec {
+                    attachment_id: resume_id,
+                    part_key: "k-resume",
+                    dest_rel_path: "cache/att-resume.bin",
+                    expected_sha256: Some(&sha_hex),
+                    if_range_etag: Some(&etag),
+                    max_allowed_bytes: 1024,
+                },
+                &storage,
+                |done, total| progress.push((done, total)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.total_bytes, payload.len() as u64);
+        assert_eq!(out.resumed_from_bytes, 20);
+        assert_eq!(out.sha256_hex, sha_hex);
+        assert_eq!(
+            storage.read_committed("cache/att-resume.bin"),
+            Some(payload.clone())
+        );
+        assert!(!progress.is_empty());
+
+        // Case 2: Pre-populate stale bytes; server returns 200 OK -> client must truncate(0) first.
+        storage
+            .append_chunk("k-200", b"STALE-GARBAGE-DATA")
+            .unwrap();
+        let out2 = client
+            .download_attachment_resumable(
+                &ResumableDownloadSpec {
+                    attachment_id: full200_id,
+                    part_key: "k-200",
+                    dest_rel_path: "cache/att-200.bin",
+                    expected_sha256: Some(&sha_hex),
+                    if_range_etag: None,
+                    max_allowed_bytes: 1024,
+                },
+                &storage,
+                |_, _| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(out2.resumed_from_bytes, 0);
+        assert_eq!(storage.read_committed("cache/att-200.bin"), Some(payload));
+    }
+
+    #[tokio::test]
+    async fn http_client_range_download_verifies_content_range_and_sha256() {
+        use crate::traits::MemoryPartFileStorage;
+        use axum::http::{HeaderValue, header};
+        use axum::response::IntoResponse;
+
+        let bad_cr_id = Uuid::new_v4();
+        let bad_total_id = Uuid::new_v4();
+        let bad_sha_id = Uuid::new_v4();
+
+        let app = Router::new()
+            .route(
+                &format!("/api/v1/attachments/{bad_cr_id}"),
+                get(|| async {
+                    // Client has 10 bytes, server lies with start=5 -> must reject without append.
+                    (
+                        StatusCode::PARTIAL_CONTENT,
+                        [(
+                            header::CONTENT_RANGE,
+                            HeaderValue::from_static("bytes 5-19/20"),
+                        )],
+                        vec![0x11u8; 15],
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                &format!("/api/v1/attachments/{bad_total_id}"),
+                get(|| async {
+                    // Total 5000 exceeds max_allowed_bytes=100.
+                    (
+                        StatusCode::PARTIAL_CONTENT,
+                        [(
+                            header::CONTENT_RANGE,
+                            HeaderValue::from_static("bytes 10-19/5000"),
+                        )],
+                        vec![0x22u8; 10],
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                &format!("/api/v1/attachments/{bad_sha_id}"),
+                get(|| async { (StatusCode::OK, b"corrupted-body".to_vec()).into_response() }),
+            );
+
+        let base = spawn_test_server(app).await;
+        let client = HttpClient::new(&base).unwrap();
+        client.set_tokens(Some(test_tokens())).await;
+        let storage = MemoryPartFileStorage::new();
+
+        // Wrong start offset in Content-Range: part len must stay 10 (not appended).
+        storage.append_chunk("k-bad-cr", &[0u8; 10]).unwrap();
+        let err = client
+            .download_attachment_resumable(
+                &ResumableDownloadSpec {
+                    attachment_id: bad_cr_id,
+                    part_key: "k-bad-cr",
+                    dest_rel_path: "cache/bad-cr.bin",
+                    expected_sha256: None,
+                    if_range_etag: None,
+                    max_allowed_bytes: 100,
+                },
+                &storage,
+                |_, _| {},
+            )
+            .await
+            .expect_err("mismatched Content-Range start must fail");
+        assert!(matches!(err, HttpError::Transport(_)));
+        assert_eq!(storage.file_len("k-bad-cr").unwrap(), 10);
+        assert_eq!(storage.read_committed("cache/bad-cr.bin"), None);
+
+        // Total > max_allowed_bytes in Content-Range.
+        storage.append_chunk("k-bad-total", &[0u8; 10]).unwrap();
+        let err = client
+            .download_attachment_resumable(
+                &ResumableDownloadSpec {
+                    attachment_id: bad_total_id,
+                    part_key: "k-bad-total",
+                    dest_rel_path: "cache/bad-total.bin",
+                    expected_sha256: None,
+                    if_range_etag: None,
+                    max_allowed_bytes: 100,
+                },
+                &storage,
+                |_, _| {},
+            )
+            .await
+            .expect_err("Content-Range total exceeding max_allowed_bytes must fail");
+        assert!(matches!(err, HttpError::Transport(_)));
+        assert_eq!(storage.file_len("k-bad-total").unwrap(), 10);
+
+        // Wrong sha256 -> must fail and NOT commit_atomic.
+        let err = client
+            .download_attachment_resumable(
+                &ResumableDownloadSpec {
+                    attachment_id: bad_sha_id,
+                    part_key: "k-bad-sha",
+                    dest_rel_path: "cache/bad-sha.bin",
+                    expected_sha256: Some(
+                        "0000000000000000000000000000000000000000000000000000000000000000",
+                    ),
+                    if_range_etag: None,
+                    max_allowed_bytes: 1024,
+                },
+                &storage,
+                |_, _| {},
+            )
+            .await
+            .expect_err("sha256 mismatch must fail");
+        assert!(matches!(err, HttpError::Transport(ref m) if m.contains("sha256 mismatch")));
+        assert_eq!(storage.read_committed("cache/bad-sha.bin"), None);
+    }
+
+    #[tokio::test]
+    async fn http_client_resumable_upload_recovers_from_mid_stream_drop_and_409_offset() {
+        use axum::Json;
+        use axum::extract::{Path as AxumPath, Query};
+        use axum::http::{HeaderMap, HeaderValue, header};
+        use axum::response::IntoResponse;
+        use axum::routing::{delete, post, put};
+        use chrono::Utc;
+        use rudis_proto::AttachmentKind;
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Default)]
+        struct UploadMockState {
+            buf: Vec<u8>,
+            forced_409_once: bool,
+            dropped_once: bool,
+        }
+
+        let state = Arc::new(tokio::sync::Mutex::new(UploadMockState::default()));
+        let upload_id = Uuid::new_v4();
+        let gone_upload_id = Uuid::new_v4();
+        let chat_id = Uuid::new_v4();
+        let att_id = Uuid::new_v4();
+        let gone_flag = Arc::new(AtomicBool::new(false));
+
+        let st_init = Arc::clone(&state);
+        let st_chunk = Arc::clone(&state);
+        let st_complete = Arc::clone(&state);
+        let gone_flag_init = Arc::clone(&gone_flag);
+
+        let app = Router::new()
+            .route(
+                "/api/v1/chats/{chat_id}/uploads/init",
+                post(move |Json(req): Json<ResumableUploadInitRequest>| {
+                    let st = Arc::clone(&st_init);
+                    let gone = Arc::clone(&gone_flag_init);
+                    async move {
+                        if gone.load(Ordering::SeqCst) {
+                            return (StatusCode::GONE, "expired").into_response();
+                        }
+                        let guard = st.lock().await;
+                        let resp = ResumableUploadInitResponse {
+                            upload_id: if req.filename == "gone.bin" {
+                                gone_upload_id
+                            } else {
+                                upload_id
+                            },
+                            chunk_size: 16,
+                            received_bytes: guard.buf.len() as i64,
+                            status: ResumableUploadStatus::Uploading,
+                            attachment: None,
+                        };
+                        Json(resp).into_response()
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/uploads/{id}/chunk",
+                put(
+                    move |AxumPath(id): AxumPath<Uuid>,
+                          Query(q): Query<HashMap<String, u64>>,
+                          body: axum::body::Bytes| {
+                        let st = Arc::clone(&st_chunk);
+                        async move {
+                            if id == gone_upload_id {
+                                return (StatusCode::GONE, "gone").into_response();
+                            }
+                            let offset = *q.get("offset").unwrap_or(&0) as usize;
+                            let mut guard = st.lock().await;
+                            // Simulate transient 503 drop on second chunk (offset == 16)
+                            if offset == 16 && !guard.dropped_once {
+                                guard.dropped_once = true;
+                                return (StatusCode::SERVICE_UNAVAILABLE, "transient")
+                                    .into_response();
+                            }
+                            // Simulate 409 Conflict once at offset == 32 where server already has 16 bytes
+                            // (Wait: on resume init returns received_bytes=16, let's simulate server
+                            // advancing to 32 then returning 409 with received_bytes=32 if client sends 16)
+                            if offset == 16 && !guard.forced_409_once {
+                                guard.forced_409_once = true;
+                                // Pretend server already wrote bytes 16..32
+                                guard.buf.extend_from_slice(&body);
+                                return (
+                                    StatusCode::CONFLICT,
+                                    Json(ResumableUploadConflict {
+                                        received_bytes: guard.buf.len() as i64,
+                                    }),
+                                )
+                                    .into_response();
+                            }
+                            if offset != guard.buf.len() {
+                                return (
+                                    StatusCode::CONFLICT,
+                                    Json(ResumableUploadConflict {
+                                        received_bytes: guard.buf.len() as i64,
+                                    }),
+                                )
+                                    .into_response();
+                            }
+                            guard.buf.extend_from_slice(&body);
+                            Json(ResumableUploadChunkResponse {
+                                upload_id: id,
+                                received_bytes: guard.buf.len() as i64,
+                                total_bytes: 48,
+                            })
+                            .into_response()
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/uploads/{id}/complete",
+                post(move || {
+                    let st = Arc::clone(&st_complete);
+                    async move {
+                        let guard = st.lock().await;
+                        let sha = encode_hex_lower(&Sha256::digest(&guard.buf));
+                        Json(AttachmentDto {
+                            id: att_id,
+                            chat_id,
+                            uploader_id: Uuid::new_v4(),
+                            kind: AttachmentKind::File,
+                            original_filename: "test.bin".to_string(),
+                            mime_type: "application/octet-stream".to_string(),
+                            size_bytes: guard.buf.len() as i64,
+                            width: None,
+                            height: None,
+                            thumbhash: None,
+                            sha256: Some(sha),
+                            source_gif_key: None,
+                            created_at: Utc::now(),
+                        })
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/uploads/{id}",
+                delete(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/api/v1/network/probe",
+                get(|| async { vec![0x5Au8; 36 * 1024] }),
+            )
+            .route(
+                "/api/v1/users/{id}/avatar",
+                get(|headers: HeaderMap| async move {
+                    if headers
+                        .get(header::IF_NONE_MATCH)
+                        .and_then(|v| v.to_str().ok())
+                        == Some("\"av-etag-1\"")
+                    {
+                        return StatusCode::NOT_MODIFIED.into_response();
+                    }
+                    (
+                        StatusCode::OK,
+                        [(header::ETAG, HeaderValue::from_static("\"av-etag-1\""))],
+                        b"avatar-png-bytes".to_vec(),
+                    )
+                        .into_response()
+                }),
+            );
+
+        let base = spawn_test_server(app).await;
+        let client = HttpClient::new(&base).unwrap();
+        client.set_tokens(Some(test_tokens())).await;
+
+        let payload: Vec<u8> = (0u8..48).collect();
+        let sha = encode_hex_lower(&Sha256::digest(&payload));
+        let client_upload_id = Uuid::new_v4();
+        let spec = ResumableUploadSpec {
+            chat_id,
+            client_upload_id,
+            mode: AttachmentUploadMode::File,
+            filename: "test.bin",
+            mime_type: "application/octet-stream",
+            sha256_expected: Some(&sha),
+            chunk_size: 16,
+        };
+
+        // Attempt 1: hits transient 503 after first 16 bytes
+        let first_err = client
+            .upload_attachment_resumable(&spec, &payload, |_, _| {})
+            .await
+            .expect_err("first attempt must fail on simulated 503 drop");
+        assert_eq!(first_err.status(), Some(503));
+
+        // Attempt 2: resumes from 16, hits 409 with received_bytes=32, resyncs to 32, completes 48.
+        let dto = client
+            .upload_attachment_resumable(&spec, &payload, |_, _| {})
+            .await
+            .expect("second attempt must resume, handle 409 offset, and complete");
+        assert_eq!(dto.id, att_id);
+        assert_eq!(dto.size_bytes, 48);
+        assert_eq!(state.lock().await.buf, payload);
+
+        // 410 Gone on expired upload
+        gone_flag.store(true, Ordering::SeqCst);
+        let gone_err = client
+            .upload_attachment_resumable(&spec, &payload, |_, _| {})
+            .await
+            .expect_err("410 Gone must be surfaced");
+        assert_eq!(gone_err.status(), Some(410));
+
+        // Bonus: verify network_probe and download_avatar_conditional
+        let probe = client.network_probe(Duration::from_secs(2)).await.unwrap();
+        assert_eq!(probe.bytes_received, 36 * 1024);
+        assert!(probe.throughput_kbps > 0.0);
+
+        let uid = Uuid::new_v4();
+        let av1 = client.download_avatar_conditional(uid, None).await.unwrap();
+        assert_eq!(
+            av1,
+            AvatarFetchOutcome::Downloaded {
+                bytes: b"avatar-png-bytes".to_vec(),
+                etag: Some("\"av-etag-1\"".to_string()),
+            }
+        );
+        let av2 = client
+            .download_avatar_conditional(uid, Some("\"av-etag-1\""))
+            .await
+            .unwrap();
+        assert_eq!(av2, AvatarFetchOutcome::NotModified);
     }
 }

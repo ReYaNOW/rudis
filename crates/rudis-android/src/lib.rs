@@ -177,7 +177,8 @@ impl RudisCoreHost {
             config.device_label,
             config.default_server_url,
             config.os_version,
-        );
+        )
+        .with_part_storage(storage.clone());
         let runtime = CoreRuntime::with_config(
             storage.clone(),
             secret_store.clone(),

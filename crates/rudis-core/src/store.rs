@@ -1702,6 +1702,7 @@ impl AppState {
                 self.ws_state = WsConnectionState::Disconnected;
                 self.bump_revision();
             }
+            WsSyncEvent::PingTimeout => {}
         }
     }
 

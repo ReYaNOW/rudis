@@ -994,6 +994,30 @@ pub trait StateStorage: Send + Sync + 'static {
     }
 }
 
+/// Streaming partial-file storage for resumable downloads and uploads.
+///
+/// Implementations append chunks directly to `.part` files without rewriting
+/// the whole file on each chunk, and persist final files and metadata atomically.
+pub trait PartFileStorage: Send + Sync + std::fmt::Debug + 'static {
+    /// Returns the current byte length of the partial file for `key`, or `0` if absent.
+    fn file_len(&self, key: &str) -> Result<u64, StorageError>;
+    /// Appends `chunk` to the partial file for `key` and returns the new total byte length.
+    fn append_chunk(&self, key: &str, chunk: &[u8]) -> Result<u64, StorageError>;
+    /// Truncates the partial file for `key` to `len` bytes.
+    fn truncate(&self, key: &str, len: u64) -> Result<(), StorageError>;
+    /// Reads up to `buf.len()` bytes starting at `offset` from the partial file for `key`.
+    /// Returns `0` at EOF or when the partial file does not exist.
+    fn read_chunk(&self, key: &str, offset: u64, buf: &mut [u8]) -> Result<usize, StorageError>;
+    /// Atomically moves the partial file for `key` to `dest_rel_path` and clears sidecar metadata.
+    fn commit_atomic(&self, key: &str, dest_rel_path: &str) -> Result<(), StorageError>;
+    /// Removes the partial file and any sidecar metadata for `key`.
+    fn delete_part(&self, key: &str) -> Result<(), StorageError>;
+    /// Reads sidecar metadata bytes for `key`, if present.
+    fn read_meta(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError>;
+    /// Atomically writes sidecar metadata bytes for `key`.
+    fn write_meta(&self, key: &str, bytes: &[u8]) -> Result<(), StorageError>;
+}
+
 /// Platform-independent secret storage trait (OS keyring / sealed secret in `rudis-desktop`).
 pub trait SecretStore: Send + Sync + 'static {
     fn save_secret(&self, key: &str, bytes: &[u8]) -> Result<(), SecretStoreError>;
@@ -1650,5 +1674,178 @@ impl SecretStore for InMemorySecretStore {
         let mut map = self.secrets.lock().unwrap_or_else(|e| e.into_inner());
         map.remove(key);
         Ok(())
+    }
+}
+
+fn validate_part_key(key: &str) -> Result<String, StorageError> {
+    if key.is_empty()
+        || key == "."
+        || key == ".."
+        || key.contains('/')
+        || key.contains('\\')
+        || key.contains('\0')
+        || key.contains(':')
+        || key.chars().any(char::is_control)
+    {
+        return Err(StorageError::InvalidPath(key.to_string()));
+    }
+    Ok(key.to_string())
+}
+
+/// In-memory [`PartFileStorage`] implementation for tests and default runtime configuration.
+#[derive(Debug, Default)]
+pub struct MemoryPartFileStorage {
+    parts: Mutex<BTreeMap<String, Vec<u8>>>,
+    metas: Mutex<BTreeMap<String, Vec<u8>>>,
+    committed: Mutex<BTreeMap<String, Vec<u8>>>,
+}
+
+impl MemoryPartFileStorage {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Reads bytes committed via [`PartFileStorage::commit_atomic`] at `dest_rel_path`.
+    #[must_use]
+    pub fn read_committed(&self, dest_rel_path: &str) -> Option<Vec<u8>> {
+        let key = normalize_rel_path(dest_rel_path, false).ok()?;
+        let map = self.committed.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&key).cloned()
+    }
+}
+
+impl PartFileStorage for MemoryPartFileStorage {
+    fn file_len(&self, key: &str) -> Result<u64, StorageError> {
+        let k = validate_part_key(key)?;
+        let parts = self.parts.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(parts.get(&k).map_or(0, |b| b.len() as u64))
+    }
+
+    fn append_chunk(&self, key: &str, chunk: &[u8]) -> Result<u64, StorageError> {
+        let k = validate_part_key(key)?;
+        let mut parts = self.parts.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = parts.entry(k).or_default();
+        entry.extend_from_slice(chunk);
+        Ok(entry.len() as u64)
+    }
+
+    fn truncate(&self, key: &str, len: u64) -> Result<(), StorageError> {
+        let k = validate_part_key(key)?;
+        let target = usize::try_from(len)
+            .map_err(|_| StorageError::Io("truncate length overflows usize".to_string()))?;
+        let mut parts = self.parts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(buf) = parts.get_mut(&k) {
+            buf.truncate(target);
+        } else if target > 0 {
+            parts.insert(k, vec![0u8; target]);
+        }
+        Ok(())
+    }
+
+    fn read_chunk(&self, key: &str, offset: u64, buf: &mut [u8]) -> Result<usize, StorageError> {
+        let k = validate_part_key(key)?;
+        let parts = self.parts.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(data) = parts.get(&k) else {
+            return Ok(0);
+        };
+        let Ok(start) = usize::try_from(offset) else {
+            return Ok(0);
+        };
+        if start >= data.len() || buf.is_empty() {
+            return Ok(0);
+        }
+        let n = (data.len() - start).min(buf.len());
+        buf[..n].copy_from_slice(&data[start..start + n]);
+        Ok(n)
+    }
+
+    fn commit_atomic(&self, key: &str, dest_rel_path: &str) -> Result<(), StorageError> {
+        let k = validate_part_key(key)?;
+        let dest = normalize_rel_path(dest_rel_path, false)?;
+        let bytes = {
+            let mut parts = self.parts.lock().unwrap_or_else(|e| e.into_inner());
+            parts
+                .remove(&k)
+                .ok_or_else(|| StorageError::Io(format!("part file not found: {k}")))?
+        };
+        {
+            let mut metas = self.metas.lock().unwrap_or_else(|e| e.into_inner());
+            metas.remove(&k);
+        }
+        let mut committed = self.committed.lock().unwrap_or_else(|e| e.into_inner());
+        committed.insert(dest, bytes);
+        Ok(())
+    }
+
+    fn delete_part(&self, key: &str) -> Result<(), StorageError> {
+        let k = validate_part_key(key)?;
+        {
+            let mut parts = self.parts.lock().unwrap_or_else(|e| e.into_inner());
+            parts.remove(&k);
+        }
+        {
+            let mut metas = self.metas.lock().unwrap_or_else(|e| e.into_inner());
+            metas.remove(&k);
+        }
+        Ok(())
+    }
+
+    fn read_meta(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        let k = validate_part_key(key)?;
+        let metas = self.metas.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(metas.get(&k).cloned())
+    }
+
+    fn write_meta(&self, key: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        let k = validate_part_key(key)?;
+        let mut metas = self.metas.lock().unwrap_or_else(|e| e.into_inner());
+        metas.insert(k, bytes.to_vec());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod part_storage_tests {
+    use super::*;
+
+    #[test]
+    fn part_file_storage_append_truncate_and_atomic_commit() {
+        let storage = MemoryPartFileStorage::new();
+        let key = "att-123";
+        assert_eq!(storage.file_len(key).unwrap(), 0);
+        assert_eq!(storage.read_meta(key).unwrap(), None);
+
+        storage.write_meta(key, br#"{"etag":"abc"}"#).unwrap();
+        assert_eq!(
+            storage.read_meta(key).unwrap().as_deref(),
+            Some(br#"{"etag":"abc"}"#.as_slice())
+        );
+
+        assert_eq!(storage.append_chunk(key, b"hello ").unwrap(), 6);
+        assert_eq!(storage.append_chunk(key, b"world!").unwrap(), 12);
+        assert_eq!(storage.file_len(key).unwrap(), 12);
+
+        let mut buf = [0u8; 5];
+        assert_eq!(storage.read_chunk(key, 6, &mut buf).unwrap(), 5);
+        assert_eq!(&buf, b"world");
+
+        storage.truncate(key, 5).unwrap();
+        assert_eq!(storage.file_len(key).unwrap(), 5);
+        storage.append_chunk(key, b"-rudis").unwrap();
+
+        storage
+            .commit_atomic(key, "cache/attachments/att-123.bin")
+            .unwrap();
+        assert_eq!(storage.file_len(key).unwrap(), 0);
+        assert_eq!(storage.read_meta(key).unwrap(), None);
+        assert_eq!(
+            storage.read_committed("cache/attachments/att-123.bin"),
+            Some(b"hello-rudis".to_vec())
+        );
+
+        // Invalid keys / traversal paths must be rejected.
+        assert!(storage.append_chunk("../escape", b"x").is_err());
+        assert!(storage.commit_atomic(key, "../escape").is_err());
     }
 }

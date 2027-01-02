@@ -265,6 +265,7 @@ pub struct CoreRuntimeConfig {
     pub gif_animated_cache_bytes: usize,
     pub avatar_image_cache_bytes: usize,
     pub max_decoded_image_dim: Option<u32>,
+    pub part_storage: Arc<dyn crate::traits::PartFileStorage>,
 }
 
 impl Default for CoreRuntimeConfig {
@@ -283,6 +284,7 @@ impl Default for CoreRuntimeConfig {
             gif_animated_cache_bytes: MAX_GIF_ANIMATED_BYTES,
             avatar_image_cache_bytes: MAX_AVATAR_IMAGE_BYTES,
             max_decoded_image_dim: None,
+            part_storage: Arc::new(crate::traits::MemoryPartFileStorage::new()),
         }
     }
 }
@@ -323,6 +325,14 @@ impl CoreRuntimeConfig {
             max_decoded_image_dim: Some(1600),
             ..Self::default()
         }
+    }
+
+    /// Overrides the streaming [`crate::traits::PartFileStorage`] backend used for
+    /// resumable downloads and uploads.
+    #[must_use]
+    pub fn with_part_storage(mut self, storage: Arc<dyn crate::traits::PartFileStorage>) -> Self {
+        self.part_storage = storage;
+        self
     }
 }
 
