@@ -93,6 +93,76 @@ fn test_image_texture_cache_enforces_16mb_budget_and_gpu_reset() {
 }
 
 #[test]
+fn test_image_texture_cache_get_or_upload_with_skips_decode_on_hit() {
+    // Budget fits exactly two 4x4 RGBA textures (64 bytes each => 128 bytes).
+    let mut cache = ImageTextureCache::with_budget(128);
+    let mut list = DrawList::new();
+    let k1 = ImageCacheKey::Attachment {
+        id: Uuid::new_v4(),
+        max_dim: 0,
+    };
+    let k2 = ImageCacheKey::Attachment {
+        id: Uuid::new_v4(),
+        max_dim: 0,
+    };
+    let k3 = ImageCacheKey::Attachment {
+        id: Uuid::new_v4(),
+        max_dim: 0,
+    };
+
+    let mut decode_calls = 0usize;
+    let tid1 = cache.get_or_upload_with(k1.clone(), &mut list, || {
+        decode_calls += 1;
+        Some((4, 4, vec![0xAA_u8; 4 * 4 * 4]))
+    });
+    assert!(tid1.is_some());
+    assert_eq!(decode_calls, 1);
+
+    let tid2 = cache.get_or_upload_with(k2.clone(), &mut list, || {
+        decode_calls += 1;
+        Some((4, 4, vec![0xBB_u8; 4 * 4 * 4]))
+    });
+    assert!(tid2.is_some());
+    assert_eq!(decode_calls, 2);
+
+    let uploads_after_misses = list
+        .cmds()
+        .iter()
+        .filter(|c| matches!(c, DrawCmd::UploadTexture { .. }))
+        .count();
+    assert_eq!(uploads_after_misses, 2);
+
+    // Cache hit on k1 must NOT invoke the decode closure and must refresh LRU.
+    let tid1_hit = cache.get_or_upload_with(k1.clone(), &mut list, || {
+        decode_calls += 1;
+        Some((4, 4, vec![0xCC_u8; 4 * 4 * 4]))
+    });
+    assert_eq!(tid1_hit, tid1);
+    assert_eq!(decode_calls, 2, "decode closure must not run on cache hit");
+
+    let uploads_after_hit = list
+        .cmds()
+        .iter()
+        .filter(|c| matches!(c, DrawCmd::UploadTexture { .. }))
+        .count();
+    assert_eq!(uploads_after_hit, 2, "cache hit must not re-upload texture");
+
+    // Inserting k3 evicts k2 (LRU), while k1 remains cached because the hit refreshed it.
+    let tid3 = cache.get_or_upload_with(k3, &mut list, || {
+        decode_calls += 1;
+        Some((4, 4, vec![0xDD_u8; 4 * 4 * 4]))
+    });
+    assert!(tid3.is_some());
+    assert_eq!(decode_calls, 3);
+    assert_eq!(
+        cache.get(&k1),
+        tid1,
+        "k1 must survive eviction after LRU hit"
+    );
+    assert_eq!(cache.get(&k2), None, "k2 must be evicted as LRU");
+}
+
+#[test]
 fn test_mobile_ui_on_gpu_lost_resets_all_gpu_caches() {
     let mut ui = MobileUi::new();
     let mut list = DrawList::new();
@@ -2088,4 +2158,183 @@ fn test_empty_background_tap_clears_ime_focus_on_auth_and_settings() {
         time_nanos: 140_000_000,
     });
     assert_eq!(ui.ime().focused_field(), None);
+}
+
+#[test]
+fn test_replace_root_chat_switch_clears_draft_and_reply() {
+    let chat_a = Uuid::new_v4();
+    let chat_b = Uuid::new_v4();
+    let reply_a = Uuid::new_v4();
+    let reply_b = Uuid::new_v4();
+    let snap = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        ..AppStateSnapshot::default()
+    };
+
+    let mut ui = MobileUi::new();
+    let _ = render_test_frame(&mut ui, &snap, (824, 1830), 2.0, 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Chat(chat_a));
+    let _ = render_test_frame(&mut ui, &snap, (824, 1830), 2.0, 2_000_000);
+
+    ui.on_ime_text(ImeFieldId::ChatComposer, "черновик для чата A".to_owned());
+    ui.chat_mut().set_reply_to(Some(reply_a));
+    assert_eq!(ui.ime_text(ImeFieldId::ChatComposer), "черновик для чата A");
+    assert_eq!(ui.chat().reply_to_id(), Some(reply_a));
+
+    // Simulate notification deep-link: replace_root(Chats) + push_screen(Chat(B)).
+    ui.stack_mut().replace_root(ScreenId::Chats);
+    ui.stack_mut().push_screen(ScreenId::Chat(chat_b));
+    let out = render_test_frame(&mut ui, &snap, (824, 1830), 2.0, 3_000_000);
+
+    assert_eq!(ui.stack().current_screen(), ScreenId::Chat(chat_b));
+    assert_eq!(ui.ime_text(ImeFieldId::ChatComposer), "");
+    assert_eq!(ui.chat().reply_to_id(), None);
+    let composer_spec = out
+        .ime_fields
+        .iter()
+        .find(|f| f.id == ImeFieldId::ChatComposer)
+        .expect("Chat(B) must expose ChatComposer IME field");
+    assert!(
+        composer_spec.text.is_empty(),
+        "Chat(B) composer must not inherit draft from Chat(A), got {:?}",
+        composer_spec.text
+    );
+
+    // Pushing MediaViewer on top of Chat(B) must preserve Chat(B) draft and reply.
+    ui.on_ime_text(ImeFieldId::ChatComposer, "черновик B".to_owned());
+    ui.chat_mut().set_reply_to(Some(reply_b));
+    ui.stack_mut().push_screen(ScreenId::MediaViewer);
+    let _ = render_test_frame(&mut ui, &snap, (824, 1830), 2.0, 4_000_000);
+    assert_eq!(ui.ime_text(ImeFieldId::ChatComposer), "черновик B");
+    assert_eq!(ui.chat().reply_to_id(), Some(reply_b));
+
+    // Direct MobileUi::replace_root(Chats) clears chat state immediately.
+    ui.replace_root(ScreenId::Chats);
+    assert_eq!(ui.stack().current_screen(), ScreenId::Chats);
+    assert_eq!(ui.ime_text(ImeFieldId::ChatComposer), "");
+    assert_eq!(ui.chat().reply_to_id(), None);
+}
+
+#[test]
+fn test_replace_root_resets_call_settings_media_viewer_and_overlays() {
+    let chat_a = Uuid::new_v4();
+    let att_id = Uuid::new_v4();
+    let snap = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        ..AppStateSnapshot::default()
+    };
+
+    let mut ui = MobileUi::new();
+    let _ = render_test_frame(&mut ui, &snap, (824, 1830), 2.0, 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Chat(chat_a));
+    ui.on_ime_text(ImeFieldId::ChatComposer, "draft A".to_owned());
+    ui.stack_mut().push_screen(ScreenId::Settings);
+    ui.on_ime_text(ImeFieldId::SettingsUpgradeUsername, "guest_user".to_owned());
+    ui.on_ime_text(ImeFieldId::SettingsUpgradePassword, "secret123".to_owned());
+    ui.ime_mut()
+        .set_focused_field(Some(ImeFieldId::SettingsUpgradeUsername));
+    ui.stack_mut().push_screen(ScreenId::Call);
+    ui.set_fullscreen_live(true);
+    ui.open_media_viewer(MediaViewerItem {
+        attachment_id: Some(att_id),
+        gif_key: None,
+        filename: "photo.png".to_owned(),
+        mime_type: "image/png".to_owned(),
+        local_path: None,
+        width: Some(800),
+        height: Some(600),
+    });
+    ui.pinch_zoom.apply_pinch(2.0, 200.0, 300.0, 824.0, 1830.0);
+    ui.stack_mut()
+        .open_bottom_sheet(BottomSheetKind::CallMore, 2_000_000);
+    ui.sync_active_chat();
+    ui.pending_commands.clear();
+
+    ui.replace_root(ScreenId::Chats);
+
+    assert_eq!(ui.stack().screens(), &[ScreenId::Chats]);
+    assert!(!ui.stack().has_interactive_overlay());
+    assert!(!ui.fullscreen_live);
+    assert!(!ui.call().is_fullscreen());
+    assert!((ui.pinch_zoom().scale - 1.0).abs() < 1e-6);
+    assert_eq!(ui.pinch_zoom().pan_x_px, 0.0);
+    assert_eq!(ui.pinch_zoom().pan_y_px, 0.0);
+    assert!(ui.media_viewer().item().is_none());
+    assert_eq!(ui.ime_text(ImeFieldId::SettingsUpgradeUsername), "");
+    assert_eq!(ui.ime_text(ImeFieldId::SettingsUpgradePassword), "");
+    assert_eq!(ui.ime_text(ImeFieldId::ChatComposer), "");
+    assert_eq!(ui.ime().focused_field(), None);
+    assert!(
+        ui.pending_commands
+            .iter()
+            .any(|cmd| matches!(cmd, CoreCommand::SelectChat { chat_id: None }))
+    );
+}
+
+#[test]
+fn test_open_chat_from_root_switches_chat_without_select_chat_none_and_resets_overlays() {
+    let chat_a = Uuid::new_v4();
+    let chat_b = Uuid::new_v4();
+    let reply_a = Uuid::new_v4();
+    let att_id = Uuid::new_v4();
+    let snap = AppStateSnapshot {
+        auth_phase: AuthPhase::Authenticated,
+        ..AppStateSnapshot::default()
+    };
+
+    let mut ui = MobileUi::new();
+    let _ = render_test_frame(&mut ui, &snap, (824, 1830), 2.0, 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Chat(chat_a));
+    let _ = render_test_frame(&mut ui, &snap, (824, 1830), 2.0, 2_000_000);
+
+    ui.on_ime_text(ImeFieldId::ChatComposer, "draft A".to_owned());
+    ui.chat_mut().set_reply_to(Some(reply_a));
+    ui.stack_mut().push_screen(ScreenId::Settings);
+    ui.on_ime_text(ImeFieldId::SettingsUpgradeUsername, "guest_user".to_owned());
+    ui.stack_mut().push_screen(ScreenId::Call);
+    ui.set_fullscreen_live(true);
+    ui.open_media_viewer(MediaViewerItem {
+        attachment_id: Some(att_id),
+        gif_key: None,
+        filename: "clip.png".to_owned(),
+        mime_type: "image/png".to_owned(),
+        local_path: None,
+        width: Some(640),
+        height: Some(480),
+    });
+    ui.pinch_zoom.apply_pinch(2.5, 100.0, 200.0, 824.0, 1830.0);
+    ui.stack_mut()
+        .open_bottom_sheet(BottomSheetKind::CallMore, 3_000_000);
+    ui.pending_commands.clear();
+
+    ui.open_chat_from_root(chat_b);
+
+    assert_eq!(
+        ui.stack().screens(),
+        &[ScreenId::Chats, ScreenId::Chat(chat_b)]
+    );
+    assert!(!ui.stack().has_interactive_overlay());
+    assert!(!ui.fullscreen_live);
+    assert!(!ui.call().is_fullscreen());
+    assert!((ui.pinch_zoom().scale - 1.0).abs() < 1e-6);
+    assert!(ui.media_viewer().item().is_none());
+    assert_eq!(ui.ime_text(ImeFieldId::ChatComposer), "");
+    assert_eq!(ui.chat().reply_to_id(), None);
+    assert_eq!(ui.ime_text(ImeFieldId::SettingsUpgradeUsername), "");
+    assert_eq!(ui.ime().focused_field(), None);
+    assert!(
+        !ui.pending_commands
+            .iter()
+            .any(|cmd| matches!(cmd, CoreCommand::SelectChat { .. })),
+        "open_chat_from_root must not queue a stale SelectChat(None)"
+    );
+
+    let out = render_test_frame(&mut ui, &snap, (824, 1830), 2.0, 4_000_000);
+    assert_eq!(out.orientation, MobileOrientation::Portrait);
+    assert!(
+        !out.commands
+            .iter()
+            .any(|cmd| matches!(cmd, CoreCommand::SelectChat { chat_id: None })),
+        "next frame after open_chat_from_root must not emit SelectChat(None)"
+    );
 }

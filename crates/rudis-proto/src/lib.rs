@@ -1,12 +1,14 @@
 //! Shared REST, WebSocket, and domain protocol types for Rudis.
 
 pub mod error;
+pub mod lowbw;
 pub mod models;
 pub mod updates;
 pub mod validation;
 pub mod ws;
 
 pub use error::{ApiError, ErrorCode};
+pub use lowbw::{LOWBW_DATA_TOPIC, LowBwControlMessage, SCREEN_TILE_DATA_TOPIC};
 pub use models::{
     AddChatMemberRequest, AddFavoriteGifRequest, AdminDiagnosticReportDetailDto,
     AdminDiagnosticReportSummaryDto, AdminDiagnosticReportsResponse, AdminOverviewDto,
@@ -17,12 +19,15 @@ pub use models::{
     CallStatus, CallSummaryDto, CallTokenResponse, ChatDto, ChatKind, ChatMemberDto,
     ChatMemberRole, CreateDmRequest, CreateGroupRequest, CreateInviteRequest, CreateInviteResponse,
     DependencyStatus, DiagnosticReportKind, DiagnosticReportRequest, DiagnosticReportResponse,
-    EditMessageRequest, FavoriteGifDto, GifCategoriesResponse, GifCategoryDto, GifItemDto,
-    GifSearchResponse, GuestLoginRequest, HealthResponse, ImportGifRequest, ImportStickerRequest,
-    InviteDto, LinkPreviewBatchRequest, LinkPreviewBatchResponse, LinkPreviewDto, LoginRequest,
-    LogoutRequest, MIC_GAIN_MAX, MIC_GAIN_MAX_PERMILLE, MIC_GAIN_MIN, MarkReadRequest,
-    MarkReadResponse, MessageDto, MessagesPageResponse, MessagesQuery, MuteChatRequest,
-    ReactionDto, ReadyResponse, RefreshRequest, RegisterRequest, RotateStaticInviteResponse,
+    EditMessageRequest, EffectiveNetworkMode, FavoriteGifDto, GifCategoriesResponse,
+    GifCategoryDto, GifItemDto, GifSearchResponse, GuestLoginRequest, HealthResponse,
+    ImportGifRequest, ImportStickerRequest, InviteDto, LinkPreviewBatchRequest,
+    LinkPreviewBatchResponse, LinkPreviewDto, LoginRequest, LogoutRequest, MIC_GAIN_MAX,
+    MIC_GAIN_MAX_PERMILLE, MIC_GAIN_MIN, MarkReadRequest, MarkReadResponse, MessageDto,
+    MessagesPageResponse, MessagesQuery, MuteChatRequest, NetworkModePreference,
+    NetworkTransportClass, ReactionDto, ReadyResponse, RefreshRequest, RegisterRequest,
+    ResumableUploadChunkResponse, ResumableUploadConflict, ResumableUploadInitRequest,
+    ResumableUploadInitResponse, ResumableUploadStatus, RotateStaticInviteResponse,
     SearchMessagesQuery, SearchMessagesResponse, SendMessageRequest, ServerInfoDto,
     StartCallRequest, StartCallResponse, StickerItemDto, StickerSearchResponse,
     TelemetryBatchRequest, TelemetryBatchResponse, TelemetryEventInput, TelemetryEventKind,
@@ -57,7 +62,7 @@ pub use validation::{
 };
 pub use ws::{
     ChatMemberChangeKind, ChatSyncSummary, ClientWsFrame, ServerWsFrame, WS_CAP_CALL_TELEMETRY,
-    WS_CAP_USER_UPDATED,
+    WS_CAP_USER_UPDATED, WS_CAP_ZSTD_V1,
 };
 
 #[cfg(test)]
@@ -229,6 +234,7 @@ mod tests {
                 }],
                 online_user_ids: vec![user_id],
                 active_calls: vec![call_summary.clone()],
+                negotiated_capabilities: Vec::new(),
             },
             ServerWsFrame::Pong { seq: 7 },
             ServerWsFrame::Error {
@@ -1189,5 +1195,270 @@ mod tests {
                 title: None,
             }
         );
+    }
+
+    #[test]
+    fn hello_ack_backward_compat_omits_empty_negotiated_capabilities() {
+        let legacy_json =
+            r#"{"type":"hello_ack","chats":[],"online_user_ids":[],"active_calls":[]}"#;
+        let parsed: ServerWsFrame = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(
+            parsed,
+            ServerWsFrame::HelloAck {
+                chats: Vec::new(),
+                online_user_ids: Vec::new(),
+                active_calls: Vec::new(),
+                negotiated_capabilities: Vec::new(),
+            }
+        );
+        let serialized = serde_json::to_string(&parsed).unwrap();
+        assert!(
+            !serialized.contains("negotiated_capabilities"),
+            "empty negotiated_capabilities must be omitted on the wire: {serialized}"
+        );
+    }
+
+    #[test]
+    fn hello_ack_roundtrip_with_ws_zstd_v1() {
+        assert_eq!(WS_CAP_ZSTD_V1, "ws_zstd_v1");
+        let frame = ServerWsFrame::HelloAck {
+            chats: Vec::new(),
+            online_user_ids: Vec::new(),
+            active_calls: Vec::new(),
+            negotiated_capabilities: vec![WS_CAP_ZSTD_V1.to_owned()],
+        };
+        let json = serde_json::to_string(&frame).unwrap();
+        assert!(json.contains("\"negotiated_capabilities\":[\"ws_zstd_v1\"]"));
+        let back: ServerWsFrame = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, frame);
+    }
+
+    #[test]
+    fn lowbw_control_message_roundtrip_all_variants() {
+        assert_eq!(LOWBW_DATA_TOPIC, "rudis.lowbw.v1");
+        assert_eq!(SCREEN_TILE_DATA_TOPIC, "rudis.screen_tile.v1");
+
+        let target_user_id = Uuid::new_v4();
+        let want = LowBwControlMessage::WantScreenTiles {
+            target_user_id,
+            max_w: 1280,
+            max_h: 720,
+            budget_kbps: 45,
+        };
+        let want_json = serde_json::to_string(&want).unwrap();
+        assert_eq!(
+            want_json,
+            format!(
+                r#"{{"type":"want_screen_tiles","target_user_id":"{target_user_id}","max_w":1280,"max_h":720,"budget_kbps":45}}"#
+            )
+        );
+        assert!(!want_json.contains("stream_epoch"));
+
+        let variants = [
+            LowBwControlMessage::PeerModeAnnounce {
+                mode: EffectiveNetworkMode::Survival,
+                max_video_kbps: 45,
+            },
+            LowBwControlMessage::PeerModeAnnounce {
+                mode: EffectiveNetworkMode::Normal,
+                max_video_kbps: 2500,
+            },
+            want,
+            LowBwControlMessage::StopScreenTiles { target_user_id },
+        ];
+        for msg in variants {
+            let json = serde_json::to_string(&msg).unwrap();
+            let back: LowBwControlMessage = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, msg);
+        }
+    }
+
+    #[test]
+    fn lowbw_control_message_rejects_unknown_type() {
+        assert!(serde_json::from_str::<LowBwControlMessage>(r#"{"type":"unknown_msg"}"#).is_err());
+        assert!(
+            serde_json::from_str::<LowBwControlMessage>(
+                r#"{"type":"want_screen_tiles","target_user_id":"not-a-uuid","max_w":1280,"max_h":720,"budget_kbps":45}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<LowBwControlMessage>(
+                r#"{"type":"stop_screen_tiles","target_user_id":"bad"}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn resumable_upload_dtos_roundtrip() {
+        let client_upload_id = Uuid::new_v4();
+        let upload_id = Uuid::new_v4();
+        let chat_id = Uuid::new_v4();
+        let uploader_id = Uuid::new_v4();
+        let att_id = Uuid::new_v4();
+        let ts = sample_ts();
+
+        let init_req = ResumableUploadInitRequest {
+            client_upload_id,
+            mode: AttachmentUploadMode::File,
+            filename: "archive.zip".to_owned(),
+            mime_type: "application/zip".to_owned(),
+            total_bytes: 5_242_880,
+            sha256_expected: Some("deadbeef".to_owned()),
+        };
+        let init_req_json = serde_json::to_string(&init_req).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ResumableUploadInitRequest>(&init_req_json).unwrap(),
+            init_req
+        );
+
+        // Missing required fields must fail deserialization.
+        assert!(
+            serde_json::from_str::<ResumableUploadInitRequest>(
+                r#"{"client_upload_id":"not-a-uuid","filename":"a.bin","mime_type":"application/octet-stream","total_bytes":10}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ResumableUploadInitRequest>(&format!(
+                r#"{{"client_upload_id":"{client_upload_id}","filename":"a.bin"}}"#
+            ))
+            .is_err()
+        );
+
+        // Extra unknown field is ignored for forward compatibility, default mode is File.
+        let with_extra: ResumableUploadInitRequest = serde_json::from_str(&format!(
+            r#"{{"client_upload_id":"{client_upload_id}","filename":"a.bin","mime_type":"application/octet-stream","total_bytes":10,"future_field":true}}"#
+        ))
+        .unwrap();
+        assert_eq!(with_extra.mode, AttachmentUploadMode::File);
+        assert_eq!(with_extra.sha256_expected, None);
+
+        // Uploading init response omits null attachment.
+        let uploading_resp = ResumableUploadInitResponse {
+            upload_id,
+            chunk_size: 16_384,
+            received_bytes: 32_768,
+            status: ResumableUploadStatus::Uploading,
+            attachment: None,
+        };
+        let uploading_json = serde_json::to_string(&uploading_resp).unwrap();
+        assert!(!uploading_json.contains("attachment"));
+        assert_eq!(
+            serde_json::from_str::<ResumableUploadInitResponse>(&uploading_json).unwrap(),
+            uploading_resp
+        );
+
+        // Completed init response carries AttachmentDto.
+        let completed_resp = ResumableUploadInitResponse {
+            upload_id,
+            chunk_size: 262_144,
+            received_bytes: 1024,
+            status: ResumableUploadStatus::Completed,
+            attachment: Some(AttachmentDto {
+                id: att_id,
+                chat_id,
+                uploader_id,
+                kind: AttachmentKind::File,
+                original_filename: "archive.zip".to_owned(),
+                mime_type: "application/zip".to_owned(),
+                size_bytes: 1024,
+                width: None,
+                height: None,
+                thumbhash: None,
+                sha256: Some("deadbeef".to_owned()),
+                source_gif_key: None,
+                created_at: ts,
+            }),
+        };
+        let completed_json = serde_json::to_string(&completed_resp).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ResumableUploadInitResponse>(&completed_json).unwrap(),
+            completed_resp
+        );
+
+        let chunk_resp = ResumableUploadChunkResponse {
+            upload_id,
+            received_bytes: 65_536,
+            total_bytes: 5_242_880,
+        };
+        assert_eq!(
+            serde_json::from_str::<ResumableUploadChunkResponse>(
+                &serde_json::to_string(&chunk_resp).unwrap()
+            )
+            .unwrap(),
+            chunk_resp
+        );
+
+        let conflict = ResumableUploadConflict {
+            received_bytes: 32_768,
+        };
+        assert_eq!(
+            serde_json::from_str::<ResumableUploadConflict>(
+                &serde_json::to_string(&conflict).unwrap()
+            )
+            .unwrap(),
+            conflict
+        );
+
+        // Invalid status variant is rejected.
+        assert!(serde_json::from_str::<ResumableUploadStatus>("\"paused\"").is_err());
+    }
+
+    #[test]
+    fn network_mode_preference_default_is_auto() {
+        assert_eq!(
+            NetworkModePreference::default(),
+            NetworkModePreference::Auto
+        );
+        assert_eq!(
+            NetworkTransportClass::default(),
+            NetworkTransportClass::Unknown
+        );
+        assert_eq!(
+            EffectiveNetworkMode::default(),
+            EffectiveNetworkMode::Normal
+        );
+
+        for pref in [
+            NetworkModePreference::Auto,
+            NetworkModePreference::Normal,
+            NetworkModePreference::LowBandwidth,
+        ] {
+            let json = serde_json::to_string(&pref).unwrap();
+            assert_eq!(
+                serde_json::from_str::<NetworkModePreference>(&json).unwrap(),
+                pref
+            );
+        }
+        assert_eq!(
+            serde_json::to_string(&NetworkModePreference::LowBandwidth).unwrap(),
+            "\"low_bandwidth\""
+        );
+
+        for transport in [
+            NetworkTransportClass::Unknown,
+            NetworkTransportClass::WifiOrEthernet,
+            NetworkTransportClass::Cellular,
+            NetworkTransportClass::Offline,
+        ] {
+            let json = serde_json::to_string(&transport).unwrap();
+            assert_eq!(
+                serde_json::from_str::<NetworkTransportClass>(&json).unwrap(),
+                transport
+            );
+        }
+
+        for mode in [EffectiveNetworkMode::Normal, EffectiveNetworkMode::Survival] {
+            let json = serde_json::to_string(&mode).unwrap();
+            assert_eq!(
+                serde_json::from_str::<EffectiveNetworkMode>(&json).unwrap(),
+                mode
+            );
+        }
+
+        assert!(serde_json::from_str::<NetworkModePreference>("\"turbo\"").is_err());
+        assert!(serde_json::from_str::<EffectiveNetworkMode>("\"degraded\"").is_err());
     }
 }

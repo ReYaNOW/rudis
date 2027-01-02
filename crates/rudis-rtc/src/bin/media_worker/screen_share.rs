@@ -15,6 +15,7 @@ use rudis_core::traits::{
     MediaEngineError, ScreenAudioMode, ScreenContentType, ScreenFrameRate, ScreenResolution,
     ScreenShareConfig,
 };
+use rudis_proto::models::EffectiveNetworkMode;
 use tokio::sync::mpsc;
 
 use rudis_rtc::ipc::{ShmVideoRing, WorkerEvent};
@@ -24,12 +25,13 @@ use rudis_rtc::screen_capture::{
 };
 use rudis_rtc::video::DropOldestFrameQueue;
 
+use super::lowbw_data::TileEncoderHook;
 use super::screen_share_remote::{
     CaptureScratch, PendingPublishGuard, RepublishAction, ScreenAudioPublisher, ScreenGenTracker,
     ScreenRoomOps, ScreenVideoPublisher, drain_capture_audio, frame_interval_for_fps,
-    publish_paced_screen_frame, publish_screen_audio, publish_screen_video_with_fallback,
-    reconcile_local_track_republished, screen_fps_value, spawn_screen_audio_pump,
-    spawn_unpublish_tracks,
+    publish_paced_screen_frame, publish_screen_audio, publish_screen_audio_with_source,
+    publish_screen_video_with_fallback, reconcile_local_track_republished, screen_fps_value,
+    spawn_screen_audio_pump, spawn_unpublish_tracks,
 };
 pub(super) use super::screen_share_remote::{ScreenInternalEvent, probe_hw_h264_encoder};
 
@@ -120,16 +122,39 @@ pub(super) struct CaptureSession {
     audio_pump_task: Option<tokio::task::JoinHandle<()>>,
 }
 
+pub(super) struct CaptureSessionOutputs {
+    pub(super) video_source: NativeVideoSource,
+    pub(super) audio_source: Option<NativeAudioSource>,
+    pub(super) shm_writer: Arc<Mutex<ShmVideoRing>>,
+    pub(super) tile_encoder: Option<TileEncoderHook>,
+    pub(super) internal_tx: mpsc::UnboundedSender<ScreenInternalEvent>,
+}
+
+/// Drain `queue` to the newest buffered frame, returning `(latest_frame, skipped_count)`.
+fn pop_latest_frame<T>(queue: &mut DropOldestFrameQueue<T>) -> Option<(T, u64)> {
+    let mut latest = queue.pop()?;
+    let mut skipped = 0_u64;
+    while let Some(newer) = queue.pop() {
+        latest = newer;
+        skipped = skipped.saturating_add(1);
+    }
+    Some((latest, skipped))
+}
+
 impl CaptureSession {
     pub(super) fn start(
         mut session: Box<dyn ScreenCaptureSession>,
         config: &ScreenShareConfig,
         generation: u64,
-        video_source: NativeVideoSource,
-        audio_source: Option<NativeAudioSource>,
-        shm_writer: Arc<Mutex<ShmVideoRing>>,
-        internal_tx: mpsc::UnboundedSender<ScreenInternalEvent>,
+        outputs: CaptureSessionOutputs,
     ) -> Result<Self, String> {
+        let CaptureSessionOutputs {
+            video_source,
+            audio_source,
+            shm_writer,
+            tile_encoder,
+            internal_tx,
+        } = outputs;
         let stop_flag = Arc::new(AtomicBool::new(false));
         let video_sink = Arc::new(Mutex::new(Some(video_source)));
         let (audio_tx_slot, audio_pump_task) = match audio_source {
@@ -155,7 +180,6 @@ impl CaptureSession {
                 let mut scratch = CaptureScratch::default();
                 let mut pace_interval = frame_interval_for_fps(target_fps);
                 let mut next_pace_at = Instant::now();
-                let mut last_preview_at: Option<Instant> = None;
 
                 while !stop_for_thread.load(Ordering::Acquire) {
                     while let Ok(msg) = ctrl_rx.try_recv() {
@@ -211,8 +235,14 @@ impl CaptureSession {
 
                     let now = Instant::now();
                     if now >= next_pace_at
-                        && let Some(frame) = queue.pop()
+                        && let Some((frame, skipped)) = pop_latest_frame(&mut queue)
                     {
+                        if skipped > 0 {
+                            tracing::trace!(
+                                skipped,
+                                "screen capture queue drained stale buffered frames to latest"
+                            );
+                        }
                         next_pace_at = if now.saturating_duration_since(next_pace_at)
                             > pace_interval.saturating_mul(2)
                         {
@@ -225,8 +255,8 @@ impl CaptureSession {
                             target_res,
                             &video_sink_t,
                             &shm_writer,
+                            tile_encoder.as_ref(),
                             &mut scratch,
-                            &mut last_preview_at,
                             now,
                         );
                     }
@@ -340,6 +370,13 @@ pub(super) struct ActiveScreenShare {
     pub(super) capture: CaptureSession,
     pub(super) video: ScreenVideoPublisher,
     pub(super) audio: Option<ScreenAudioPublisher>,
+    pub(super) pending_audio_republish_mode: Option<ScreenAudioMode>,
+}
+
+#[derive(Debug)]
+pub(super) struct ScreenAudioRepublishError {
+    pub(super) message: String,
+    pub(super) events: Vec<WorkerEvent>,
 }
 
 #[derive(Default)]
@@ -352,6 +389,8 @@ pub(super) struct ScreenShareManager {
     pending_update_video_dirty: bool,
     pending_update_audio_dirty: bool,
     pending_audio_torn_down: Arc<AtomicBool>,
+    effective_mode: EffectiveNetworkMode,
+    tile_encoder: Option<TileEncoderHook>,
 }
 
 impl Drop for ScreenShareManager {
@@ -371,6 +410,139 @@ impl ScreenShareManager {
         self.pending_update_video_dirty = false;
         self.pending_update_audio_dirty = false;
         self.pending_audio_torn_down.store(false, Ordering::Release);
+    }
+
+    pub(super) fn set_effective_mode(&mut self, mode: EffectiveNetworkMode) {
+        self.effective_mode = mode;
+    }
+
+    pub(super) async fn republish_audio_for_mode<R: ScreenRoomOps>(
+        &mut self,
+        room: &R,
+        mode: EffectiveNetworkMode,
+    ) -> Result<Vec<WorkerEvent>, ScreenAudioRepublishError> {
+        self.effective_mode = mode;
+        if self.pending_update_audio_dirty {
+            return Ok(Vec::new());
+        }
+        let Some(active) = self.active.as_mut() else {
+            return Ok(Vec::new());
+        };
+        if let Some(old_audio) = active.audio.take() {
+            active.pending_audio_republish_mode = None;
+            let old_sid = old_audio.sid.clone();
+            let source = old_audio.source.clone();
+            let _ = room.unpublish_track(&old_sid).await;
+            return match publish_screen_audio_with_source(room, source, mode).await {
+                Ok(new_pub) => {
+                    active.audio = Some(new_pub);
+                    Ok(Vec::new())
+                }
+                Err(err) => {
+                    active.capture.set_audio_sink(None);
+                    let previous_audio_mode =
+                        std::mem::replace(&mut active.config.audio_mode, ScreenAudioMode::None);
+                    active.pending_audio_republish_mode =
+                        (!matches!(previous_audio_mode, ScreenAudioMode::None))
+                            .then_some(previous_audio_mode);
+                    let ctrl_tx = active.capture.ctrl_sender();
+                    if let Err(rollback_err) = send_capture_ctrl(
+                        &ctrl_tx,
+                        |reply| CaptureControlMsg::UpdateAudio {
+                            audio_mode: ScreenAudioMode::None,
+                            reply,
+                        },
+                        "timed out rolling back screen capture audio mode",
+                    )
+                    .await
+                    {
+                        tracing::warn!(
+                            "failed to roll back screen capture audio mode after republish error: {rollback_err}"
+                        );
+                    }
+                    let (width, height) = target_bounding_box(active.config.resolution);
+                    let events = vec![WorkerEvent::ScreenShareUpdated {
+                        width,
+                        height,
+                        fps: screen_fps_value(active.config.fps),
+                        audio_active: false,
+                    }];
+                    Err(ScreenAudioRepublishError {
+                        message: err,
+                        events,
+                    })
+                }
+            };
+        }
+
+        let Some(restore_mode) = active.pending_audio_republish_mode.take() else {
+            return Ok(Vec::new());
+        };
+        let ctrl_tx = active.capture.ctrl_sender();
+        let restore_for_ctrl = restore_mode.clone();
+        match send_capture_ctrl(
+            &ctrl_tx,
+            |reply| CaptureControlMsg::UpdateAudio {
+                audio_mode: restore_for_ctrl,
+                reply,
+            },
+            "timed out restoring screen capture audio mode",
+        )
+        .await
+        {
+            Ok((true, unavailable_reason)) => match publish_screen_audio(room, mode).await {
+                Ok((audio_pub, audio_src)) => {
+                    active.capture.set_audio_sink(Some(audio_src));
+                    active.audio = Some(audio_pub);
+                    active.config.audio_mode = restore_mode;
+                    let mut events = Vec::new();
+                    if let Some(reason) = unavailable_reason {
+                        events.push(WorkerEvent::ScreenAudioUnavailable { reason });
+                    }
+                    let (width, height) = target_bounding_box(active.config.resolution);
+                    events.push(WorkerEvent::ScreenShareUpdated {
+                        width,
+                        height,
+                        fps: screen_fps_value(active.config.fps),
+                        audio_active: true,
+                    });
+                    Ok(events)
+                }
+                Err(err) => {
+                    active.pending_audio_republish_mode = Some(restore_mode);
+                    if let Err(rollback_err) = send_capture_ctrl(
+                        &ctrl_tx,
+                        |reply| CaptureControlMsg::UpdateAudio {
+                            audio_mode: ScreenAudioMode::None,
+                            reply,
+                        },
+                        "timed out rolling back screen capture audio mode",
+                    )
+                    .await
+                    {
+                        tracing::warn!(
+                            "failed to roll back screen capture audio mode after restore publish error: {rollback_err}"
+                        );
+                    }
+                    Err(ScreenAudioRepublishError {
+                        message: err,
+                        events: Vec::new(),
+                    })
+                }
+            },
+            Ok((false, unavailable_reason)) => {
+                let mut events = Vec::new();
+                if let Some(reason) = unavailable_reason {
+                    events.push(WorkerEvent::ScreenAudioUnavailable { reason });
+                }
+                Ok(events)
+            }
+            Err(err) => Ok(vec![WorkerEvent::ScreenAudioUnavailable { reason: err }]),
+        }
+    }
+
+    pub(super) fn set_tile_encoder(&mut self, hook: TileEncoderHook) {
+        self.tile_encoder = Some(hook);
     }
 
     pub(super) fn has_active_share(&self) -> bool {
@@ -500,7 +672,7 @@ impl ScreenShareManager {
 
         let (mut audio_pub, mut audio_src) = (None, None);
         if session.is_audio_active() {
-            match publish_screen_audio(room).await {
+            match publish_screen_audio(room, self.effective_mode).await {
                 Ok((p, s)) => (audio_pub, audio_src) = (Some(p), Some(s)),
                 Err(err) => {
                     if let Err(rollback_err) = session.update_audio_mode(ScreenAudioMode::None) {
@@ -520,10 +692,13 @@ impl ScreenShareManager {
             session,
             &config,
             outcome.generation,
-            video_source,
-            audio_src,
-            shm_writer,
-            internal_tx,
+            CaptureSessionOutputs {
+                video_source,
+                audio_source: audio_src,
+                shm_writer,
+                tile_encoder: self.tile_encoder.clone(),
+                internal_tx,
+            },
         ) {
             Ok(cap) => cap,
             Err(err) => {
@@ -545,6 +720,7 @@ impl ScreenShareManager {
             capture,
             video: video_pub,
             audio: audio_pub,
+            pending_audio_republish_mode: None,
         });
         events.push(WorkerEvent::ScreenShareStarted {
             width,
@@ -603,8 +779,12 @@ impl ScreenShareManager {
         let old_video_sid = active.video.sid.clone();
         let mut old_audio_sid = active.audio.as_ref().map(|a| a.sid.clone());
         let pending_audio_torn_down = Arc::clone(&self.pending_audio_torn_down);
+        let effective_mode = self.effective_mode;
         self.pending_update_video_dirty = video_changed;
         self.pending_update_audio_dirty = audio_changed;
+        if audio_changed && let Some(active) = self.active.as_mut() {
+            active.pending_audio_republish_mode = None;
+        }
         self.pending_task = Some(tokio::spawn(async move {
             let is_current = || gen_atomic.load(Ordering::Acquire) == generation;
             let mut guard = PendingPublishGuard::new(Arc::clone(&room));
@@ -782,7 +962,7 @@ impl ScreenShareManager {
                 match audio_ctrl_res {
                     Ok((audio_active, unavailable_reason)) => {
                         if audio_active {
-                            match publish_screen_audio(room.as_ref()).await {
+                            match publish_screen_audio(room.as_ref(), effective_mode).await {
                                 Ok((audio_pub, audio_src)) => {
                                     guard.audio_sid = Some(audio_pub.sid.clone());
                                     new_audio = Some((audio_pub, audio_src));
@@ -892,6 +1072,7 @@ impl ScreenShareManager {
             }
 
             if outcome.audio_changed {
+                active.pending_audio_republish_mode = None;
                 active.config.audio_mode = if outcome.new_audio.is_some() {
                     outcome.audio_mode
                 } else {
@@ -911,6 +1092,7 @@ impl ScreenShareManager {
                     events.push(WorkerEvent::ScreenAudioUnavailable { reason });
                 }
             } else if audio_torn_down {
+                active.pending_audio_republish_mode = None;
                 active.capture.set_audio_sink(None);
                 active.audio = None;
                 active.config.audio_mode = ScreenAudioMode::None;
@@ -976,6 +1158,7 @@ impl ScreenShareManager {
                 };
                 active.capture.set_audio_sink(None);
                 active.config.audio_mode = ScreenAudioMode::None;
+                active.pending_audio_republish_mode = None;
                 if let Some(audio) = active.audio.take()
                     && let Some(room) = room
                 {
@@ -1107,6 +1290,7 @@ mod tests {
         fail_video_after: Option<usize>,
         published_videos: Mutex<Vec<TrackSid>>,
         published_audios: Mutex<Vec<TrackSid>>,
+        published_audio_opts: Mutex<Vec<TrackPublishOptions>>,
         unpublished: Mutex<Vec<TrackSid>>,
     }
 
@@ -1118,6 +1302,7 @@ mod tests {
                 fail_video_after,
                 published_videos: Mutex::new(Vec::new()),
                 published_audios: Mutex::new(Vec::new()),
+                published_audio_opts: Mutex::new(Vec::new()),
                 unpublished: Mutex::new(Vec::new()),
             }
         }
@@ -1141,11 +1326,12 @@ mod tests {
         async fn publish_screen_audio(
             &self,
             _: LocalAudioTrack,
-            _: TrackPublishOptions,
+            opts: TrackPublishOptions,
         ) -> Result<TrackSid, String> {
             let n = self.next_aud.fetch_add(1, Ordering::SeqCst);
             let s = sid(&format!("TR_AUD{n}"));
             self.published_audios.lock().unwrap().push(s.clone());
+            self.published_audio_opts.lock().unwrap().push(opts);
             Ok(s)
         }
 
@@ -2306,5 +2492,206 @@ mod tests {
             let _ = mgr.stop_active(Some(room.as_ref())).await;
             let _ = std::fs::remove_file(&shm_path);
         });
+    }
+
+    #[test]
+    fn republish_audio_for_mode_switches_bitrate_and_dtx_on_active_share() {
+        run_async(async {
+            let (shm_path, shm) = temp_shm();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let room = Arc::new(MockRoomOps::new(None));
+            let mut mgr = ScreenShareManager::default();
+            mgr.set_effective_mode(EffectiveNetworkMode::Normal);
+            let cfg = test_cfg(
+                SYNTHETIC_SCREEN_ID,
+                ScreenSourceKind::Monitor,
+                ScreenAudioMode::System,
+            );
+            let gen_id = mgr.gen_tracker.next_gen();
+            let session = open_capture_session(&cfg).expect("open synthetic");
+            let started = start_mgr(
+                &mut mgr,
+                room.as_ref(),
+                gen_id,
+                cfg,
+                session,
+                Arc::clone(&shm),
+                tx,
+            )
+            .await;
+            assert!(matches!(
+                started.last(),
+                Some(WorkerEvent::ScreenShareStarted {
+                    audio_active: true,
+                    ..
+                })
+            ));
+            let first_aud_sid = mgr
+                .active
+                .as_ref()
+                .and_then(|a| a.audio.as_ref())
+                .expect("active audio")
+                .sid
+                .clone();
+
+            {
+                let opts = room.published_audio_opts.lock().unwrap();
+                assert_eq!(opts.len(), 1);
+                assert!(opts[0].dtx);
+                assert!(opts[0].red);
+                assert_eq!(opts[0].audio_encoding.as_ref().unwrap().max_bitrate, 96_000);
+            }
+
+            // Transition Normal -> Survival must unpublish old track and republish at 24k DTX.
+            mgr.republish_audio_for_mode(room.as_ref(), EffectiveNetworkMode::Survival)
+                .await
+                .expect("republish to Survival");
+
+            let second_aud_sid = mgr
+                .active
+                .as_ref()
+                .and_then(|a| a.audio.as_ref())
+                .expect("active audio after Survival republish")
+                .sid
+                .clone();
+            assert_ne!(second_aud_sid, first_aud_sid);
+            assert!(room.unpublished.lock().unwrap().contains(&first_aud_sid));
+            {
+                let opts = room.published_audio_opts.lock().unwrap();
+                assert_eq!(opts.len(), 2);
+                assert!(opts[1].dtx);
+                assert!(!opts[1].red);
+                assert_eq!(opts[1].audio_encoding.as_ref().unwrap().max_bitrate, 16_000);
+            }
+
+            // Transition Survival -> Normal must republish back at 96k without DTX.
+            mgr.republish_audio_for_mode(room.as_ref(), EffectiveNetworkMode::Normal)
+                .await
+                .expect("republish to Normal");
+            assert!(room.unpublished.lock().unwrap().contains(&second_aud_sid));
+            {
+                let opts = room.published_audio_opts.lock().unwrap();
+                assert_eq!(opts.len(), 3);
+                assert!(opts[2].dtx);
+                assert!(opts[2].red);
+                assert_eq!(opts[2].audio_encoding.as_ref().unwrap().max_bitrate, 96_000);
+            }
+
+            let _ = mgr.stop_active(Some(room.as_ref())).await;
+            let _ = std::fs::remove_file(&shm_path);
+        });
+    }
+
+    #[test]
+    fn republish_audio_for_mode_failure_cleans_up_capture_emits_updated_and_recovers_on_retry() {
+        run_async(async {
+            let (shm_path, shm) = temp_shm();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let room = Arc::new(OrderedRoomOps::new(Arc::clone(&log), None, Some(2)));
+            let mut mgr = ScreenShareManager::default();
+            mgr.set_effective_mode(EffectiveNetworkMode::Normal);
+            let cfg = test_cfg(
+                "mock-republish-fail",
+                ScreenSourceKind::Monitor,
+                ScreenAudioMode::System,
+            );
+            let gen_id = mgr.gen_tracker.next_gen();
+            let session = Box::new(OrderedUpdateSession {
+                events: Arc::clone(&log),
+                audio_active: true,
+            });
+            let start_outcome = ScreenStartOutcome {
+                generation: gen_id,
+                config: cfg,
+                result: Ok(session),
+            };
+            let started = mgr
+                .complete_start(start_outcome, Some(room.as_ref()), false, shm, tx, false)
+                .await;
+            assert!(started.iter().any(|e| matches!(
+                e,
+                WorkerEvent::ScreenShareStarted {
+                    audio_active: true,
+                    ..
+                }
+            )));
+
+            // 2nd audio publish fails (simulating mid-reconnect failure): must roll back capture
+            // audio with UpdateAudio(None), clear active.audio/config, and emit ScreenShareUpdated.
+            let err = mgr
+                .republish_audio_for_mode(room.as_ref(), EffectiveNetworkMode::Survival)
+                .await
+                .expect_err("second audio publish must fail");
+            assert!(err.events.iter().any(|e| matches!(
+                e,
+                WorkerEvent::ScreenShareUpdated {
+                    audio_active: false,
+                    ..
+                }
+            )));
+            assert!(
+                log.lock().unwrap().contains(&"capture:update_audio_none"),
+                "failed republish must send UpdateAudio(None) to capture session"
+            );
+            {
+                let active = mgr.active.as_ref().expect("active screen share");
+                assert!(active.audio.is_none());
+                assert_eq!(active.config.audio_mode, ScreenAudioMode::None);
+                assert_eq!(
+                    active.pending_audio_republish_mode,
+                    Some(ScreenAudioMode::System)
+                );
+            }
+
+            // Subsequent retry (e.g. on RoomEvent::Reconnected) must restore screen-share audio.
+            let recovered = mgr
+                .republish_audio_for_mode(room.as_ref(), EffectiveNetworkMode::Survival)
+                .await
+                .expect("retry after reconnect must succeed");
+            assert!(recovered.iter().any(|e| matches!(
+                e,
+                WorkerEvent::ScreenShareUpdated {
+                    audio_active: true,
+                    ..
+                }
+            )));
+            assert!(
+                log.lock().unwrap().contains(&"capture:update_audio_other"),
+                "retry must re-enable capture audio mode"
+            );
+            {
+                let active = mgr.active.as_ref().expect("active screen share");
+                assert!(active.audio.is_some());
+                assert_eq!(active.config.audio_mode, ScreenAudioMode::System);
+                assert_eq!(active.pending_audio_republish_mode, None);
+            }
+
+            let _ = mgr.stop_active(Some(room.as_ref())).await;
+            let _ = std::fs::remove_file(&shm_path);
+        });
+    }
+
+    #[test]
+    fn pop_latest_frame_drains_to_newest_and_counts_skipped() {
+        let mut queue: DropOldestFrameQueue<u32> =
+            DropOldestFrameQueue::new(SCREEN_FRAME_QUEUE_DEPTH);
+        assert_eq!(pop_latest_frame(&mut queue), None);
+
+        assert!(!queue.push(1));
+        assert_eq!(pop_latest_frame(&mut queue), Some((1, 0)));
+        assert!(queue.is_empty());
+
+        assert!(!queue.push(10));
+        assert!(!queue.push(20));
+        assert_eq!(pop_latest_frame(&mut queue), Some((20, 1)));
+        assert!(queue.is_empty());
+
+        assert!(!queue.push(100));
+        assert!(!queue.push(200));
+        assert!(queue.push(300));
+        assert_eq!(queue.dropped_count(), 1);
+        assert_eq!(pop_latest_frame(&mut queue), Some((300, 1)));
+        assert!(queue.is_empty());
     }
 }

@@ -23,6 +23,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::RudisCoreHost;
+use crate::egl::PresentOutcome;
 use crate::protocol::{ActivityEvent, ProtocolError, TrimLevel, parse_activity_event};
 use crate::storage::AndroidStateStorage;
 
@@ -36,7 +37,7 @@ pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 pub trait SurfaceBackend: Send {
     fn resize_surface(&mut self, width: u32, height: u32);
     fn destroy_surface(&mut self);
-    fn present(&mut self);
+    fn present(&mut self) -> PresentOutcome;
 }
 
 /// Generation-guarded [`UiWaker`] holding an atomic/weak binding to the active `MainActivity`.
@@ -121,6 +122,7 @@ struct FrameJson<'a> {
     orientation: &'static str,
     back_intercept: bool,
     authenticated: bool,
+    surface_lost: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     ime_fields: Option<Vec<ImeFieldJson<'a>>>,
     shell_effects: Vec<ShellEffectJson<'a>>,
@@ -171,12 +173,24 @@ enum ShellEffectJson<'a> {
         filename: &'a str,
         mime: &'a str,
     },
+    OpenFile {
+        local_path: Cow<'a, str>,
+        mime: &'a str,
+    },
     CopyToClipboard {
         text: &'a str,
     },
     ExitApp,
 }
 
+struct FrameSerializeFlags {
+    exit_app: bool,
+    back_intercept: bool,
+    include_ime_fields: bool,
+    surface_lost: bool,
+}
+
+#[cfg(test)]
 pub(crate) fn serialize_frame_output(
     output: &MobileOutput,
     snapshot: Option<&AppStateSnapshot>,
@@ -186,11 +200,32 @@ pub(crate) fn serialize_frame_output(
     back_intercept: bool,
     include_ime_fields: bool,
 ) -> Vec<u8> {
+    serialize_frame_output_inner(
+        output,
+        snapshot,
+        active_chat_id,
+        storage,
+        FrameSerializeFlags {
+            exit_app,
+            back_intercept,
+            include_ime_fields,
+            surface_lost: false,
+        },
+    )
+}
+
+fn serialize_frame_output_inner(
+    output: &MobileOutput,
+    snapshot: Option<&AppStateSnapshot>,
+    active_chat_id: Option<Uuid>,
+    storage: Option<&AndroidStateStorage>,
+    flags: FrameSerializeFlags,
+) -> Vec<u8> {
     let orientation = match output.orientation {
         MobileOrientation::Portrait => "portrait",
         MobileOrientation::LandscapeAllowed => "landscape_allowed",
     };
-    let ime_fields = if include_ime_fields {
+    let ime_fields = if flags.include_ime_fields {
         Some(
             output
                 .ime_fields
@@ -211,15 +246,16 @@ pub(crate) fn serialize_frame_output(
         .iter()
         .map(|effect| shell_effect_to_json(effect, picker_chat_id, max_attachment_bytes, storage))
         .collect::<Vec<_>>();
-    if exit_app {
+    if flags.exit_app {
         shell_effects.push(ShellEffectJson::ExitApp);
     }
     let authenticated = snapshot.is_some_and(|s| s.auth_phase == AuthPhase::Authenticated);
     let payload = FrameJson {
         next_frame_ms: output.next_frame_ms,
         orientation,
-        back_intercept,
+        back_intercept: flags.back_intercept,
         authenticated,
+        surface_lost: flags.surface_lost,
         ime_fields,
         shell_effects,
     };
@@ -295,6 +331,19 @@ fn shell_effect_to_json<'a>(
             ShellEffectJson::SaveToDownloads {
                 local_path: resolved_path,
                 filename,
+                mime,
+            }
+        }
+        ShellEffect::OpenFile { local_path, mime } => {
+            let resolved_path = if Path::new(local_path).is_absolute() {
+                Cow::Borrowed(local_path.as_str())
+            } else if let Some(resolved) = storage.and_then(|s| s.resolve_path(local_path)) {
+                Cow::Owned(resolved.to_string_lossy().into_owned())
+            } else {
+                Cow::Borrowed(local_path.as_str())
+            };
+            ShellEffectJson::OpenFile {
+                local_path: resolved_path,
                 mime,
             }
         }
@@ -388,7 +437,108 @@ pub struct UiSession<E: Executor = GlExecutor> {
     pending_exit_app: bool,
     pending_notification_target: Option<PendingNotificationTarget>,
     was_authenticated: bool,
+    surface_lost: bool,
     last_sent_ime_fields: Option<Vec<ImeFieldSpec>>,
+    composer_selection_utf16: Option<(usize, usize)>,
+}
+
+/// Converts a UTF-16 code unit offset into a valid UTF-8 byte index in `text`.
+/// Clamps out-of-bounds offsets to `text.len()` and snaps offsets that fall
+/// inside a UTF-16 surrogate pair to the start of that scalar value so the
+/// returned index is always a valid UTF-8 char boundary.
+fn utf16_offset_to_utf8_index(text: &str, utf16_offset: usize) -> usize {
+    let mut utf16_pos = 0usize;
+    for (byte_idx, ch) in text.char_indices() {
+        if utf16_pos >= utf16_offset {
+            return byte_idx;
+        }
+        let next_utf16 = utf16_pos.saturating_add(ch.len_utf16());
+        if utf16_offset < next_utf16 {
+            return byte_idx;
+        }
+        utf16_pos = next_utf16;
+    }
+    text.len()
+}
+
+/// Inserts `insertion` into `text`, replacing the UTF-16 range `selection_start..selection_end`.
+/// Safely normalizes inverted ranges (`start > end`) and clamps out-of-bounds offsets.
+/// Returns `(updated_text, new_cursor_utf16)`.
+fn insert_at_utf16_selection(
+    text: &str,
+    selection_start: usize,
+    selection_end: usize,
+    insertion: &str,
+) -> (String, usize) {
+    let total_utf16 = text.encode_utf16().count();
+    let (raw_start, raw_end) = if selection_start <= selection_end {
+        (selection_start, selection_end)
+    } else {
+        (selection_end, selection_start)
+    };
+    let clamped_start = raw_start.min(total_utf16);
+    let clamped_end = raw_end.min(total_utf16);
+
+    let start_byte = utf16_offset_to_utf8_index(text, clamped_start);
+    let end_byte = utf16_offset_to_utf8_index(text, clamped_end);
+    let (start_byte, end_byte) = if start_byte <= end_byte {
+        (start_byte, end_byte)
+    } else {
+        (end_byte, start_byte)
+    };
+
+    let mut out = String::with_capacity(
+        text.len()
+            .saturating_sub(end_byte.saturating_sub(start_byte))
+            .saturating_add(insertion.len()),
+    );
+    out.push_str(&text[..start_byte]);
+    out.push_str(insertion);
+    out.push_str(&text[end_byte..]);
+
+    let prefix_utf16 = text[..start_byte].encode_utf16().count();
+    let inserted_utf16 = insertion.encode_utf16().count();
+    let new_cursor_utf16 = prefix_utf16.saturating_add(inserted_utf16);
+    (out, new_cursor_utf16)
+}
+
+/// Reads and cleans up a temporary picked avatar file on a background thread,
+/// verifying the session epoch and size limit before emitting [`CoreCommand::UploadMyAvatar`].
+fn process_picked_avatar_file(
+    path: &str,
+    filename: String,
+    session_epoch: u64,
+    current_epoch: impl Fn() -> u64,
+    mut send_cmd: impl FnMut(CoreCommand),
+) {
+    if session_epoch != current_epoch() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.len() <= MAX_AVATAR_FILE_BYTES => match std::fs::read(path) {
+            Ok(bytes) => {
+                if session_epoch == current_epoch() && (bytes.len() as u64) <= MAX_AVATAR_FILE_BYTES
+                {
+                    send_cmd(CoreCommand::UploadMyAvatar { bytes, filename });
+                }
+            }
+            Err(err) => {
+                tracing::warn!("avatar_picked_file: failed to read {path}: {err}");
+            }
+        },
+        Ok(meta) => {
+            tracing::warn!(
+                "avatar_picked_file: file exceeds {} bytes ({} bytes), ignoring",
+                MAX_AVATAR_FILE_BYTES,
+                meta.len()
+            );
+        }
+        Err(err) => {
+            tracing::warn!("avatar_picked_file: failed to stat {path}: {err}");
+        }
+    }
+    let _ = std::fs::remove_file(path);
 }
 
 fn resolve_call_join_command(
@@ -444,7 +594,9 @@ impl<E: Executor> UiSession<E> {
             pending_exit_app: false,
             pending_notification_target: None,
             was_authenticated: false,
+            surface_lost: false,
             last_sent_ime_fields: None,
+            composer_selection_utf16: None,
         }
     }
 
@@ -493,7 +645,9 @@ impl<E: Executor> UiSession<E> {
             }
             self.viewport_px = (0, 0);
             self.pending_exit_app = false;
+            self.surface_lost = false;
             self.last_sent_ime_fields = None;
+            self.composer_selection_utf16 = None;
         }
         self.activity_gen = activity_gen;
         let _ = self.waker.attach(activity_gen, wake_cb);
@@ -511,7 +665,9 @@ impl<E: Executor> UiSession<E> {
         self.activity_gen = 0;
         self.pending_exit_app = false;
         self.pending_notification_target = None;
+        self.surface_lost = false;
         self.last_sent_ime_fields = None;
+        self.composer_selection_utf16 = None;
         true
     }
 
@@ -524,6 +680,7 @@ impl<E: Executor> UiSession<E> {
                 .on_gpu_lost(&mut self.text, &mut self.avatars, &mut self.videos);
             self.executor = None;
         }
+        self.surface_lost = false;
         self.last_sent_ime_fields = None;
         self.executor = Some(executor);
         true
@@ -545,18 +702,23 @@ impl<E: Executor> UiSession<E> {
         true
     }
 
-    /// Handles `surfaceDestroyed`: resets all GPU caches via [`MobileUi::on_gpu_lost`] and
-    /// drops the executor without issuing any GL calls, then releases the EGL surface.
-    pub fn on_surface_destroyed(&mut self, activity_gen: u64) -> bool {
-        if !self.is_active_gen(activity_gen) {
-            return false;
-        }
+    fn release_gpu_surface(&mut self) {
         self.mobile_ui
             .on_gpu_lost(&mut self.text, &mut self.avatars, &mut self.videos);
         self.executor = None;
         self.surface_backend.destroy_surface();
         self.viewport_px = (0, 0);
         self.last_sent_ime_fields = None;
+    }
+
+    /// Handles `surfaceDestroyed`: resets all GPU caches via [`MobileUi::on_gpu_lost`] and
+    /// drops the executor without issuing any GL calls, then releases the EGL surface.
+    pub fn on_surface_destroyed(&mut self, activity_gen: u64) -> bool {
+        if !self.is_active_gen(activity_gen) {
+            return false;
+        }
+        self.release_gpu_surface();
+        self.surface_lost = false;
         true
     }
 
@@ -572,6 +734,13 @@ impl<E: Executor> UiSession<E> {
         if !self.is_active_gen(activity_gen) {
             return false;
         }
+        let track_picker_insert = self.mobile_ui.ime().is_picker_open()
+            && matches!(self.mobile_ui.stack().current_screen(), ScreenId::Chat(_));
+        let composer_before = if track_picker_insert {
+            Some(self.mobile_ui.ime_text(ImeFieldId::ChatComposer).to_owned())
+        } else {
+            None
+        };
         self.mobile_ui.on_touch(TouchInput {
             action,
             pointer_id,
@@ -579,7 +748,30 @@ impl<E: Executor> UiSession<E> {
             y,
             time_nanos,
         });
+        if let Some(before) = composer_before {
+            self.reposition_picker_emoji_insertion(&before);
+        }
         true
+    }
+
+    fn reposition_picker_emoji_insertion(&mut self, before: &str) {
+        let after = self.mobile_ui.ime_text(ImeFieldId::ChatComposer);
+        let Some(inserted) = after.strip_prefix(before) else {
+            return;
+        };
+        if inserted.is_empty() {
+            return;
+        }
+        let Some((sel_start, sel_end)) = self.composer_selection_utf16 else {
+            return;
+        };
+        let (updated, new_cursor_utf16) =
+            insert_at_utf16_selection(before, sel_start, sel_end, inserted);
+        self.composer_selection_utf16 = Some((new_cursor_utf16, new_cursor_utf16));
+        if updated != after {
+            self.mobile_ui
+                .on_ime_text(ImeFieldId::ChatComposer, updated);
+        }
     }
 
     pub fn on_insets(
@@ -626,7 +818,7 @@ impl<E: Executor> UiSession<E> {
     pub fn on_activity_event(
         &mut self,
         activity_gen: u64,
-        host: &RudisCoreHost,
+        host: &Arc<RudisCoreHost>,
         bytes: &[u8],
     ) -> Result<bool, ProtocolError> {
         if !self.is_active_gen(activity_gen) {
@@ -637,7 +829,7 @@ impl<E: Executor> UiSession<E> {
         Ok(true)
     }
 
-    fn dispatch_activity_event(&mut self, host: &RudisCoreHost, event: ActivityEvent) {
+    fn dispatch_activity_event(&mut self, host: &Arc<RudisCoreHost>, event: ActivityEvent) {
         match event {
             ActivityEvent::SetAppForeground { foreground } => {
                 if foreground {
@@ -654,13 +846,24 @@ impl<E: Executor> UiSession<E> {
                     self.pending_exit_app = true;
                 }
             }
-            ActivityEvent::TextInput { field_id, text, .. } => {
+            ActivityEvent::TextInput {
+                field_id,
+                text,
+                selection_start,
+                selection_end,
+            } => {
                 if let Some(id) = ImeFieldId::parse(&field_id) {
+                    if id == ImeFieldId::ChatComposer {
+                        self.composer_selection_utf16 = Some((selection_start, selection_end));
+                    }
                     self.mobile_ui.on_ime_text(id, text);
                 }
             }
             ActivityEvent::TextSubmit { field_id } => {
                 if let Some(id) = ImeFieldId::parse(&field_id) {
+                    if id == ImeFieldId::ChatComposer {
+                        self.composer_selection_utf16 = None;
+                    }
                     self.mobile_ui.on_ime_submit(id);
                 }
             }
@@ -697,19 +900,23 @@ impl<E: Executor> UiSession<E> {
                 path,
                 filename,
             } => {
-                if session_epoch != host.session_epoch() {
-                    let _ = std::fs::remove_file(&path);
-                    return;
+                let host = Arc::clone(host);
+                let spawn_res = std::thread::Builder::new()
+                    .name("rudis-avatar-read".to_owned())
+                    .spawn(move || {
+                        process_picked_avatar_file(
+                            &path,
+                            filename,
+                            session_epoch,
+                            || host.session_epoch(),
+                            |cmd| {
+                                let _ = host.runtime().send_command(cmd);
+                            },
+                        );
+                    });
+                if let Err(err) = spawn_res {
+                    tracing::warn!("avatar_picked_file: failed to spawn reader thread: {err}");
                 }
-                if let Ok(meta) = std::fs::metadata(&path)
-                    && meta.len() <= MAX_AVATAR_FILE_BYTES
-                    && let Ok(bytes) = std::fs::read(&path)
-                {
-                    let _ = host
-                        .runtime()
-                        .send_command(CoreCommand::UploadMyAvatar { bytes, filename });
-                }
-                let _ = std::fs::remove_file(&path);
             }
             ActivityEvent::PermissionResult { .. } => {}
             ActivityEvent::CallJoinApproved {
@@ -720,6 +927,7 @@ impl<E: Executor> UiSession<E> {
                 let snapshot = host.runtime().snapshot();
                 let cmd = resolve_call_join_command(&snapshot, chat_id, with_video, accept_call_id);
                 let _ = host.runtime().send_command(cmd);
+                self.open_call_screen();
             }
             ActivityEvent::SetCameraEnabled { enabled } => {
                 let _ = host
@@ -761,6 +969,19 @@ impl<E: Executor> UiSession<E> {
         }
     }
 
+    fn open_call_screen(&mut self) {
+        self.dismiss_overlays_and_picker();
+        if self.mobile_ui.stack().current_screen() == ScreenId::MediaViewer {
+            let _ = self.mobile_ui.on_back();
+        }
+        if self.mobile_ui.stack().current_screen() == ScreenId::Auth {
+            self.mobile_ui.replace_root(ScreenId::Chats);
+        }
+        if self.mobile_ui.stack().current_screen() != ScreenId::Call {
+            self.mobile_ui.stack_mut().push_screen(ScreenId::Call);
+        }
+    }
+
     fn dismiss_overlays_and_picker(&mut self) {
         while self.mobile_ui.stack().has_interactive_overlay() {
             let _ = self.mobile_ui.on_back();
@@ -785,33 +1006,26 @@ impl<E: Executor> UiSession<E> {
         }
         match target {
             PendingNotificationTarget::Chat(target_chat_id) => {
-                self.dismiss_overlays_and_picker();
-                if self.mobile_ui.stack().current_screen() == ScreenId::MediaViewer {
-                    let _ = self.mobile_ui.on_back();
+                if !snapshot.chats_loaded {
+                    return;
                 }
-                if self.mobile_ui.stack().current_screen() != ScreenId::Chat(target_chat_id) {
-                    self.mobile_ui.stack_mut().replace_root(ScreenId::Chats);
-                    self.mobile_ui
-                        .stack_mut()
-                        .push_screen(ScreenId::Chat(target_chat_id));
-                }
-                send_cmd(CoreCommand::SelectChat {
-                    chat_id: Some(target_chat_id),
-                });
-                self.pending_notification_target = None;
-            }
-            PendingNotificationTarget::Call => {
-                if snapshot.active_call.is_some() {
+                if snapshot.chats.iter().any(|chat| chat.id == target_chat_id) {
                     self.dismiss_overlays_and_picker();
                     if self.mobile_ui.stack().current_screen() == ScreenId::MediaViewer {
                         let _ = self.mobile_ui.on_back();
                     }
-                    if self.mobile_ui.stack().current_screen() == ScreenId::Auth {
-                        self.mobile_ui.stack_mut().replace_root(ScreenId::Chats);
+                    if self.mobile_ui.stack().current_screen() != ScreenId::Chat(target_chat_id) {
+                        self.mobile_ui.open_chat_from_root(target_chat_id);
                     }
-                    if self.mobile_ui.stack().current_screen() != ScreenId::Call {
-                        self.mobile_ui.stack_mut().push_screen(ScreenId::Call);
-                    }
+                    send_cmd(CoreCommand::SelectChat {
+                        chat_id: Some(target_chat_id),
+                    });
+                }
+                self.pending_notification_target = None;
+            }
+            PendingNotificationTarget::Call => {
+                if snapshot.active_call.is_some() {
+                    self.open_call_screen();
                 }
                 self.pending_notification_target = None;
             }
@@ -859,12 +1073,35 @@ impl<E: Executor> UiSession<E> {
             output.orientation = retry.orientation;
         }
 
-        if let Some(executor) = self.executor.as_mut() {
+        let present_outcome = if let Some(executor) = self.executor.as_mut() {
             if !self.prep_draw_list.cmds().is_empty() {
                 executor.execute(&self.prep_draw_list);
             }
             executor.execute(&self.draw_list);
-            self.surface_backend.present();
+            Some(self.surface_backend.present())
+        } else {
+            None
+        };
+
+        if let Some(outcome) = present_outcome {
+            match outcome {
+                PresentOutcome::Ok => {}
+                PresentOutcome::ContextLost => {
+                    tracing::warn!(
+                        "present: EGL context lost; resetting GPU caches and releasing surface"
+                    );
+                    self.release_gpu_surface();
+                    self.surface_lost = true;
+                }
+                PresentOutcome::SurfaceLost => {
+                    tracing::warn!("present: EGL surface lost; releasing surface until recreated");
+                    self.release_gpu_surface();
+                    self.surface_lost = true;
+                }
+                PresentOutcome::OtherError(code) => {
+                    tracing::warn!("present: eglSwapBuffers error 0x{code:x}");
+                }
+            }
         }
 
         output
@@ -881,6 +1118,12 @@ impl<E: Executor> UiSession<E> {
         if self.was_authenticated && !is_authenticated {
             self.mobile_ui.on_logout(&mut self.avatars);
             self.pending_notification_target = None;
+            self.composer_selection_utf16 = None;
+        } else if snapshot.auth_phase == AuthPhase::LoggedOut && !snapshot.restoring_session {
+            self.pending_notification_target = None;
+        }
+        if self.mobile_ui.ime_text(ImeFieldId::ChatComposer).is_empty() {
+            self.composer_selection_utf16 = None;
         }
         self.was_authenticated = is_authenticated;
         self.apply_pending_notification_target(snapshot, &mut send_cmd);
@@ -912,19 +1155,22 @@ impl<E: Executor> UiSession<E> {
         if include_ime_fields {
             self.last_sent_ime_fields = Some(output.ime_fields.clone());
         }
-        serialize_frame_output(
+        serialize_frame_output_inner(
             &output,
             Some(snapshot),
             active_chat_id,
             storage,
-            exit_app,
-            self.mobile_ui.back_intercept(),
-            include_ime_fields,
+            FrameSerializeFlags {
+                exit_app,
+                back_intercept: self.mobile_ui.back_intercept(),
+                include_ime_fields,
+                surface_lost: self.surface_lost,
+            },
         )
     }
 
     /// Renders one frame for `activity_gen`, executes GPU commands, presents, dispatches core commands,
-    /// and returns UTF-8 JSON `{ next_frame_ms, orientation, back_intercept, ime_fields?, shell_effects }`.
+    /// and returns UTF-8 JSON `{ next_frame_ms, orientation, back_intercept, surface_lost, ime_fields?, shell_effects }`.
     pub fn render_frame(
         &mut self,
         activity_gen: u64,
@@ -936,14 +1182,17 @@ impl<E: Executor> UiSession<E> {
         }
         if self.viewport_px.0 == 0 || self.viewport_px.1 == 0 {
             let exit_app = std::mem::take(&mut self.pending_exit_app);
-            return Some(serialize_frame_output(
+            return Some(serialize_frame_output_inner(
                 &MobileOutput::default(),
                 None,
                 None,
                 Some(host.storage().as_ref()),
-                exit_app,
-                self.mobile_ui.back_intercept(),
-                false,
+                FrameSerializeFlags {
+                    exit_app,
+                    back_intercept: self.mobile_ui.back_intercept(),
+                    include_ime_fields: false,
+                    surface_lost: self.surface_lost,
+                },
             ));
         }
 
@@ -979,3 +1228,31 @@ struct FramePassCtx<'a> {
 #[cfg(test)]
 #[path = "ui_session_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod wave7_tests {
+    use super::*;
+
+    #[test]
+    fn test_serialize_open_file_shell_effect_json() {
+        let output = MobileOutput {
+            shell_effects: vec![ShellEffect::OpenFile {
+                local_path: "/data/user/0/dev.rudis.app/cache/report.pdf".to_owned(),
+                mime: "application/pdf".to_owned(),
+            }],
+            ..MobileOutput::default()
+        };
+        let bytes = serialize_frame_output(&output, None, None, None, false, false, false);
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).expect("valid frame json");
+        let effects = parsed["shell_effects"]
+            .as_array()
+            .expect("shell_effects array");
+        assert_eq!(effects.len(), 1);
+        assert_eq!(effects[0]["type"], "open_file");
+        assert_eq!(
+            effects[0]["local_path"],
+            "/data/user/0/dev.rudis.app/cache/report.pdf"
+        );
+        assert_eq!(effects[0]["mime"], "application/pdf");
+    }
+}

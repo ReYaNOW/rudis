@@ -349,7 +349,6 @@ mod imp {
         let net_wm_name = intern_atom(&conn, b"_NET_WM_NAME").unwrap_or(0);
         let net_wm_pid = intern_atom(&conn, b"_NET_WM_PID").unwrap_or(0);
         let utf8_string = intern_atom(&conn, b"UTF8_STRING").unwrap_or(0);
-        let self_pid = std::process::id();
 
         if net_client_list != 0
             && let Ok(cookie) =
@@ -377,7 +376,7 @@ mod imp {
                     continue;
                 }
                 let pid = read_window_pid(&conn, win, net_wm_pid);
-                if pid == Some(self_pid) {
+                if pid.is_some_and(crate::screen_capture::is_excluded_rudis_pid) {
                     continue;
                 }
                 let Some(title) = read_window_utf8_title(&conn, win, net_wm_name, utf8_string)

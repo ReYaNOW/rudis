@@ -37,6 +37,9 @@
     public static void setAudioOutput(android.content.Context, java.lang.String);
     public static void setPlayoutVolumes(android.content.Context, long, java.lang.String);
     public static java.lang.String listAudioOutputsJson(android.content.Context);
+    public static void setNetworkProfile(android.content.Context, long, java.lang.String, java.lang.String, boolean);
+    public static void setRemoteTrackSubscription(android.content.Context, long, java.lang.String, java.lang.String, boolean, java.lang.String, boolean);
+    public static void publishData(android.content.Context, long, java.lang.String, byte[], boolean, java.lang.String);
 }
 
 -keep class dev.rudis.app.HostShellBridge {

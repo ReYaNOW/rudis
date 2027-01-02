@@ -285,11 +285,13 @@ pub(crate) fn relative_to(path: &Path, root: &Path) -> Option<PathBuf> {
     Some(relative)
 }
 
+pub(crate) const WINDOWS_APP_USER_MODEL_ID: &str = "Rudis.Desktop";
+
 pub(crate) fn initialize_gui_application() {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 
-    let app_id = std::ffi::OsStr::new("Rudis.Desktop")
+    let app_id = std::ffi::OsStr::new(WINDOWS_APP_USER_MODEL_ID)
         .encode_wide()
         .chain(std::iter::once(0))
         .collect::<Vec<_>>();

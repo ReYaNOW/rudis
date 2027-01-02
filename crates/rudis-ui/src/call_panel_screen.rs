@@ -6,10 +6,10 @@ use std::time::{Duration, Instant};
 
 use rudis_core::traits::UiVideoFrame;
 use rudis_core::ui_contract::{
-    ActiveCallState, ClientSettingsView, ConnectionQuality, CoreCommand,
+    ActiveCallState, ClientSettingsView, ConnectionQuality, CoreCommand, SurvivalVideoStatus,
 };
 use rudis_draw::{Color, DrawList, Rect, palette};
-use rudis_proto::CallParticipantState;
+use rudis_proto::{CallParticipantState, NetworkModePreference};
 use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 use uuid::Uuid;
 
@@ -842,6 +842,168 @@ pub fn render_active_screen_menu(
     );
 }
 
+/// Returns the short Russian status label for `SurvivalVideoStatus` in the call header.
+pub fn format_survival_status_label(status: SurvivalVideoStatus) -> Option<&'static str> {
+    match status {
+        SurvivalVideoStatus::Inactive => None,
+        SurvivalVideoStatus::TileScreen => Some("Тайловая демка"),
+        SurvivalVideoStatus::SingleWebcam(_) => Some("1 вебка"),
+        SurvivalVideoStatus::SuspendedForVoice => Some("Видео на паузе ради голоса"),
+    }
+}
+
+/// Deterministic width (dp) for the compact Survival header badge pill.
+pub fn survival_header_badge_width(status: SurvivalVideoStatus) -> f32 {
+    match status {
+        SurvivalVideoStatus::Inactive => 94.0,
+        SurvivalVideoStatus::SingleWebcam(_) => 160.0,
+        SurvivalVideoStatus::TileScreen => 210.0,
+        SurvivalVideoStatus::SuspendedForVoice => 278.0,
+    }
+}
+
+/// Renders the compact `12–15 КБ/с` Survival badge and optional status label in the call header.
+pub fn render_survival_header_badge(
+    list: &mut DrawList,
+    ts: &mut TextSystem,
+    rect: Rect,
+    status: SurvivalVideoStatus,
+    scale: f32,
+) {
+    let s = safe_scale(scale);
+    let pill = snap_rect(rect, s);
+    list.rounded_rect(pill, [6.0; 4], palette::WARNING.with_alpha(0.16));
+    list.rounded_rect_border(pill, [6.0; 4], 1.0, palette::WARNING.with_alpha(0.65));
+
+    let mut p = Paragraph::new(Wrap::Words);
+    p.push("12–15 КБ/с", TextStyle::sans_bold(11.5, palette::WARNING));
+    if let Some(lbl) = format_survival_status_label(status) {
+        p.push(
+            &format!(" · {lbl}"),
+            TextStyle::sans(11.5, palette::TEXT).ellipsis(),
+        );
+    }
+    p.layout(ts, (pill.w - 16.0).max(40.0), s);
+    let tx = snap_dp(
+        pill.x + ((pill.w - p.max_line_width_px() / s) * 0.5).max(8.0),
+        s,
+    );
+    let ty = snap_dp(pill.y + ((pill.h - p.height_dp()) * 0.5).max(2.0), s);
+    ts.draw_paragraph(list, &p, tx, ty);
+}
+
+/// Computes the 3-option quick network mode popover rects anchored below `anchor`.
+pub fn compute_network_mode_menu_layout(
+    anchor: Rect,
+    viewport: Viewport,
+) -> (Rect, Rect, Rect, Rect) {
+    let s = safe_scale(viewport.scale);
+    let (vw, vh) = (viewport.width_dp(), viewport.height_dp());
+    let menu_w = 168.0_f32;
+    let item_h = 30.0_f32;
+    let menu_h = item_h * 3.0 + 18.0;
+    let mx = (anchor.right() - menu_w).clamp(10.0, (vw - menu_w - 10.0).max(10.0));
+    let my = (anchor.bottom() + 6.0).clamp(10.0, (vh - menu_h - 10.0).max(10.0));
+    let menu_rect = snap_rect(Rect::new(mx, my, menu_w, menu_h), s);
+    let item_w = menu_rect.w - 12.0;
+    let auto_rect = snap_rect(
+        Rect::new(menu_rect.x + 6.0, menu_rect.y + 6.0, item_w, item_h),
+        s,
+    );
+    let normal_rect = snap_rect(
+        Rect::new(menu_rect.x + 6.0, auto_rect.bottom() + 3.0, item_w, item_h),
+        s,
+    );
+    let lowbw_rect = snap_rect(
+        Rect::new(
+            menu_rect.x + 6.0,
+            normal_rect.bottom() + 3.0,
+            item_w,
+            item_h,
+        ),
+        s,
+    );
+    (menu_rect, auto_rect, normal_rect, lowbw_rect)
+}
+
+/// Parameters for rendering the quick network mode popover menu in the call header.
+#[derive(Clone, Copy, Debug)]
+pub struct NetworkModeMenuInfo {
+    pub menu_rect: Rect,
+    pub auto_rect: Rect,
+    pub normal_rect: Rect,
+    pub lowbw_rect: Rect,
+    pub current_pref: NetworkModePreference,
+    pub hovered_auto: bool,
+    pub hovered_normal: bool,
+    pub hovered_lowbw: bool,
+    pub scale: f32,
+}
+
+/// Renders the quick 3-position network mode popover (`Авто` / `Обычный` / `12–15 КБ/с`).
+pub fn render_network_mode_menu(
+    list: &mut DrawList,
+    ts: &mut TextSystem,
+    info: NetworkModeMenuInfo,
+) {
+    let s = safe_scale(info.scale);
+    draw_card_with_fill(
+        list,
+        info.menu_rect,
+        10.0,
+        palette::SURFACE,
+        palette::BORDER,
+        s,
+    );
+    let items = [
+        (
+            info.auto_rect,
+            NetworkModePreference::Auto,
+            "Авто",
+            info.hovered_auto,
+        ),
+        (
+            info.normal_rect,
+            NetworkModePreference::Normal,
+            "Обычный",
+            info.hovered_normal,
+        ),
+        (
+            info.lowbw_rect,
+            NetworkModePreference::LowBandwidth,
+            "12–15 КБ/с",
+            info.hovered_lowbw,
+        ),
+    ];
+    for (rect, pref, label, hovered) in items {
+        let active = info.current_pref == pref;
+        if active {
+            list.rounded_rect(rect, [6.0; 4], palette::ACCENT.with_alpha(0.20));
+        } else if hovered {
+            list.rounded_rect(rect, [6.0; 4], palette::CODE_BG);
+        }
+        let mut p = Paragraph::new(Wrap::Words);
+        let style = if active {
+            TextStyle::sans_bold(12.5, palette::TEXT).ellipsis()
+        } else {
+            TextStyle::sans(12.5, palette::TEXT_SECONDARY).ellipsis()
+        };
+        let text = if active {
+            format!("● {label}")
+        } else {
+            label.to_string()
+        };
+        p.push(&text, style);
+        p.layout(ts, (rect.w - 16.0).max(40.0), s);
+        ts.draw_paragraph(
+            list,
+            &p,
+            snap_dp(rect.x + 10.0, s),
+            snap_dp(rect.y + ((rect.h - p.height_dp()) * 0.5).max(2.0), s),
+        );
+    }
+}
+
 /// Clamps a desired call panel height (dp) safely for any center column height,
 /// including the minimum `480x360` window, without zeroing the chat feed or panicking.
 pub fn clamp_call_panel_height_dp(raw_h: f32, center_h: f32) -> f32 {
@@ -1114,4 +1276,310 @@ pub fn render_call_splitter(
         palette::BORDER
     };
     list.rounded_rect(grip, [1.0; 4], grip_color);
+}
+
+#[cfg(test)]
+mod stage4_tests {
+    use std::collections::HashMap;
+
+    use chrono::Utc;
+    use rudis_core::ui_contract::{
+        ActiveCallState, AppStateSnapshot, CallParticipantView, CoreCommand, SurvivalVideoStatus,
+    };
+    use rudis_draw::{DrawList, Rect};
+    use rudis_proto::{
+        CallKind, CallParticipantState, CallStatus, EffectiveNetworkMode, NetworkModePreference,
+        UserDto, UserKind,
+    };
+    use rudis_text::{IconRasterizer, TextSystem};
+    use uuid::Uuid;
+
+    use super::format_survival_status_label;
+    use crate::avatar_cache::AvatarTextureCache;
+    use crate::call_panel::{CallPanelState, CallRenderCtx, VideoTexturePool};
+    use crate::{ElementState, Modifiers, MouseButtonKind, UiAction, UiInputEvent, Viewport};
+
+    fn make_call_snapshot(
+        effective_mode: EffectiveNetworkMode,
+        status: SurvivalVideoStatus,
+        remote_screen_sharing: bool,
+    ) -> AppStateSnapshot {
+        let me_id = Uuid::from_u128(0x01);
+        let peer_id = Uuid::from_u128(0x02);
+        AppStateSnapshot {
+            me: Some(UserDto {
+                id: me_id,
+                username: Some("me".to_string()),
+                display_name: "Сергей".to_string(),
+                kind: UserKind::Registered,
+                is_admin: false,
+                disabled_at: None,
+                created_at: Utc::now(),
+                last_seen_at: None,
+                avatar_hash: None,
+            }),
+            network_mode_pref: if effective_mode == EffectiveNetworkMode::Survival {
+                NetworkModePreference::LowBandwidth
+            } else {
+                NetworkModePreference::Auto
+            },
+            effective_network_mode: effective_mode,
+            survival_video_status: status,
+            active_call: Some(ActiveCallState {
+                call_id: Uuid::from_u128(0xC0),
+                chat_id: Uuid::from_u128(0x10),
+                kind: CallKind::Group,
+                status: CallStatus::Active,
+                connected: true,
+                reconnecting: false,
+                muted: false,
+                deafened: false,
+                camera_on: false,
+                started_at: Utc::now(),
+                local_screen_share: None,
+                participants: vec![
+                    CallParticipantView {
+                        user_id: me_id,
+                        display_name: "Сергей".to_string(),
+                        state: CallParticipantState::Joined,
+                        muted: false,
+                        deafened: false,
+                        camera_on: false,
+                        screen_sharing: false,
+                        screen_audio_active: false,
+                        screen_width: 0,
+                        screen_height: 0,
+                        screen_fps: 0,
+                        speaking: false,
+                        local_volume: 1.0,
+                        screen_local_volume: 1.0,
+                        mic_gain: Some(1.0),
+                        rtt_ms: Some(32),
+                        vad_threshold_db: None,
+                    },
+                    CallParticipantView {
+                        user_id: peer_id,
+                        display_name: "Алексей".to_string(),
+                        state: CallParticipantState::Joined,
+                        muted: false,
+                        deafened: false,
+                        camera_on: true,
+                        screen_sharing: remote_screen_sharing,
+                        screen_audio_active: remote_screen_sharing,
+                        screen_width: if remote_screen_sharing { 1280 } else { 0 },
+                        screen_height: if remote_screen_sharing { 720 } else { 0 },
+                        screen_fps: if remote_screen_sharing { 15 } else { 0 },
+                        speaking: true,
+                        local_volume: 1.0,
+                        screen_local_volume: 1.0,
+                        mic_gain: Some(1.0),
+                        rtt_ms: Some(45),
+                        vad_threshold_db: None,
+                    },
+                ],
+            }),
+            ..AppStateSnapshot::default()
+        }
+    }
+
+    fn click_rect(
+        panel: &mut CallPanelState,
+        snap: &AppStateSnapshot,
+        top_rect: Rect,
+        vp: Viewport,
+        target: Rect,
+    ) -> Vec<UiAction> {
+        let cx = target.x + target.w * 0.5;
+        let cy = target.y + target.h * 0.5;
+        let (_, mut actions, _) = panel.handle_panel_event(
+            &UiInputEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                state: ElementState::Pressed,
+                x_dp: cx,
+                y_dp: cy,
+                modifiers: Modifiers::default(),
+            },
+            snap,
+            top_rect,
+            vp,
+        );
+        let (_, actions2, _) = panel.handle_panel_event(
+            &UiInputEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                state: ElementState::Released,
+                x_dp: cx,
+                y_dp: cy,
+                modifiers: Modifiers::default(),
+            },
+            snap,
+            top_rect,
+            vp,
+        );
+        actions.extend(actions2);
+        actions
+    }
+
+    #[test]
+    fn call_panel_normal_renders_zero_survival_badges() {
+        let mut panel = CallPanelState::new();
+        let snap = make_call_snapshot(
+            EffectiveNetworkMode::Normal,
+            SurvivalVideoStatus::TileScreen,
+            true,
+        );
+        let vp = Viewport::new(2560, 1440, 1.333);
+        let top_rect = Rect::new(260.0, 0.0, 1300.0, 380.0);
+        let mut list = DrawList::new();
+        list.begin(vp.width_px, vp.height_px, vp.scale, None);
+        let mut ts = TextSystem::without_fallback();
+        ts.begin_frame(&mut list);
+        let mut icons = IconRasterizer::new(vp.scale);
+        let mut avatars = AvatarTextureCache::new();
+        let mut video_pool = VideoTexturePool::new();
+        let video_frames = HashMap::new();
+        let mut ctx = CallRenderCtx {
+            list: &mut list,
+            ts: &mut ts,
+            icons: &mut icons,
+            video_frames: &video_frames,
+            video_textures: &mut video_pool,
+            avatars: &mut avatars,
+        };
+
+        panel.render_top_zone(&mut ctx, &snap, top_rect, vp);
+        let layout = panel.call_layout();
+        assert!(
+            layout.survival_badge_rect.is_none(),
+            "Normal mode must render zero survival badges"
+        );
+        assert!(
+            layout.screen_audio_override_btn_rect.is_none(),
+            "Normal mode must not render Survival screen audio override button"
+        );
+    }
+
+    #[test]
+    fn call_panel_survival_renders_badge_status_and_screen_audio_toggle() {
+        assert_eq!(
+            format_survival_status_label(SurvivalVideoStatus::TileScreen),
+            Some("Тайловая демка")
+        );
+        assert_eq!(
+            format_survival_status_label(SurvivalVideoStatus::SingleWebcam(Uuid::from_u128(2))),
+            Some("1 вебка")
+        );
+        assert_eq!(
+            format_survival_status_label(SurvivalVideoStatus::SuspendedForVoice),
+            Some("Видео на паузе ради голоса")
+        );
+        assert_eq!(
+            format_survival_status_label(SurvivalVideoStatus::Inactive),
+            None
+        );
+
+        let vp = Viewport::new(2560, 1440, 1.333);
+        let top_rect = Rect::new(260.0, 0.0, 1300.0, 380.0);
+        let mut panel = CallPanelState::new();
+        let mut snap = make_call_snapshot(
+            EffectiveNetworkMode::Survival,
+            SurvivalVideoStatus::TileScreen,
+            true,
+        );
+        let mut list = DrawList::new();
+        list.begin(vp.width_px, vp.height_px, vp.scale, None);
+        let mut ts = TextSystem::without_fallback();
+        ts.begin_frame(&mut list);
+        let mut icons = IconRasterizer::new(vp.scale);
+        let mut avatars = AvatarTextureCache::new();
+        let mut video_pool = VideoTexturePool::new();
+        let video_frames = HashMap::new();
+        {
+            let mut ctx = CallRenderCtx {
+                list: &mut list,
+                ts: &mut ts,
+                icons: &mut icons,
+                video_frames: &video_frames,
+                video_textures: &mut video_pool,
+                avatars: &mut avatars,
+            };
+            panel.render_top_zone(&mut ctx, &snap, top_rect, vp);
+        }
+
+        let badge_r = panel
+            .call_layout()
+            .survival_badge_rect
+            .expect("Survival badge must be present");
+        let audio_r = panel
+            .call_layout()
+            .screen_audio_override_btn_rect
+            .expect("Screen audio override button must be present during remote screen share");
+        let net_r = panel
+            .call_layout()
+            .network_mode_btn_rect
+            .expect("Quick network mode button must be present");
+        assert!(badge_r.right() <= audio_r.x);
+        assert!(audio_r.right() <= net_r.x);
+
+        // Toggle screen audio override ON -> OFF.
+        let actions = click_rect(&mut panel, &snap, top_rect, vp, audio_r);
+        assert!(
+            actions.contains(&UiAction::Core(CoreCommand::SetScreenShareAudioOverride(
+                true
+            )))
+        );
+        snap.screen_audio_override = true;
+        let actions = click_rect(&mut panel, &snap, top_rect, vp, audio_r);
+        assert!(
+            actions.contains(&UiAction::Core(CoreCommand::SetScreenShareAudioOverride(
+                false
+            )))
+        );
+
+        // Open quick network mode popover and choose Normal.
+        let _ = click_rect(&mut panel, &snap, top_rect, vp, net_r);
+        {
+            let mut ctx = CallRenderCtx {
+                list: &mut list,
+                ts: &mut ts,
+                icons: &mut icons,
+                video_frames: &video_frames,
+                video_textures: &mut video_pool,
+                avatars: &mut avatars,
+            };
+            panel.render_top_zone(&mut ctx, &snap, top_rect, vp);
+        }
+        let normal_item = panel
+            .call_layout()
+            .network_menu_normal_rect
+            .expect("network menu should open");
+        let actions = click_rect(&mut panel, &snap, top_rect, vp, normal_item);
+        assert!(
+            actions.contains(&UiAction::Core(CoreCommand::SetNetworkModePreference(
+                NetworkModePreference::Normal
+            )))
+        );
+
+        // Edge case: Survival without active remote screen share must NOT show screen audio button.
+        let snap_no_screen = make_call_snapshot(
+            EffectiveNetworkMode::Survival,
+            SurvivalVideoStatus::SuspendedForVoice,
+            false,
+        );
+        {
+            let mut ctx = CallRenderCtx {
+                list: &mut list,
+                ts: &mut ts,
+                icons: &mut icons,
+                video_frames: &video_frames,
+                video_textures: &mut video_pool,
+                avatars: &mut avatars,
+            };
+            panel.render_top_zone(&mut ctx, &snap_no_screen, top_rect, vp);
+        }
+        assert!(panel.call_layout().survival_badge_rect.is_some());
+        assert!(
+            panel.call_layout().screen_audio_override_btn_rect.is_none(),
+            "Screen audio override button must be hidden when no remote screen share is active"
+        );
+    }
 }

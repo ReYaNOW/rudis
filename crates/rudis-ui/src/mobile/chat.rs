@@ -14,9 +14,10 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-use rudis_core::ui_contract::{AppStateSnapshot, AttachmentLoadState, CoreCommand};
+use rudis_core::ui_contract::{AppStateSnapshot, AttachmentLoadState, CoreCommand, OutboxItemView};
 use rudis_draw::{DrawList, Rect, palette};
-use rudis_proto::{ChatKind, MessageDto};
+use rudis_proto::validation::MAX_ATTACHMENTS_PER_MSG;
+use rudis_proto::{AttachmentDto, ChatKind, MessageDto};
 use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 use uuid::Uuid;
 
@@ -65,6 +66,7 @@ const NODE_COMPOSER_INPUT: GestureNodeId = GestureNodeId(10_006);
 const NODE_PICKER_TOGGLE: GestureNodeId = GestureNodeId(10_007);
 const NODE_SEND: GestureNodeId = GestureNodeId(10_008);
 const CHAT_FEED_SCROLL_DRAG: GestureNodeId = GestureNodeId(10_099);
+const NODE_PENDING_UPLOAD_BASE: u64 = 10_200;
 const CHAT_SHEET_DRAG: u8 = 2;
 
 pub(super) const NODE_SHEET_SCRIM: GestureNodeId = GestureNodeId(11_000);
@@ -72,6 +74,9 @@ pub(super) const NODE_SHEET_TAB_MEMBERS: GestureNodeId = GestureNodeId(11_001);
 pub(super) const NODE_SHEET_TAB_SEARCH: GestureNodeId = GestureNodeId(11_002);
 pub(super) const NODE_SHEET_SEARCH_FIELD: GestureNodeId = GestureNodeId(11_003);
 pub(super) const NODE_SHEET_LEAVE_CHAT: GestureNodeId = GestureNodeId(11_004);
+pub(super) const NODE_SHEET_BODY: GestureNodeId = GestureNodeId(11_005);
+pub(super) const NODE_SHEET_ATTACH_PHOTO: GestureNodeId = GestureNodeId(11_006);
+pub(super) const NODE_SHEET_ATTACH_FILE: GestureNodeId = GestureNodeId(11_007);
 pub(super) const NODE_SHEET_DYNAMIC_BASE: u64 = 11_100;
 const NODE_FEED_DYNAMIC_BASE: u64 = 12_000;
 
@@ -109,16 +114,20 @@ enum ChatHitAction {
     FocusComposer,
     TogglePicker,
     SendMessage,
+    RemovePendingUpload(Uuid),
 }
 
 #[derive(Clone, Debug)]
 pub(super) enum SheetHitAction {
     ScrimTap,
+    ConsumeSheetTap,
     SetTab(ChatSheetTab),
     FocusSearch,
     AddMember(Uuid),
     LeaveChat,
     JumpToResult { seq: i64 },
+    PickPhotoAttachment,
+    PickFileAttachment,
 }
 
 /// Recorded layout geometry from the last render of [`MobileChatScreen`].
@@ -136,6 +145,8 @@ pub struct MobileChatLayout {
     pub reply_bar_rect: Option<Rect>,
     pub reply_bar_text: Option<String>,
     pub reply_bar_close_rect: Option<Rect>,
+    pub pending_uploads_rect: Option<Rect>,
+    pub pending_upload_remove_rects: Vec<(Uuid, Rect)>,
     pub composer_rect: Rect,
     pub attach_rect: Rect,
     pub input_rect: Rect,
@@ -146,6 +157,9 @@ pub struct MobileChatLayout {
     pub sheet_tab_search_rect: Option<Rect>,
     pub sheet_search_rect: Option<Rect>,
     pub sheet_search_result_rects: Vec<(i64, Rect)>,
+    pub sheet_leave_rect: Option<Rect>,
+    pub attach_sheet_photo_rect: Option<Rect>,
+    pub attach_sheet_file_rect: Option<Rect>,
 }
 
 /// Outcome of handling a tap on [`MobileChatScreen`].
@@ -211,6 +225,10 @@ pub struct MobileChatScreen {
     sheet_hits: Vec<(GestureNodeId, Rect, SheetHitAction)>,
     has_newer_or_around: bool,
     attachment_local_paths: HashMap<Uuid, String>,
+    pending_open_attachment_id: Option<Uuid>,
+    pending_open_attachment_mime: String,
+    pending_upload_ids: Vec<Uuid>,
+    dismissed_pending_uploads: HashSet<Uuid>,
     pinned_image_ids: HashSet<Uuid>,
     pinned_avatar_ids: HashSet<Uuid>,
     measured_composer_height_px: Option<f32>,
@@ -242,6 +260,10 @@ impl MobileChatScreen {
             sheet_hits: Vec::new(),
             has_newer_or_around: false,
             attachment_local_paths: HashMap::new(),
+            pending_open_attachment_id: None,
+            pending_open_attachment_mime: String::new(),
+            pending_upload_ids: Vec::new(),
+            dismissed_pending_uploads: HashSet::new(),
             pinned_image_ids: HashSet::new(),
             pinned_avatar_ids: HashSet::new(),
             measured_composer_height_px: None,
@@ -265,6 +287,10 @@ impl MobileChatScreen {
         self.sheet_hits.clear();
         self.has_newer_or_around = false;
         self.attachment_local_paths.clear();
+        self.pending_open_attachment_id = None;
+        self.pending_open_attachment_mime.clear();
+        self.pending_upload_ids.clear();
+        self.dismissed_pending_uploads.clear();
         self.pinned_image_ids.clear();
         self.pinned_avatar_ids.clear();
         self.measured_composer_height_px = None;
@@ -527,7 +553,7 @@ impl MobileChatScreen {
                 self.reply_to_id = None;
             }
             ChatHitAction::OpenAttach => {
-                out.shell_effects.push(ShellEffect::OpenPhotoPicker);
+                out.open_sheet = Some(BottomSheetKind::ChatAttachPicker);
             }
             ChatHitAction::FocusComposer => {
                 out.focus_field = Some(Some(ImeFieldId::ChatComposer));
@@ -535,18 +561,28 @@ impl MobileChatScreen {
             ChatHitAction::TogglePicker => {
                 out.toggle_picker = true;
             }
+            ChatHitAction::RemovePendingUpload(att_id) => {
+                self.dismissed_pending_uploads.insert(att_id);
+                self.pending_upload_ids.retain(|id| *id != att_id);
+                out.commands.push(CoreCommand::RemovePendingUpload {
+                    attachment_id: att_id,
+                });
+            }
             ChatHitAction::SendMessage => {
                 let raw = ime_texts
                     .get(&ImeFieldId::ChatComposer)
                     .map(String::as_str)
                     .unwrap_or("");
                 let trimmed = raw.trim();
-                if !trimmed.is_empty() {
+                let att_ids = std::mem::take(&mut self.pending_upload_ids);
+                if !trimmed.is_empty() || !att_ids.is_empty() {
+                    self.dismissed_pending_uploads
+                        .extend(att_ids.iter().copied());
                     out.commands.push(CoreCommand::SendMessage {
                         chat_id,
                         body: trimmed.to_owned(),
                         reply_to_id: self.reply_to_id.take(),
-                        attachment_ids: Vec::new(),
+                        attachment_ids: att_ids,
                     });
                     self.measured_composer_height_px = None;
                     out.clear_composer = true;
@@ -576,11 +612,35 @@ impl MobileChatScreen {
                     height: att.height,
                 });
             }
-            FeedHitAction::DownloadFile(attachment_id) => {
-                out.commands.push(CoreCommand::DownloadAttachment {
+            FeedHitAction::LoadImagePreview(attachment_id) => {
+                out.commands.push(CoreCommand::RequestImagePreview {
                     attachment_id,
-                    save_path: None,
+                    user_initiated: true,
                 });
+            }
+            FeedHitAction::CancelImagePreview(attachment_id) => {
+                out.commands
+                    .push(CoreCommand::CancelImagePreview { attachment_id });
+            }
+            FeedHitAction::DownloadFile {
+                attachment_id,
+                mime_type,
+            } => {
+                if let Some(local_path) = self.attachment_local_paths.get(&attachment_id).cloned() {
+                    self.pending_open_attachment_id = None;
+                    self.pending_open_attachment_mime.clear();
+                    out.shell_effects.push(ShellEffect::OpenFile {
+                        local_path,
+                        mime: mime_type,
+                    });
+                } else {
+                    self.pending_open_attachment_id = Some(attachment_id);
+                    self.pending_open_attachment_mime = mime_type;
+                    out.commands.push(CoreCommand::DownloadAttachment {
+                        attachment_id,
+                        save_path: None,
+                    });
+                }
             }
             FeedHitAction::ToggleFavoriteGif {
                 gif_key,
@@ -608,6 +668,10 @@ impl MobileChatScreen {
             }
             FeedHitAction::ReplyToMessage(message_id) => {
                 self.reply_to_id = Some(message_id);
+            }
+            FeedHitAction::RetryOutbox(client_msg_id) => {
+                out.commands
+                    .push(CoreCommand::RetryOutbox { client_msg_id });
             }
         }
         out
@@ -681,6 +745,30 @@ impl MobileChatScreen {
         out
     }
 
+    /// Emits [`ShellEffect::OpenFile`] once if a queued file download just
+    /// transitioned to [`AttachmentLoadState::Ready`].
+    pub fn sync_pending_open(&mut self, snapshot: &AppStateSnapshot) -> Option<ShellEffect> {
+        let att_id = self.pending_open_attachment_id?;
+        match snapshot.attachment_states.get(&att_id) {
+            Some(AttachmentLoadState::Ready {
+                local_path: Some(path),
+            }) => {
+                self.pending_open_attachment_id = None;
+                let mime = std::mem::take(&mut self.pending_open_attachment_mime);
+                Some(ShellEffect::OpenFile {
+                    local_path: path.clone(),
+                    mime,
+                })
+            }
+            Some(AttachmentLoadState::Failed(_)) => {
+                self.pending_open_attachment_id = None;
+                self.pending_open_attachment_mime.clear();
+                None
+            }
+            _ => None,
+        }
+    }
+
     /// Renders the `Chat` screen and returns any lazy media preview commands.
     pub(crate) fn render(&mut self, mut args: ChatRenderArgs<'_>) -> Vec<CoreCommand> {
         self.hits.clear();
@@ -739,7 +827,39 @@ impl MobileChatScreen {
             .round();
         let composer_rect = snap_rect(Rect::new(0.0, composer_y, vw, composer_h), s);
 
+        self.dismissed_pending_uploads
+            .retain(|id| args.snapshot.pending_uploads.iter().any(|u| u.id == *id));
+        let active_pending: Vec<AttachmentDto> = args
+            .snapshot
+            .pending_uploads
+            .iter()
+            .filter(|a| {
+                a.chat_id == args.chat_id && !self.dismissed_pending_uploads.contains(&a.id)
+            })
+            .take(MAX_ATTACHMENTS_PER_MSG)
+            .cloned()
+            .collect();
+        self.pending_upload_ids = active_pending.iter().map(|a| a.id).collect();
+
         let mut feed_bottom = composer_rect.y;
+        let pending_uploads_rect = (!active_pending.is_empty()).then(|| {
+            let tray_h = 40.0;
+            let pr = snap_rect(
+                Rect::new(0.0, (feed_bottom - tray_h).round(), vw, tray_h),
+                s,
+            );
+            feed_bottom = pr.y;
+            pr
+        });
+        if let Some(reply_id) = self.reply_to_id
+            && args
+                .snapshot
+                .messages
+                .iter()
+                .any(|m| m.id == reply_id && m.deleted_at.is_some())
+        {
+            self.reply_to_id = None;
+        }
         let reply_bar_rect = self.reply_to_id.map(|_| {
             let reply_h = 44.0;
             let rr = snap_rect(
@@ -808,29 +928,48 @@ impl MobileChatScreen {
         if let (Some(reply_id), Some(rr)) = (self.reply_to_id, reply_bar_rect) {
             self.render_reply_bar(&mut args, reply_id, rr, s);
         }
+        if let Some(pr) = pending_uploads_rect {
+            self.render_pending_uploads_tray(&mut args, &active_pending, pr, s);
+        }
         self.render_composer(&mut args, composer_rect, input_h, s);
 
         if let Some(overlay) = args.stack.top_interactive_overlay()
             && let OverlayKind::BottomSheet {
-                kind: BottomSheetKind::ChatMembersAndSearch,
+                kind,
                 drag_offset_px,
                 ..
             } = overlay.kind
         {
-            self.draw_members_search_sheet(SheetDrawArgs {
-                list: args.list,
-                text: args.text,
-                avatars: args.avatars,
-                snapshot: args.snapshot,
-                chat_id: args.chat_id,
-                ime_texts: args.ime_texts,
-                focused: args.focused_field,
-                native_ime_overlay: args.native_ime_overlay,
-                insets: args.insets,
-                vp: (vw, vh),
-                drag_dp: (drag_offset_px / s).round(),
-                s,
-            });
+            let drag_dp = (drag_offset_px / s).round();
+            match kind {
+                BottomSheetKind::ChatMembersAndSearch => {
+                    self.draw_members_search_sheet(SheetDrawArgs {
+                        list: args.list,
+                        text: args.text,
+                        avatars: args.avatars,
+                        snapshot: args.snapshot,
+                        chat_id: args.chat_id,
+                        ime_texts: args.ime_texts,
+                        focused: args.focused_field,
+                        native_ime_overlay: args.native_ime_overlay,
+                        insets: args.insets,
+                        vp: (vw, vh),
+                        drag_dp,
+                        s,
+                    });
+                }
+                BottomSheetKind::ChatAttachPicker => {
+                    self.draw_attach_picker_sheet(
+                        args.list,
+                        args.text,
+                        args.insets,
+                        (vw, vh),
+                        drag_dp,
+                        s,
+                    );
+                }
+                _ => {}
+            }
         }
 
         commands
@@ -1028,6 +1167,79 @@ impl MobileChatScreen {
         self.layout.reply_bar_close_rect = Some(close_r);
     }
 
+    fn render_pending_uploads_tray(
+        &mut self,
+        args: &mut ChatRenderArgs<'_>,
+        pending: &[AttachmentDto],
+        rect: Rect,
+        s: f32,
+    ) {
+        let list = &mut *args.list;
+        let ts = &mut *args.text;
+        list.rounded_rect(rect, [0.0; 4], palette::BG_PANEL);
+        list.rounded_rect(
+            Rect::new(rect.x, rect.y, rect.w, 1.0),
+            [0.0; 4],
+            palette::BORDER,
+        );
+        self.layout.pending_uploads_rect = Some(rect);
+        let mut cx = 10.0f32;
+        let chip_h = 28.0;
+        let chip_y = (rect.y + (rect.h - chip_h) * 0.5).round();
+        let max_x = (rect.right() - 10.0).max(cx);
+        for (idx, att) in pending.iter().enumerate() {
+            let label = truncate_single_line(&att.original_filename, 18);
+            let chip_w = ((label.chars().count() as f32 * 6.8) + 36.0)
+                .clamp(72.0, 168.0)
+                .round();
+            if cx + chip_w > max_x && idx > 0 {
+                let remaining = pending.len().saturating_sub(idx);
+                let more = format!("+{remaining}");
+                let more_w = 34.0;
+                if cx + more_w <= max_x {
+                    let mr = snap_rect(Rect::new(cx, chip_y, more_w, chip_h), s);
+                    list.rounded_rect(mr, [10.0; 4], palette::SURFACE);
+                    list.rounded_rect_border(mr, [10.0; 4], 1.0, palette::BORDER);
+                    draw_centered_text(list, ts, mr, &more, 11.5, palette::TEXT_SECONDARY, s);
+                }
+                break;
+            }
+            let chip_r = snap_rect(Rect::new(cx, chip_y, chip_w.min(max_x - cx), chip_h), s);
+            list.rounded_rect(chip_r, [10.0; 4], palette::SURFACE);
+            list.rounded_rect_border(chip_r, [10.0; 4], 1.0, palette::BORDER);
+
+            let close_r = snap_rect(
+                Rect::new((chip_r.right() - 24.0).round(), chip_r.y, 24.0, chip_r.h),
+                s,
+            );
+            let text_r = Rect::new(
+                chip_r.x + 8.0,
+                chip_r.y,
+                (close_r.x - chip_r.x - 10.0).max(20.0),
+                chip_r.h,
+            );
+            draw_left_text(list, ts, text_r, &label, 12.0, palette::TEXT, s);
+            draw_icon(
+                list,
+                ts,
+                args.icons,
+                Icon::Close,
+                close_r,
+                13.0,
+                palette::TEXT_SECONDARY,
+            );
+            self.hits.push((
+                GestureNodeId(NODE_PENDING_UPLOAD_BASE + idx as u64),
+                close_r,
+                ChatHitAction::RemovePendingUpload(att.id),
+            ));
+            self.layout
+                .pending_upload_remove_rects
+                .push((att.id, close_r));
+            cx = (chip_r.right() + 6.0).round();
+        }
+    }
+
     fn render_composer(&mut self, args: &mut ChatRenderArgs<'_>, rect: Rect, input_h: f32, s: f32) {
         let list = &mut *args.list;
         let ts = &mut *args.text;
@@ -1062,7 +1274,7 @@ impl MobileChatScreen {
             Rect::new(rect.w - 54.0, btn_y, 44.0, COMPOSER_MIN_HEIGHT_DP),
             s,
         );
-        let send_bg = if text.trim().is_empty() {
+        let send_bg = if text.trim().is_empty() && self.pending_upload_ids.is_empty() {
             palette::BTN_NEUTRAL
         } else {
             palette::ACCENT
@@ -1171,8 +1383,13 @@ impl MobileChatScreen {
             .iter()
             .filter(|m| m.chat_id == chat_id)
             .collect();
+        let outbox_items: Vec<&OutboxItemView> = snapshot
+            .outbox
+            .iter()
+            .filter(|o| o.chat_id == chat_id)
+            .collect();
         let old_len = self.window.len();
-        let new_len = msgs.len();
+        let new_len = msgs.len() + outbox_items.len();
 
         let save_anchor = |win: &Window<MobileMessageItem>,
                            pinned: bool,
@@ -1212,27 +1429,43 @@ impl MobileChatScreen {
         }
 
         let reply_lookup: HashMap<Uuid, &MessageDto> = msgs.iter().map(|m| (m.id, *m)).collect();
+        let entry_id = |idx: usize| -> Uuid {
+            if idx < msgs.len() {
+                msgs[idx].id
+            } else {
+                outbox_items[idx - msgs.len()].client_msg_id
+            }
+        };
+        let entry_matches = |item: &MobileMessageItem, idx: usize| -> bool {
+            if idx < msgs.len() {
+                let prev = idx.checked_sub(1).map(|p| msgs[p]);
+                item.matches_dto(msgs[idx], prev, snapshot, &reply_lookup)
+            } else {
+                item.matches_outbox(outbox_items[idx - msgs.len()], snapshot)
+            }
+        };
+        let build_entry = |idx: usize| -> MobileMessageItem {
+            if idx < msgs.len() {
+                let prev = idx.checked_sub(1).map(|p| msgs[p]);
+                MobileMessageItem::from_dto(msgs[idx], prev, snapshot, &reply_lookup, s)
+            } else {
+                MobileMessageItem::from_outbox(outbox_items[idx - msgs.len()], snapshot, s)
+            }
+        };
 
-        // Case 1: same prefix, zero or more messages appended at the end.
+        // Case 1: same prefix, zero or more entries appended at the end.
         if new_len >= old_len
-            && self.window.item(0).id == msgs[0].id
-            && self.window.item(old_len - 1).id == msgs[old_len - 1].id
+            && self.window.item(0).id == entry_id(0)
+            && self.window.item(old_len - 1).id == entry_id(old_len - 1)
         {
             for i in 0..old_len {
-                let prev = i.checked_sub(1).map(|p| msgs[p]);
-                if !self
-                    .window
-                    .item(i)
-                    .matches_dto(msgs[i], prev, snapshot, &reply_lookup)
-                {
-                    let item =
-                        MobileMessageItem::from_dto(msgs[i], prev, snapshot, &reply_lookup, s);
+                if !entry_matches(self.window.item(i), i) {
+                    let item = build_entry(i);
                     self.window.replace_item(ts, i, item);
                 }
             }
             for i in old_len..new_len {
-                let prev = i.checked_sub(1).map(|p| msgs[p]);
-                let item = MobileMessageItem::from_dto(msgs[i], prev, snapshot, &reply_lookup, s);
+                let item = build_entry(i);
                 self.window.push(ts, item);
             }
             return (false, None);
@@ -1241,30 +1474,17 @@ impl MobileChatScreen {
         // Case 2: older messages prepended to the front.
         if new_len > old_len {
             let prepended = new_len - old_len;
-            if self.window.item(0).id == msgs[prepended].id
-                && self.window.item(old_len - 1).id == msgs[new_len - 1].id
+            if self.window.item(0).id == entry_id(prepended)
+                && self.window.item(old_len - 1).id == entry_id(new_len - 1)
             {
                 let mut front = Vec::with_capacity(prepended);
                 for i in 0..prepended {
-                    let prev = i.checked_sub(1).map(|p| msgs[p]);
-                    front.push(MobileMessageItem::from_dto(
-                        msgs[i],
-                        prev,
-                        snapshot,
-                        &reply_lookup,
-                        s,
-                    ));
+                    front.push(build_entry(i));
                 }
                 self.window.insert_front(front);
                 for i in prepended..new_len {
-                    let prev = i.checked_sub(1).map(|p| msgs[p]);
-                    if !self
-                        .window
-                        .item(i)
-                        .matches_dto(msgs[i], prev, snapshot, &reply_lookup)
-                    {
-                        let item =
-                            MobileMessageItem::from_dto(msgs[i], prev, snapshot, &reply_lookup, s);
+                    if !entry_matches(self.window.item(i), i) {
+                        let item = build_entry(i);
                         self.window.replace_item(ts, i, item);
                     }
                 }
@@ -1275,32 +1495,19 @@ impl MobileChatScreen {
         // Case 3: shared prefix with replaced tail (e.g. optimistic message confirmed/removed).
         let common = old_len.min(new_len);
         let mut diff_idx = 0usize;
-        while diff_idx < common && self.window.item(diff_idx).id == msgs[diff_idx].id {
+        while diff_idx < common && self.window.item(diff_idx).id == entry_id(diff_idx) {
             diff_idx += 1;
         }
         if diff_idx > 0 {
             for i in 0..diff_idx {
-                let prev = i.checked_sub(1).map(|p| msgs[p]);
-                if !self
-                    .window
-                    .item(i)
-                    .matches_dto(msgs[i], prev, snapshot, &reply_lookup)
-                {
-                    let item =
-                        MobileMessageItem::from_dto(msgs[i], prev, snapshot, &reply_lookup, s);
+                if !entry_matches(self.window.item(i), i) {
+                    let item = build_entry(i);
                     self.window.replace_item(ts, i, item);
                 }
             }
             let mut tail = Vec::with_capacity(new_len - diff_idx);
             for i in diff_idx..new_len {
-                let prev = i.checked_sub(1).map(|p| msgs[p]);
-                tail.push(MobileMessageItem::from_dto(
-                    msgs[i],
-                    prev,
-                    snapshot,
-                    &reply_lookup,
-                    s,
-                ));
+                tail.push(build_entry(i));
             }
             self.window.replace_tail(ts, diff_idx, tail);
             return (false, None);
@@ -1443,6 +1650,7 @@ impl MobileChatScreen {
             && self.scroll_y_px <= load_older_threshold_px
             && snapshot.has_older_messages
             && let Some(oldest_seq) = self.window.items().first().map(|m| m.seq)
+            && oldest_seq > 0
             && self.older_load_requested_oldest_seq != Some(oldest_seq)
         {
             self.older_load_requested_oldest_seq = Some(oldest_seq);
@@ -1568,4 +1776,221 @@ fn draw_left_text(
     let x = round_px(rect.x, scale) / scale;
     let y = round_px(rect.y + (rect.h - th) * 0.5, scale) / scale;
     ts.draw_paragraph(list, &p, x, y);
+}
+
+#[cfg(test)]
+mod wave7_tests {
+    use super::*;
+
+    #[test]
+    fn test_file_tap_opens_immediately_when_ready() {
+        let mut screen = MobileChatScreen::new();
+        let chat_id = Uuid::new_v4();
+        let att_id = Uuid::new_v4();
+        screen
+            .attachment_local_paths
+            .insert(att_id, "/cache/report.pdf".to_owned());
+
+        let out = screen.apply_feed_tap(
+            FeedHitAction::DownloadFile {
+                attachment_id: att_id,
+                mime_type: "application/pdf".to_owned(),
+            },
+            chat_id,
+        );
+        assert!(out.commands.is_empty());
+        assert_eq!(
+            out.shell_effects,
+            vec![ShellEffect::OpenFile {
+                local_path: "/cache/report.pdf".to_owned(),
+                mime: "application/pdf".to_owned(),
+            }]
+        );
+        assert_eq!(screen.pending_open_attachment_id, None);
+    }
+
+    #[test]
+    fn test_file_tap_downloads_then_opens_once_on_ready_and_clears_on_reset() {
+        let mut screen = MobileChatScreen::new();
+        let chat_id = Uuid::new_v4();
+        let att_id = Uuid::new_v4();
+
+        let out = screen.apply_feed_tap(
+            FeedHitAction::DownloadFile {
+                attachment_id: att_id,
+                mime_type: "application/pdf".to_owned(),
+            },
+            chat_id,
+        );
+        assert!(out.shell_effects.is_empty());
+        assert!(out.commands.iter().any(|cmd| matches!(
+            cmd,
+            CoreCommand::DownloadAttachment {
+                attachment_id,
+                save_path: None
+            } if *attachment_id == att_id
+        )));
+        assert_eq!(screen.pending_open_attachment_id, Some(att_id));
+
+        let mut snap = AppStateSnapshot::default();
+        snap.attachment_states.insert(
+            att_id,
+            AttachmentLoadState::Ready {
+                local_path: Some("/cache/report.pdf".to_owned()),
+            },
+        );
+        assert_eq!(
+            screen.sync_pending_open(&snap),
+            Some(ShellEffect::OpenFile {
+                local_path: "/cache/report.pdf".to_owned(),
+                mime: "application/pdf".to_owned(),
+            })
+        );
+        // Must fire only once.
+        assert_eq!(screen.sync_pending_open(&snap), None);
+
+        // Reset clears pending open state.
+        let att2 = Uuid::new_v4();
+        let _ = screen.apply_feed_tap(
+            FeedHitAction::DownloadFile {
+                attachment_id: att2,
+                mime_type: "text/plain".to_owned(),
+            },
+            chat_id,
+        );
+        assert_eq!(screen.pending_open_attachment_id, Some(att2));
+        screen.reset();
+        assert_eq!(screen.pending_open_attachment_id, None);
+    }
+
+    #[test]
+    fn test_remove_pending_upload_emits_core_command() {
+        let mut screen = MobileChatScreen::new();
+        let chat_id = Uuid::new_v4();
+        let att_id = Uuid::new_v4();
+        screen.pending_upload_ids.push(att_id);
+        let node = GestureNodeId(9002);
+        screen.hits.push((
+            node,
+            Rect::new(0.0, 0.0, 24.0, 24.0),
+            ChatHitAction::RemovePendingUpload(att_id),
+        ));
+
+        let out = screen.handle_tap(node, chat_id, &HashMap::new(), false);
+        assert!(screen.dismissed_pending_uploads.contains(&att_id));
+        assert!(!screen.pending_upload_ids.contains(&att_id));
+        assert!(out.commands.iter().any(|cmd| matches!(
+            cmd,
+            CoreCommand::RemovePendingUpload { attachment_id } if *attachment_id == att_id
+        )));
+    }
+}
+
+#[cfg(test)]
+mod wave8_tests {
+    use chrono::Utc;
+
+    use super::*;
+
+    fn make_test_msg(chat_id: Uuid, seq: i64, sender_id: Uuid, deleted: bool) -> MessageDto {
+        let now = Utc::now();
+        MessageDto {
+            id: Uuid::new_v4(),
+            chat_id,
+            seq,
+            sender_id,
+            client_msg_id: Uuid::new_v4(),
+            reply_to_id: None,
+            body: format!("message {seq}"),
+            attachments: Vec::new(),
+            reactions: Vec::new(),
+            created_at: now,
+            edited_at: None,
+            deleted_at: deleted.then_some(now),
+        }
+    }
+
+    #[test]
+    fn test_deleted_message_has_no_reply_hit_and_clears_active_reply_preserving_draft() {
+        let mut screen = MobileChatScreen::new();
+        let chat_id = Uuid::new_v4();
+        let sender_id = Uuid::new_v4();
+        let active_msg = make_test_msg(chat_id, 1, sender_id, false);
+        let deleted_msg = make_test_msg(chat_id, 2, sender_id, true);
+        let active_id = active_msg.id;
+        let deleted_id = deleted_msg.id;
+
+        let mut snap = AppStateSnapshot {
+            selected_chat_id: Some(chat_id),
+            messages: vec![active_msg, deleted_msg],
+            ..AppStateSnapshot::default()
+        };
+        let stack = ScreenStack::new(ScreenId::Chat(chat_id));
+        let mut ime_texts = HashMap::new();
+        ime_texts.insert(ImeFieldId::ChatComposer, "my draft".to_owned());
+        screen.set_reply_to(Some(active_id));
+
+        let mut list = DrawList::new();
+        let mut text = TextSystem::without_fallback();
+        let mut icons = IconRasterizer::new(2.0);
+        let mut avatars = AvatarTextureCache::new();
+        let mut images = ImageTextureCache::new();
+        list.begin(1000, 2000, 2.0, None);
+        let _ = screen.render(ChatRenderArgs {
+            list: &mut list,
+            text: &mut text,
+            icons: &mut icons,
+            avatars: &mut avatars,
+            images: &mut images,
+            snapshot: &snap,
+            stack: &stack,
+            chat_id,
+            ime_texts: &ime_texts,
+            focused_field: Some(ImeFieldId::ChatComposer),
+            native_ime_overlay: false,
+            bottom_reserved_px: 0,
+            insets: MobileInsets::default(),
+            viewport_px: (1000, 2000),
+            scale: 2.0,
+        });
+
+        assert!(screen.feed_hits.iter().any(|(_, _, a)| matches!(
+            a,
+            FeedHitAction::ReplyToMessage(id) if *id == active_id
+        )));
+        assert!(!screen.feed_hits.iter().any(|(_, _, a)| matches!(
+            a,
+            FeedHitAction::ReplyToMessage(id) if *id == deleted_id
+        )));
+        assert_eq!(screen.reply_to_id(), Some(active_id));
+        assert!(screen.layout().reply_bar_rect.is_some());
+
+        // Deleting the reply target clears reply_to_id and hides reply bar while keeping draft.
+        snap.messages[0].deleted_at = Some(Utc::now());
+        list.begin(1000, 2000, 2.0, None);
+        let _ = screen.render(ChatRenderArgs {
+            list: &mut list,
+            text: &mut text,
+            icons: &mut icons,
+            avatars: &mut avatars,
+            images: &mut images,
+            snapshot: &snap,
+            stack: &stack,
+            chat_id,
+            ime_texts: &ime_texts,
+            focused_field: Some(ImeFieldId::ChatComposer),
+            native_ime_overlay: false,
+            bottom_reserved_px: 0,
+            insets: MobileInsets::default(),
+            viewport_px: (1000, 2000),
+            scale: 2.0,
+        });
+
+        assert_eq!(screen.reply_to_id(), None);
+        assert!(screen.layout().reply_bar_rect.is_none());
+        assert_eq!(
+            ime_texts.get(&ImeFieldId::ChatComposer).map(String::as_str),
+            Some("my draft")
+        );
+    }
 }

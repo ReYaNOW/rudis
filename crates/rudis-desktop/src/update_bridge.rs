@@ -283,19 +283,6 @@ pub fn should_ignore_tray_quit(update_state: &UpdateUiState) -> bool {
     is_update_locked(update_state)
 }
 
-/// Decides what happens when the user clicks the window close button (`WindowEvent::CloseRequested`).
-///
-/// Always exits cleanly except during `Verifying` / `Installing`, when closing is ignored to
-/// avoid interrupting an in-flight update swap.
-#[must_use]
-pub fn decide_window_close_action(update_state: &UpdateUiState) -> CloseAction {
-    if is_update_locked(update_state) {
-        CloseAction::Ignore
-    } else {
-        CloseAction::Exit
-    }
-}
-
 /// Decides whether closing the window is ignored, hides to tray, or exits cleanly.
 ///
 /// - During `Verifying` / `Installing`, closing is ignored to avoid interrupting staging/swap.

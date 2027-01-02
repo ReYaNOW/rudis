@@ -218,6 +218,88 @@ impl AttachmentCache {
         format!("{}/{attachment_id}.bin", self.scope_dir)
     }
 
+    /// Returns the relative file path for the 480 px inline preview of `attachment_id`.
+    #[must_use]
+    pub fn preview_rel_path_for(&self, attachment_id: Uuid) -> String {
+        format!("{}/previews/{attachment_id}_p480.bin", self.scope_dir)
+    }
+
+    /// Reads a cached 480 px preview from the scoped cache and updates its LRU recency.
+    ///
+    /// Zero-byte files are treated as corrupt, removed from disk, and reported as a cache miss.
+    pub fn get_preview(&self, attachment_id: Uuid) -> Result<Option<Vec<u8>>, StorageError> {
+        if self.cleared.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let rel_path = self.preview_rel_path_for(attachment_id);
+        let Some(data) = self.storage.read_file(&rel_path)? else {
+            return Ok(None);
+        };
+        if data.is_empty() {
+            let _ = self.remove_preview(attachment_id);
+            return Ok(None);
+        }
+        self.touch(&rel_path);
+        Ok(Some(data))
+    }
+
+    /// Writes a 480 px preview to the scoped cache and evicts oldest entries above `budget_bytes`.
+    ///
+    /// Empty slices are ignored so 0-byte files cannot poison the cache.
+    pub fn put_preview(&self, attachment_id: Uuid, bytes: &[u8]) -> Result<String, StorageError> {
+        let rel_path = self.preview_rel_path_for(attachment_id);
+        if bytes.is_empty() {
+            return Ok(rel_path);
+        }
+        let _io_guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cleared.load(Ordering::Acquire) {
+            return Err(StorageError::Io("attachment cache cleared".to_string()));
+        }
+        self.storage.write_file(&rel_path, bytes)?;
+        self.touch(&rel_path);
+        self.evict_over_budget(Some(&rel_path))?;
+        Ok(rel_path)
+    }
+
+    /// Writes a 480 px preview and runs LRU eviction on a blocking thread off the UI/async worker.
+    pub async fn put_preview_background(
+        &self,
+        attachment_id: Uuid,
+        bytes: Vec<u8>,
+    ) -> Result<String, StorageError> {
+        let cache = self.clone();
+        tokio::task::spawn_blocking(move || cache.put_preview(attachment_id, &bytes))
+            .await
+            .map_err(|err| {
+                StorageError::Io(format!("attachment preview cache task failed: {err}"))
+            })?
+    }
+
+    /// Removes a single 480 px preview entry from the scoped cache.
+    pub fn remove_preview(&self, attachment_id: Uuid) -> Result<(), StorageError> {
+        let _io_guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cleared.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let rel_path = self.preview_rel_path_for(attachment_id);
+        if let Ok(mut map) = self.last_access.lock() {
+            map.remove(&rel_path);
+        }
+        self.storage.delete_file(&rel_path)
+    }
+
+    /// Removes a single 480 px preview entry from the scoped cache on a blocking thread.
+    pub async fn remove_preview_background(&self, attachment_id: Uuid) -> Result<(), StorageError> {
+        let cache = self.clone();
+        tokio::task::spawn_blocking(move || cache.remove_preview(attachment_id))
+            .await
+            .map_err(|err| {
+                StorageError::Io(format!(
+                    "attachment preview cache remove task failed: {err}"
+                ))
+            })?
+    }
+
     /// Marks this cache instance as cancelled/cleared so in-flight background writes
     /// cannot repopulate the cache after logout or session switch.
     pub(crate) fn cancel(&self) {
@@ -416,6 +498,57 @@ impl AttachmentCache {
         .map_err(|err| StorageError::Io(format!("attachment cache commit task failed: {err}")))?
     }
 
+    /// Finalizes a file already committed directly into the scoped cache path (for example by
+    /// resumable download): removes it and fails if the cache has been cleared, drops empty files,
+    /// updates LRU access tracking, enforces the cache byte budget, and returns the updated cache
+    /// byte total.
+    pub fn finalize_committed_file(&self, attachment_id: Uuid) -> Result<u64, StorageError> {
+        let rel_path = self.rel_path_for(attachment_id);
+        let _io_guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cleared.load(Ordering::Acquire) {
+            if let Ok(mut map) = self.last_access.lock() {
+                map.remove(&rel_path);
+            }
+            let _ = self.storage.delete_file(&rel_path);
+            return Err(StorageError::Io("attachment cache cleared".to_string()));
+        }
+        let is_empty = if let Some(abs_path) = self.storage.resolve_path(&rel_path) {
+            std::fs::metadata(&abs_path)
+                .ok()
+                .is_some_and(|meta| meta.len() == 0)
+        } else {
+            self.storage
+                .read_file(&rel_path)
+                .ok()
+                .flatten()
+                .is_some_and(|bytes| bytes.is_empty())
+        };
+        if is_empty {
+            if let Ok(mut map) = self.last_access.lock() {
+                map.remove(&rel_path);
+            }
+            let _ = self.storage.delete_file(&rel_path);
+            return Ok(self.total_bytes().unwrap_or(0));
+        }
+        self.touch(&rel_path);
+        self.evict_over_budget(Some(&rel_path))?;
+        Ok(self.total_bytes().unwrap_or(0))
+    }
+
+    /// Finalizes a file already committed directly into the scoped cache path on a blocking thread
+    /// off the async worker.
+    pub async fn finalize_committed_file_background(
+        &self,
+        attachment_id: Uuid,
+    ) -> Result<u64, StorageError> {
+        let cache = self.clone();
+        tokio::task::spawn_blocking(move || cache.finalize_committed_file(attachment_id))
+            .await
+            .map_err(|err| {
+                StorageError::Io(format!("attachment cache finalize task failed: {err}"))
+            })?
+    }
+
     /// Clears the scoped disk cache on a blocking thread off the async worker.
     pub async fn clear_background(&self) -> Result<(), StorageError> {
         let cache = self.clone();
@@ -588,6 +721,76 @@ impl AttachmentCache {
             .map_err(|err| StorageError::Io(format!("avatar cache task failed: {err}")))?
     }
 
+    /// Returns the relative file path for a user's persisted avatar ETag metadata.
+    #[must_use]
+    pub fn avatar_etag_rel_path_for(&self, user_id: Uuid) -> String {
+        format!("{}/avatars/{user_id}.etag", self.scope_dir)
+    }
+
+    /// Reads the persisted `(etag, avatar_hash)` pair for `user_id`, if present.
+    pub fn get_avatar_etag(&self, user_id: Uuid) -> Result<Option<(String, String)>, StorageError> {
+        if self.cleared.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let rel_path = self.avatar_etag_rel_path_for(user_id);
+        let Some(bytes) = self.storage.read_file(&rel_path)? else {
+            return Ok(None);
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return Ok(None);
+        };
+        let mut lines = text.lines();
+        let Some(etag) = lines.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let Some(hash) = lines
+            .next()
+            .map(str::trim)
+            .filter(|s| is_valid_avatar_hash(s))
+        else {
+            return Ok(None);
+        };
+        Ok(Some((etag.to_string(), hash.to_string())))
+    }
+
+    /// Persists the `(etag, avatar_hash)` pair for `user_id` via [`StateStorage`].
+    pub fn put_avatar_etag(
+        &self,
+        user_id: Uuid,
+        etag: &str,
+        avatar_hash: &str,
+    ) -> Result<(), StorageError> {
+        if etag.trim().is_empty() || !is_valid_avatar_hash(avatar_hash) {
+            return Ok(());
+        }
+        let _io_guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cleared.load(Ordering::Acquire) {
+            return Err(StorageError::Io("attachment cache cleared".to_string()));
+        }
+        let rel_path = self.avatar_etag_rel_path_for(user_id);
+        let content = format!("{}\n{}", etag.trim(), avatar_hash.to_ascii_lowercase());
+        self.storage.write_file(&rel_path, content.as_bytes())
+    }
+
+    /// Persists avatar ETag metadata on a blocking thread off the async worker.
+    pub async fn put_avatar_etag_background(
+        &self,
+        user_id: Uuid,
+        etag: String,
+        avatar_hash: String,
+    ) -> Result<(), StorageError> {
+        let cache = self.clone();
+        tokio::task::spawn_blocking(move || cache.put_avatar_etag(user_id, &etag, &avatar_hash))
+            .await
+            .map_err(|err| StorageError::Io(format!("avatar etag cache task failed: {err}")))?
+    }
+
+    /// Returns a reference to the backing [`StateStorage`].
+    #[must_use]
+    pub fn storage(&self) -> &dyn StateStorage {
+        self.storage.as_ref()
+    }
+
     /// Removes the entire scoped cache directory via [`StateStorage::remove_dir_all`].
     pub fn clear(&self) -> Result<(), StorageError> {
         self.cleared.store(true, Ordering::Release);
@@ -690,6 +893,8 @@ struct DecodedImageEntry {
     last_access: u64,
     /// `true` when an animated image was degraded to its static first frame under memory pressure.
     degraded: bool,
+    /// `true` when the cached image is a downscaled 480 px preview rather than the full original.
+    is_preview: bool,
 }
 
 fn static_first_frame(image: &DecodedRgba) -> DecodedRgba {
@@ -740,6 +945,24 @@ impl DecodedImageLru {
     }
 
     fn insert(&mut self, attachment_id: Uuid, image: Arc<DecodedRgba>) -> bool {
+        self.insert_with_flags(attachment_id, image, false, false)
+    }
+
+    fn insert_preview(&mut self, attachment_id: Uuid, image: Arc<DecodedRgba>) -> bool {
+        self.insert_with_flags(attachment_id, image, false, true)
+    }
+
+    fn insert_degraded(&mut self, attachment_id: Uuid, image: Arc<DecodedRgba>) -> bool {
+        self.insert_with_flags(attachment_id, image, true, false)
+    }
+
+    fn insert_with_flags(
+        &mut self,
+        attachment_id: Uuid,
+        image: Arc<DecodedRgba>,
+        force_degraded: bool,
+        is_preview: bool,
+    ) -> bool {
         let (image, degraded) = if image.approx_bytes() > self.max_bytes {
             if image.is_animated() {
                 let first_only = Arc::new(static_first_frame(&image));
@@ -751,7 +974,7 @@ impl DecodedImageLru {
                 return false;
             }
         } else {
-            (image, false)
+            (image, force_degraded)
         };
         let size = image.approx_bytes();
         if let Some(prev) = self.entries.remove(&attachment_id) {
@@ -764,6 +987,7 @@ impl DecodedImageLru {
                 image,
                 last_access: self.clock,
                 degraded,
+                is_preview,
             },
         );
         self.total_bytes = self.total_bytes.saturating_add(size);
@@ -838,6 +1062,18 @@ impl DecodedImageLru {
             .is_some_and(|entry| !entry.degraded)
     }
 
+    fn has_full_original(&self, attachment_id: Uuid) -> bool {
+        self.entries
+            .get(&attachment_id)
+            .is_some_and(|entry| !entry.degraded && !entry.is_preview)
+    }
+
+    fn is_preview(&self, attachment_id: Uuid) -> bool {
+        self.entries
+            .get(&attachment_id)
+            .is_some_and(|entry| entry.is_preview)
+    }
+
     fn clear(&mut self) {
         self.entries.clear();
         self.total_bytes = 0;
@@ -847,6 +1083,14 @@ impl DecodedImageLru {
         self.entries
             .iter()
             .map(|(&id, entry)| (id, Arc::clone(&entry.image)))
+            .collect()
+    }
+
+    fn preview_ids(&self) -> HashSet<Uuid> {
+        self.entries
+            .iter()
+            .filter(|(_, entry)| entry.is_preview)
+            .map(|(&id, _)| id)
             .collect()
     }
 }
@@ -875,6 +1119,7 @@ pub struct AppState {
     pub session_id: Option<Uuid>,
     pub directory_users: Vec<UserSummaryDto>,
     pub chats: HashMap<Uuid, ChatSummaryView>,
+    pub chats_loaded: bool,
     pub chat_order: Vec<Uuid>,
     pub chat_cursors: BTreeMap<Uuid, i64>,
     unread_snapshot_event_seq: HashMap<Uuid, i64>,
@@ -951,6 +1196,9 @@ pub struct AppState {
     pub is_suspended: bool,
     pub active_audio_output: Option<crate::traits::DeviceId>,
     pub media_cache_bytes: u64,
+    pub effective_network_mode: rudis_proto::EffectiveNetworkMode,
+    pub survival_video_status: crate::ui_contract::SurvivalVideoStatus,
+    pub screen_audio_override: bool,
 }
 
 impl Default for AppState {
@@ -977,6 +1225,7 @@ impl AppState {
             session_id: None,
             directory_users: Vec::new(),
             chats: HashMap::new(),
+            chats_loaded: false,
             chat_order: Vec::new(),
             chat_cursors: BTreeMap::new(),
             unread_snapshot_event_seq: HashMap::new(),
@@ -1053,6 +1302,9 @@ impl AppState {
             is_suspended: false,
             active_audio_output: None,
             media_cache_bytes: 0,
+            effective_network_mode: rudis_proto::EffectiveNetworkMode::Normal,
+            survival_video_status: crate::ui_contract::SurvivalVideoStatus::Inactive,
+            screen_audio_override: false,
         }
     }
 
@@ -1109,6 +1361,7 @@ impl AppState {
         self.me = Some(auth.user);
         self.session_id = Some(session_id);
         self.auth_phase = AuthPhase::Authenticated;
+        self.chats_loaded = false;
         self.restoring_session = false;
         self.auth_error = None;
         self.diagnostic_report_status = DiagnosticReportStatus::Idle;
@@ -1172,6 +1425,7 @@ impl AppState {
         self.session_id = None;
         self.directory_users.clear();
         self.chats.clear();
+        self.chats_loaded = false;
         self.chat_order.clear();
         self.chat_cursors.clear();
         self.unread_snapshot_event_seq.clear();
@@ -1183,6 +1437,9 @@ impl AppState {
         self.has_older_by_chat.clear();
         self.has_newer_by_chat.clear();
         self.outbox.clear();
+        if let Some(cache) = self.attachment_cache.as_ref() {
+            crate::outbox::DiskOutbox::clear_storage(cache.storage());
+        }
         self.pending_uploads.clear();
         self.search_results.clear();
         self.around_seq = None;
@@ -1284,6 +1541,7 @@ impl AppState {
             self.chats.insert(chat_id, summary);
         }
         self.chat_order = order;
+        self.chats_loaded = true;
         self.bump_revision();
     }
 
@@ -1306,6 +1564,18 @@ impl AppState {
             self.selected_chat_id = None;
         }
         self.bump_revision();
+    }
+
+    /// Removes a single attachment from `pending_uploads` by ID.
+    /// Returns `true` if at least one entry was removed.
+    pub fn remove_pending_upload(&mut self, attachment_id: Uuid) -> bool {
+        let before = self.pending_uploads.len();
+        self.pending_uploads.retain(|att| att.id != attachment_id);
+        let removed = self.pending_uploads.len() != before;
+        if removed {
+            self.bump_revision();
+        }
+        removed
     }
 
     /// Replaces the message slice for `chat_id` after `GET /chats/{id}/messages` resync.
@@ -1487,10 +1757,39 @@ impl AppState {
         self.bump_revision();
     }
 
-    /// Inserts a decoded image into the bounded in-memory LRU.
+    /// Inserts a decoded full-resolution image into the bounded in-memory LRU,
+    /// clearing any `is_preview` marker for `attachment_id`.
     /// Returns `false` if the image exceeds the configured byte budget and was not stored.
     pub fn cache_decoded_image(&mut self, attachment_id: Uuid, image: Arc<DecodedRgba>) -> bool {
         let inserted = self.decoded_images.insert(attachment_id, image);
+        if inserted {
+            self.bump_revision();
+        }
+        inserted
+    }
+
+    /// Inserts a decoded 480 px preview into the bounded in-memory LRU marked as preview-only,
+    /// so fullscreen lightbox/media viewer knows to request the original attachment.
+    pub fn cache_decoded_image_preview(
+        &mut self,
+        attachment_id: Uuid,
+        image: Arc<DecodedRgba>,
+    ) -> bool {
+        let inserted = self.decoded_images.insert_preview(attachment_id, image);
+        if inserted {
+            self.bump_revision();
+        }
+        inserted
+    }
+
+    /// Inserts a static first-frame preview into the decoded image LRU marked as `degraded`,
+    /// so UI can render frame 0 immediately while Phase 2 full animation decoding finishes.
+    pub fn cache_decoded_image_degraded(
+        &mut self,
+        attachment_id: Uuid,
+        image: Arc<DecodedRgba>,
+    ) -> bool {
+        let inserted = self.decoded_images.insert_degraded(attachment_id, image);
         if inserted {
             self.bump_revision();
         }
@@ -1512,6 +1811,19 @@ impl AppState {
     #[must_use]
     pub(crate) fn has_full_decoded_image(&self, attachment_id: Uuid) -> bool {
         self.decoded_images.has_full(attachment_id)
+    }
+
+    /// Returns `true` when `attachment_id` is present in the decoded image cache as the full
+    /// original (neither degraded nor a 480 px preview).
+    #[must_use]
+    pub(crate) fn has_full_original_decoded_image(&self, attachment_id: Uuid) -> bool {
+        self.decoded_images.has_full_original(attachment_id)
+    }
+
+    /// Returns `true` when `attachment_id` is currently cached only as a 480 px preview.
+    #[must_use]
+    pub fn is_decoded_image_preview(&self, attachment_id: Uuid) -> bool {
+        self.decoded_images.is_preview(attachment_id)
     }
 
     /// Returns the number of cached decoded images.
@@ -1702,6 +2014,7 @@ impl AppState {
                 self.ws_state = WsConnectionState::Disconnected;
                 self.bump_revision();
             }
+            WsSyncEvent::PingTimeout => {}
         }
     }
 
@@ -2337,6 +2650,7 @@ impl AppState {
             me: self.me.clone(),
             directory_users: self.directory_users.clone(),
             chats,
+            chats_loaded: self.chats_loaded,
             selected_chat_id: self.selected_chat_id,
             chat_members: self.chat_members.clone(),
             messages,
@@ -2347,6 +2661,7 @@ impl AppState {
             search_results: self.search_results.clone(),
             around_seq: self.around_seq,
             decoded_images: self.decoded_images.as_map(),
+            decoded_image_is_preview: self.decoded_images.preview_ids(),
             attachment_states: self.attachment_states.clone(),
             link_previews: self.link_previews.clone(),
             active_calls_by_chat: self.active_calls_by_chat.clone(),
@@ -2411,6 +2726,11 @@ impl AppState {
             is_suspended: self.is_suspended,
             active_audio_output: self.active_audio_output.clone(),
             media_cache_bytes: self.media_cache_bytes,
+            network_mode_pref: self.settings.network_mode_pref,
+            effective_network_mode: self.effective_network_mode,
+            survival_video_status: self.survival_video_status,
+            screen_audio_override: self.screen_audio_override,
+            hw_h264_disabled: self.settings.hw_h264_disabled,
         }
     }
 
@@ -3206,5 +3526,72 @@ mod tests {
             "https://example.com/{}",
             MAX_LINK_PREVIEW_CACHE_ENTRIES + 1
         )));
+    }
+
+    #[tokio::test]
+    async fn attachment_cache_preview_respects_budget_and_clear() {
+        let storage = Arc::new(crate::traits::InMemoryStorage::new());
+        let cache = AttachmentCache::with_budget_bytes(
+            storage,
+            "https://chat.example.com",
+            Uuid::new_v4(),
+            100,
+        );
+        let id1 = Uuid::new_v4();
+        let id2 = Uuid::new_v4();
+        let id3 = Uuid::new_v4();
+
+        cache
+            .put_preview_background(id1, vec![1u8; 60])
+            .await
+            .expect("put preview 1");
+        assert_eq!(
+            cache.get_preview(id1).expect("get 1").map(|v| v.len()),
+            Some(60)
+        );
+        assert_eq!(cache.total_bytes().expect("total 1"), 60);
+
+        // Second preview pushes total over 100-byte budget and evicts oldest preview (id1).
+        cache
+            .put_preview_background(id2, vec![2u8; 60])
+            .await
+            .expect("put preview 2");
+        assert!(
+            cache
+                .get_preview(id1)
+                .expect("get 1 after eviction")
+                .is_none(),
+            "oldest preview must be evicted when budget is exceeded"
+        );
+        assert_eq!(
+            cache.get_preview(id2).expect("get 2").map(|v| v.len()),
+            Some(60)
+        );
+        assert_eq!(cache.total_bytes().expect("total 2"), 60);
+
+        // Removing preview drops it from disk and budget.
+        cache
+            .remove_preview_background(id2)
+            .await
+            .expect("remove preview 2");
+        assert!(
+            cache
+                .get_preview(id2)
+                .expect("get 2 after remove")
+                .is_none()
+        );
+        assert_eq!(cache.total_bytes().expect("total after remove"), 0);
+
+        // After `clear()` (logout), preview writes are rejected and do not repopulate storage.
+        cache.clear().expect("clear cache");
+        assert!(
+            cache
+                .put_preview_background(id3, vec![3u8; 32])
+                .await
+                .is_err(),
+            "put_preview_background must fail after clear()"
+        );
+        assert!(cache.get_preview(id3).expect("get 3 after clear").is_none());
+        assert_eq!(cache.total_bytes().expect("total after clear"), 0);
     }
 }

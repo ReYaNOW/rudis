@@ -17,6 +17,19 @@ pub const WS_CAP_USER_UPDATED: &str = "user_updated";
 /// [`ServerWsFrame::CallPeerTelemetry`] and [`ServerWsFrame::CallRemoteAudioControl`] frames.
 pub const WS_CAP_CALL_TELEMETRY: &str = "call_telemetry";
 
+/// Capability advertised by clients in [`ClientWsFrame::Hello`] that support
+/// zstd-compressed binary WebSocket frames after [`ServerWsFrame::HelloAck`].
+pub const WS_CAP_ZSTD_V1: &str = "ws_zstd_v1";
+
+/// Capability advertised by clients in [`ClientWsFrame::Hello`] that support
+/// dictionary-assisted zstd-compressed binary WebSocket frames (`ws_zstd_v2`)
+/// after [`ServerWsFrame::HelloAck`].
+pub const WS_CAP_ZSTD_V2: &str = "ws_zstd_v2";
+
+/// Static raw-content zstd dictionary shared by `rudis-server` and `rudis-core`
+/// for `ws_zstd_v2` WebSocket frame compression.
+pub const WS_ZSTD_V2_DICT: &[u8] = include_bytes!("../assets/ws_zstd_v2.dict");
+
 /// Frames sent by a client over `/api/v1/ws`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -83,6 +96,8 @@ pub enum ServerWsFrame {
         chats: Vec<ChatSyncSummary>,
         online_user_ids: Vec<Uuid>,
         active_calls: Vec<CallSummaryDto>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        negotiated_capabilities: Vec<String>,
     },
     Pong {
         seq: u64,

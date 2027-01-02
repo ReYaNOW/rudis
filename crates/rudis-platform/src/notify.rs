@@ -144,6 +144,8 @@ fn show_system_notification(request: &NotificationRequest) -> io::Result<()> {
         .appname(&request.app_name)
         .summary(&request.title)
         .body(&request.body);
+    #[cfg(windows)]
+    notification.app_id(crate::windows::WINDOWS_APP_USER_MODEL_ID);
     notification
         .show()
         .map(|_| ())

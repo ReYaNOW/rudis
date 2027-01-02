@@ -1098,3 +1098,80 @@ pub struct LinkPreviewDto {
 pub struct LinkPreviewBatchResponse {
     pub previews: Vec<LinkPreviewDto>,
 }
+
+// ---------------------------------------------------------------------------
+// Network mode & low-bandwidth settings
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkModePreference {
+    #[default]
+    Auto,
+    Normal,
+    LowBandwidth,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkTransportClass {
+    #[default]
+    Unknown,
+    WifiOrEthernet,
+    Cellular,
+    Offline,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectiveNetworkMode {
+    #[default]
+    Normal,
+    Survival,
+}
+
+// ---------------------------------------------------------------------------
+// Resumable chunked attachment uploads
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResumableUploadStatus {
+    Uploading,
+    Completed,
+    Aborted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumableUploadInitRequest {
+    pub client_upload_id: Uuid,
+    #[serde(default)]
+    pub mode: AttachmentUploadMode,
+    pub filename: String,
+    pub mime_type: String,
+    pub total_bytes: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256_expected: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumableUploadInitResponse {
+    pub upload_id: Uuid,
+    pub chunk_size: u32,
+    pub received_bytes: i64,
+    pub status: ResumableUploadStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<AttachmentDto>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumableUploadChunkResponse {
+    pub upload_id: Uuid,
+    pub received_bytes: i64,
+    pub total_bytes: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumableUploadConflict {
+    pub received_bytes: i64,
+}

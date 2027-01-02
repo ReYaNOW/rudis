@@ -6,14 +6,22 @@ use std::path::{Path, PathBuf};
 
 use chrono::{Duration, Utc};
 use rudis_core::traits::{UiVideoFrame, VideoSlot};
-use rudis_core::ui_contract::{ActiveCallState, AppStateSnapshot, CallParticipantView};
+use rudis_core::ui_contract::{
+    ActiveCallState, AppStateSnapshot, AttachmentLoadState, CallParticipantView,
+    SurvivalVideoStatus,
+};
 use rudis_draw::{DrawList, TextureIds};
-use rudis_proto::{CallKind, CallParticipantState, CallStatus};
+use rudis_media::encode_thumbhash;
+use rudis_proto::{
+    AttachmentDto, AttachmentKind, CallKind, CallParticipantState, CallStatus,
+    EffectiveNetworkMode, MessageDto, NetworkModePreference,
+};
 use rudis_text::{BitmapEmojiRaster, SystemFallbackFonts, TextSystem};
 use rudis_ui::mobile::{
     ImeFieldId, MobileFrameCtx, MobileInsets, MobileOrientation, MobileUi, PickerTab, ScreenId,
 };
 use rudis_ui::{AuthTab, AvatarTextureCache, VideoTexturePool};
+use uuid::Uuid;
 
 use crate::mobile_harness::{
     ALEX_USER_ID, GROUP_CALL_ID, GROUP_CHAT_ID, ME_USER_ID, MobileHarnessClient, OLEG_USER_ID,
@@ -32,7 +40,7 @@ pub const MOBILE_SCALE: f32 = 2.0;
 /// Special batch scene name that renders all 8 mobile scenes into `--out-dir`.
 pub const MOBILE_ALL_SCENE: &str = "mobile-all";
 
-/// All individual Stage 3 mobile scene names and their output PNG filenames.
+/// All individual mobile scene names and their output PNG filenames.
 pub const MOBILE_SCENES: &[(&str, &str)] = &[
     ("mobile-auth", "mobile_auth.png"),
     ("mobile-chats-o1", "mobile_chats_o1.png"),
@@ -42,6 +50,18 @@ pub const MOBILE_SCENES: &[(&str, &str)] = &[
     ("mobile-call-landscape", "mobile_call_landscape.png"),
     ("mobile-settings", "mobile_settings.png"),
     ("mobile-gpu-lost", "mobile_gpu_lost.png"),
+    (
+        "mobile-stage4-survival-chat",
+        "mobile_stage4_survival_chat.png",
+    ),
+    (
+        "mobile-stage4-survival-call",
+        "mobile_stage4_survival_call.png",
+    ),
+    (
+        "mobile-stage4-settings-network",
+        "mobile_stage4_settings_network.png",
+    ),
 ];
 
 const DEFAULT_INSETS: MobileInsets = MobileInsets::new(64, 48, 0);
@@ -374,6 +394,190 @@ fn render_scene_settings(snaps: &PreparedMobileSnapshots) -> Result<RenderedMobi
     })
 }
 
+fn render_scene_stage4_survival_chat(
+    snaps: &PreparedMobileSnapshots,
+) -> Result<RenderedMobileScene, String> {
+    let mut env = MobileRenderEnv::new(MOBILE_PORTRAIT_WIDTH, MOBILE_PORTRAIT_HEIGHT)?;
+    let mut ui = MobileUi::new();
+    ui.on_insets(DEFAULT_INSETS);
+
+    let mut snap = snaps.chat_media.clone();
+    snap.network_mode_pref = NetworkModePreference::LowBandwidth;
+    snap.effective_network_mode = EffectiveNetworkMode::Survival;
+    snap.decoded_images.clear();
+
+    // Synthesize a warm gradient thumbhash placeholder (16x16 premultiplied RGBA).
+    let mut thumb_rgba = vec![0u8; 16 * 16 * 4];
+    for y in 0..16_usize {
+        for x in 0..16_usize {
+            let idx = (y * 16 + x) * 4;
+            thumb_rgba[idx] = (60 + x * 10) as u8;
+            thumb_rgba[idx + 1] = (90 + y * 8) as u8;
+            thumb_rgba[idx + 2] = 170;
+            thumb_rgba[idx + 3] = 255;
+        }
+    }
+    let thumbhash = encode_thumbhash(&thumb_rgba, 16, 16).ok();
+
+    let next_seq = snap
+        .messages
+        .iter()
+        .filter(|m| m.chat_id == GROUP_CHAT_ID)
+        .map(|m| m.seq)
+        .max()
+        .unwrap_or(10)
+        + 1;
+    let gif_id = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0004_0001);
+    let loading_img_id = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0004_0002);
+    let file_id = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0004_0003);
+    let now = Utc::now();
+
+    snap.messages.push(MessageDto {
+        id: Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0004_0101),
+        chat_id: GROUP_CHAT_ID,
+        seq: next_seq,
+        sender_id: OLEG_USER_ID,
+        body: "Режим 12–15 КБ/с: медиа грузятся по тапу".to_owned(),
+        client_msg_id: Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0004_0201),
+        reply_to_id: None,
+        created_at: now - Duration::seconds(20),
+        edited_at: None,
+        deleted_at: None,
+        attachments: vec![
+            AttachmentDto {
+                id: gif_id,
+                chat_id: GROUP_CHAT_ID,
+                uploader_id: OLEG_USER_ID,
+                kind: AttachmentKind::Image,
+                original_filename: "demo.gif".to_owned(),
+                mime_type: "image/gif".to_owned(),
+                size_bytes: 1_468_006,
+                width: Some(320),
+                height: Some(200),
+                thumbhash: thumbhash.clone(),
+                sha256: None,
+                source_gif_key: Some("klipy:demo".to_owned()),
+                created_at: now - Duration::seconds(20),
+            },
+            AttachmentDto {
+                id: loading_img_id,
+                chat_id: GROUP_CHAT_ID,
+                uploader_id: OLEG_USER_ID,
+                kind: AttachmentKind::Image,
+                original_filename: "screen.png".to_owned(),
+                mime_type: "image/png".to_owned(),
+                size_bytes: 512_000,
+                width: Some(320),
+                height: Some(180),
+                thumbhash,
+                sha256: None,
+                source_gif_key: None,
+                created_at: now - Duration::seconds(18),
+            },
+            AttachmentDto {
+                id: file_id,
+                chat_id: GROUP_CHAT_ID,
+                uploader_id: OLEG_USER_ID,
+                kind: AttachmentKind::File,
+                original_filename: "logs-stage4.tar.zst".to_owned(),
+                mime_type: "application/zstd".to_owned(),
+                size_bytes: 2_048_000,
+                width: None,
+                height: None,
+                thumbhash: None,
+                sha256: None,
+                source_gif_key: None,
+                created_at: now - Duration::seconds(16),
+            },
+        ],
+        reactions: Vec::new(),
+    });
+    snap.attachment_states.insert(
+        loading_img_id,
+        AttachmentLoadState::Loading {
+            progress_pct: Some(64),
+        },
+    );
+    snap.attachment_states.insert(
+        file_id,
+        AttachmentLoadState::Loading {
+            progress_pct: Some(38),
+        },
+    );
+    snap.revision = snap.revision.saturating_add(1);
+
+    let _ = env.render_frame(&mut ui, &snap, &[], 130_000_000)?;
+    ui.stack_mut().push_screen(ScreenId::Chat(GROUP_CHAT_ID));
+    let (rgba, _) = env.render_frame(&mut ui, &snap, &[], 140_000_000)?;
+    Ok(RenderedMobileScene {
+        scene_name: "mobile-stage4-survival-chat",
+        filename: "mobile_stage4_survival_chat.png",
+        width: MOBILE_PORTRAIT_WIDTH,
+        height: MOBILE_PORTRAIT_HEIGHT,
+        rgba,
+    })
+}
+
+fn render_scene_stage4_survival_call(
+    snaps: &PreparedMobileSnapshots,
+) -> Result<RenderedMobileScene, String> {
+    let mut env = MobileRenderEnv::new(MOBILE_PORTRAIT_WIDTH, MOBILE_PORTRAIT_HEIGHT)?;
+    let mut ui = MobileUi::new();
+    ui.on_insets(DEFAULT_INSETS);
+
+    let mut snap = snaps.live_call.clone();
+    snap.network_mode_pref = NetworkModePreference::LowBandwidth;
+    snap.effective_network_mode = EffectiveNetworkMode::Survival;
+    snap.survival_video_status = SurvivalVideoStatus::TileScreen;
+    snap.screen_audio_override = false;
+    if let Some(call) = snap.active_call.as_mut()
+        && let Some(oleg) = call
+            .participants
+            .iter_mut()
+            .find(|p| p.user_id == OLEG_USER_ID)
+    {
+        oleg.screen_sharing = true;
+    }
+
+    let _ = env.render_frame(&mut ui, &snap, &[], 150_000_000)?;
+    ui.stack_mut().push_screen(ScreenId::Call);
+    let frames = vec![
+        sample_i420_video_frame(VideoSlot::RemoteScreen(OLEG_USER_ID), 11, 1280, 720),
+        sample_i420_video_frame(VideoSlot::LocalPreview, 11, 320, 180),
+    ];
+    let (rgba, _) = env.render_frame(&mut ui, &snap, &frames, 160_000_000)?;
+    Ok(RenderedMobileScene {
+        scene_name: "mobile-stage4-survival-call",
+        filename: "mobile_stage4_survival_call.png",
+        width: MOBILE_PORTRAIT_WIDTH,
+        height: MOBILE_PORTRAIT_HEIGHT,
+        rgba,
+    })
+}
+
+fn render_scene_stage4_settings_network(
+    snaps: &PreparedMobileSnapshots,
+) -> Result<RenderedMobileScene, String> {
+    let mut env = MobileRenderEnv::new(MOBILE_PORTRAIT_WIDTH, MOBILE_PORTRAIT_HEIGHT)?;
+    let mut ui = MobileUi::new();
+    ui.on_insets(DEFAULT_INSETS);
+
+    let mut snap = snaps.chat_media.clone();
+    snap.network_mode_pref = NetworkModePreference::LowBandwidth;
+    snap.effective_network_mode = EffectiveNetworkMode::Survival;
+
+    let _ = env.render_frame(&mut ui, &snap, &[], 170_000_000)?;
+    ui.stack_mut().push_screen(ScreenId::Settings);
+    let (rgba, _) = env.render_frame(&mut ui, &snap, &[], 180_000_000)?;
+    Ok(RenderedMobileScene {
+        scene_name: "mobile-stage4-settings-network",
+        filename: "mobile_stage4_settings_network.png",
+        width: MOBILE_PORTRAIT_WIDTH,
+        height: MOBILE_PORTRAIT_HEIGHT,
+        rgba,
+    })
+}
+
 /// Executes the full `GpuLost` context-destruction and recovery check across
 /// text, emoji, avatar, photo attachment (`ImageTextureCache`), and I420 video
 /// (`VideoTexturePool`) without incrementing `frame.version`.
@@ -381,15 +585,16 @@ fn run_gpu_lost_recovery(snaps: &PreparedMobileSnapshots) -> Result<RenderedMobi
     const FIXED_VIDEO_VERSION: u64 = 42;
     let frames = live_call_video_frames(FIXED_VIDEO_VERSION);
 
-    // Retry once if the wall clock crossed a 1-second boundary between before_call and after_call
-    // so the elapsed call timer (`MM:SS`) stays identical across the GpuLost pixel comparison.
+    // Re-anchor `active_call.started_at` immediately before each Call render so the elapsed
+    // call timer (`MM:SS`) stays fixed at `00:42` even when EGL teardown/recreation spans a
+    // wall-clock second boundary (including subsecond offsets from snapshot creation).
+    // Retry once if a single render call was preempted long enough to tick the header subtitle.
     let mut last_err = None;
     for _ in 0..2 {
         let mut env = MobileRenderEnv::new(MOBILE_PORTRAIT_WIDTH, MOBILE_PORTRAIT_HEIGHT)?;
         let mut ui = MobileUi::new();
         ui.on_insets(DEFAULT_INSETS);
 
-        let sec_before = Utc::now().timestamp();
         // Phase 1: Render Chat (text + emoji + avatar + photo attachment) and Call
         // (text + emoji + avatar + I420 video slot) on the first EGL context.
         let _ = env.render_frame(&mut ui, &snaps.chat_media, &[], 130_000_000)?;
@@ -404,7 +609,12 @@ fn run_gpu_lost_recovery(snaps: &PreparedMobileSnapshots) -> Result<RenderedMobi
             );
         }
         ui.stack_mut().push_screen(ScreenId::Call);
-        let (before_call, _) = env.render_frame(&mut ui, &snaps.live_call, &frames, 150_000_000)?;
+        let mut call_snap = snaps.live_call.clone();
+        if let Some(call) = call_snap.active_call.as_mut() {
+            call.started_at = Utc::now() - Duration::seconds(42);
+        }
+        let (before_call, _) = env.render_frame(&mut ui, &call_snap, &frames, 150_000_000)?;
+        let subtitle_before = ui.call().layout().header_subtitle.clone();
 
         // Phase 2: Destroy HeadlessGl + GlExecutor (via resize), then reset all GPU caches cleanly.
         env.renderer
@@ -419,12 +629,16 @@ fn run_gpu_lost_recovery(snaps: &PreparedMobileSnapshots) -> Result<RenderedMobi
         }
 
         // Phase 3: Re-render the exact same Call (unchanged frame.version == 42) and Chat screens.
-        let (after_call, _) = env.render_frame(&mut ui, &snaps.live_call, &frames, 150_000_000)?;
-        let sec_after = Utc::now().timestamp();
+        if let Some(call) = call_snap.active_call.as_mut() {
+            call.started_at = Utc::now() - Duration::seconds(42);
+        }
+        let (after_call, _) = env.render_frame(&mut ui, &call_snap, &frames, 150_000_000)?;
+        let subtitle_after = ui.call().layout().header_subtitle.clone();
         if before_call != after_call {
-            if sec_before != sec_after {
-                last_err =
-                    Some("wall clock crossed second boundary during GpuLost check".to_owned());
+            if subtitle_before != subtitle_after {
+                last_err = Some(format!(
+                    "call header subtitle ticked during GpuLost check ({subtitle_before} -> {subtitle_after})"
+                ));
                 continue;
             }
             let diff_px = count_differing_pixels(&before_call, &after_call);
@@ -482,6 +696,9 @@ fn dispatch_mobile_scene(
         "mobile-call-landscape" => render_scene_call_landscape(snaps),
         "mobile-settings" => render_scene_settings(snaps),
         "mobile-gpu-lost" => run_gpu_lost_recovery(snaps),
+        "mobile-stage4-survival-chat" => render_scene_stage4_survival_chat(snaps),
+        "mobile-stage4-survival-call" => render_scene_stage4_survival_call(snaps),
+        "mobile-stage4-settings-network" => render_scene_stage4_settings_network(snaps),
         other => Err(format!(
             "unknown mobile scene '{other}'; expected one of: {}, {MOBILE_ALL_SCENE}",
             MOBILE_SCENES
@@ -703,5 +920,173 @@ mod tests {
 
         let empty_out = render_mobile_scene_to_png("mobile-auth", Path::new(""));
         assert!(empty_out.is_err(), "empty output PNG path must return Err");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_mobile_stage4_scenes_render_valid_pngs() {
+        let dir = TempDirGuard::new("rudis-stage4-mobile-scenes-test").expect("temp dir");
+        let snaps = PreparedMobileSnapshots::from_real_runtime().expect("prepare snapshots");
+        for &(scene_name, filename) in &[
+            (
+                "mobile-stage4-survival-chat",
+                "mobile_stage4_survival_chat.png",
+            ),
+            (
+                "mobile-stage4-survival-call",
+                "mobile_stage4_survival_call.png",
+            ),
+            (
+                "mobile-stage4-settings-network",
+                "mobile_stage4_settings_network.png",
+            ),
+        ] {
+            let rendered =
+                dispatch_mobile_scene(scene_name, &snaps).expect("render stage4 mobile scene");
+            let path = dir.path().join(filename);
+            write_png(&path, rendered.width, rendered.height, &rendered.rgba)
+                .expect("write stage4 mobile png");
+            let file = std::fs::File::open(&path).expect("open stage4 png");
+            let decoder = png::Decoder::new(std::io::BufReader::new(file));
+            let mut reader = decoder.read_info().expect("read png info");
+            let info = reader.info();
+            assert_eq!(
+                (info.width, info.height),
+                (MOBILE_PORTRAIT_WIDTH, MOBILE_PORTRAIT_HEIGHT),
+                "{scene_name}"
+            );
+            let mut buf = vec![0_u8; reader.output_buffer_size().expect("buf size")];
+            let frame_info = reader.next_frame(&mut buf).expect("decode png");
+            assert!(
+                is_non_uniform_rgba(&buf[..frame_info.buffer_size()]),
+                "{scene_name} must render visible content"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_mobile_evo_w2_outbox_and_uploads_renders_valid_png() {
+        use rudis_core::ui_contract::{OutboxItemView, OutboxStatus};
+
+        let snaps = PreparedMobileSnapshots::from_real_runtime().expect("prepare snapshots");
+        let mut env = MobileRenderEnv::new(MOBILE_PORTRAIT_WIDTH, MOBILE_PORTRAIT_HEIGHT)
+            .expect("mobile render env");
+        let mut ui = MobileUi::new();
+        ui.on_insets(DEFAULT_INSETS);
+
+        let mut snap = snaps.chat_media.clone();
+        let now = Utc::now();
+        let sending_id = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_000E_2101);
+        let failed_id = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_000E_2102);
+        let upload_img_id = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_000E_2111);
+        let upload_file_id = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_000E_2112);
+
+        snap.outbox = vec![
+            OutboxItemView {
+                client_msg_id: sending_id,
+                chat_id: GROUP_CHAT_ID,
+                body: "Отправляется с телефона в слабой сети".to_owned(),
+                reply_to_id: None,
+                attachment_ids: Vec::new(),
+                created_at: now - Duration::seconds(10),
+                status: OutboxStatus::Sending,
+            },
+            OutboxItemView {
+                client_msg_id: failed_id,
+                chat_id: GROUP_CHAT_ID,
+                body: "Не удалось отправить — нажми «Повторить»".to_owned(),
+                reply_to_id: None,
+                attachment_ids: Vec::new(),
+                created_at: now - Duration::seconds(5),
+                status: OutboxStatus::Failed {
+                    error: "Нет связи с сервером".to_owned(),
+                    retryable: true,
+                },
+            },
+        ];
+        snap.pending_uploads = vec![
+            AttachmentDto {
+                id: upload_img_id,
+                chat_id: GROUP_CHAT_ID,
+                uploader_id: ME_USER_ID,
+                kind: AttachmentKind::Image,
+                original_filename: "photo-2027.jpg".to_owned(),
+                mime_type: "image/jpeg".to_owned(),
+                size_bytes: 245_760,
+                width: Some(1280),
+                height: Some(720),
+                thumbhash: None,
+                sha256: None,
+                source_gif_key: None,
+                created_at: now - Duration::seconds(3),
+            },
+            AttachmentDto {
+                id: upload_file_id,
+                chat_id: GROUP_CHAT_ID,
+                uploader_id: ME_USER_ID,
+                kind: AttachmentKind::File,
+                original_filename: "report-w2.pdf".to_owned(),
+                mime_type: "application/pdf".to_owned(),
+                size_bytes: 1_048_576,
+                width: None,
+                height: None,
+                thumbhash: None,
+                sha256: None,
+                source_gif_key: None,
+                created_at: now - Duration::seconds(2),
+            },
+        ];
+        snap.revision = snap.revision.saturating_add(1);
+
+        let _ = env
+            .render_frame(&mut ui, &snap, &[], 130_000_000)
+            .expect("initial frame");
+        ui.stack_mut().push_screen(ScreenId::Chat(GROUP_CHAT_ID));
+        let (rgba, _) = env
+            .render_frame(&mut ui, &snap, &[], 140_000_000)
+            .expect("chat outbox + pending_uploads frame");
+
+        assert!(
+            ui.chat().layout().pending_uploads_rect.is_some(),
+            "mobile chat must render pending_uploads tray"
+        );
+        assert_eq!(
+            ui.chat().layout().pending_upload_remove_rects.len(),
+            2,
+            "pending_uploads tray must render remove buttons for both attachments"
+        );
+        let failed_row = ui
+            .chat()
+            .layout()
+            .rendered_rows
+            .iter()
+            .find(|r| r.message_id == failed_id)
+            .expect("failed outbox row must be rendered");
+        assert!(
+            failed_row.outbox_retry_rect.is_some(),
+            "failed outbox row must render retry button"
+        );
+
+        let out_dir = PathBuf::from("/tmp/rudis-evo-w2-ui");
+        std::fs::create_dir_all(&out_dir).expect("create /tmp/rudis-evo-w2-ui");
+        let path = out_dir.join("mobile-outbox-and-uploads.png");
+        write_png(&path, MOBILE_PORTRAIT_WIDTH, MOBILE_PORTRAIT_HEIGHT, &rgba)
+            .expect("write mobile-outbox-and-uploads.png");
+
+        let file = std::fs::File::open(&path).expect("open mobile-outbox-and-uploads.png");
+        let decoder = png::Decoder::new(std::io::BufReader::new(file));
+        let mut reader = decoder.read_info().expect("read png info");
+        let info = reader.info();
+        assert_eq!(
+            (info.width, info.height),
+            (MOBILE_PORTRAIT_WIDTH, MOBILE_PORTRAIT_HEIGHT)
+        );
+        let mut buf = vec![0_u8; reader.output_buffer_size().expect("buf size")];
+        let frame_info = reader.next_frame(&mut buf).expect("decode png");
+        assert!(
+            is_non_uniform_rgba(&buf[..frame_info.buffer_size()]),
+            "mobile-outbox-and-uploads must render visible content"
+        );
     }
 }

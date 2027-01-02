@@ -655,3 +655,176 @@ fn test_call_video_aspect_ratio_fit_portrait_landscape_and_rotated() {
         q_rot.rect[2]
     );
 }
+
+#[test]
+fn mobile_call_survival_shows_badge_and_screen_audio_toggle_while_normal_is_clean() {
+    use rudis_core::ui_contract::SurvivalVideoStatus;
+    use rudis_proto::{EffectiveNetworkMode, NetworkModePreference};
+
+    let (mut snap, _chat_id, _me_id, _peer_id) = make_call_snapshot(false, true, false);
+    let mut ui = MobileUi::new();
+    let _ = render_frame(&mut ui, &snap, &[], (824, 1830), 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Call);
+
+    // 1. Normal mode: 0 new badges and no screen-audio override button.
+    snap.effective_network_mode = EffectiveNetworkMode::Normal;
+    snap.survival_video_status = SurvivalVideoStatus::Inactive;
+    let _ = render_frame(&mut ui, &snap, &[], (824, 1830), 2_000_000);
+    let normal_layout = ui.call().layout().clone();
+    assert_eq!(normal_layout.survival_badge_label, None);
+    assert_eq!(normal_layout.survival_video_status_label, None);
+    assert_eq!(normal_layout.screen_audio_toggle_rect, None);
+
+    // 2. Survival mode with TileScreen: shows "12–15 КБ/с" and "Тайловая демка",
+    //    but hides "Звук демки" while the sharer has no screen audio track.
+    snap.effective_network_mode = EffectiveNetworkMode::Survival;
+    snap.network_mode_pref = NetworkModePreference::LowBandwidth;
+    snap.survival_video_status = SurvivalVideoStatus::TileScreen;
+    snap.screen_audio_override = false;
+    let _ = render_frame(&mut ui, &snap, &[], (824, 1830), 3_000_000);
+    let no_audio_layout = ui.call().layout().clone();
+    assert_eq!(
+        no_audio_layout.survival_badge_label.as_deref(),
+        Some("12–15 КБ/с")
+    );
+    assert_eq!(
+        no_audio_layout.survival_video_status_label.as_deref(),
+        Some("Тайловая демка")
+    );
+    assert_eq!(
+        no_audio_layout.screen_audio_toggle_rect, None,
+        "Звук демки must be hidden when sharer has screen_audio_active == false"
+    );
+
+    // 2b. Once sharer publishes screen audio, "Звук демки" button appears.
+    if let Some(call) = snap.active_call.as_mut() {
+        for p in &mut call.participants {
+            if p.screen_sharing {
+                p.screen_audio_active = true;
+            }
+        }
+    }
+    let _ = render_frame(&mut ui, &snap, &[], (824, 1830), 4_000_000);
+    let surv_layout = ui.call().layout().clone();
+    let audio_btn = surv_layout
+        .screen_audio_toggle_rect
+        .expect("Survival LIVE card must expose screen audio toggle when screen_audio_active");
+
+    // Tapping "Звук демки" emits SetScreenShareAudioOverride(true) and does NOT enter fullscreen.
+    tap_rect(&mut ui, audio_btn, 2.0, 10_000_000);
+    let (out, _) = render_frame(&mut ui, &snap, &[], (824, 1830), 40_000_000);
+    assert!(
+        out.commands
+            .contains(&CoreCommand::SetScreenShareAudioOverride(true)),
+        "expected SetScreenShareAudioOverride(true), got: {:?}",
+        out.commands
+    );
+    assert!(
+        !ui.call().is_fullscreen(),
+        "tapping screen audio button must not enter fullscreen"
+    );
+
+    // 3. Other Survival video statuses render expected labels.
+    snap.survival_video_status = SurvivalVideoStatus::SingleWebcam(Uuid::new_v4());
+    let _ = render_frame(&mut ui, &snap, &[], (824, 1830), 50_000_000);
+    assert_eq!(
+        ui.call().layout().survival_video_status_label.as_deref(),
+        Some("1 вебка")
+    );
+
+    snap.survival_video_status = SurvivalVideoStatus::SuspendedForVoice;
+    let _ = render_frame(&mut ui, &snap, &[], (824, 1830), 60_000_000);
+    assert_eq!(
+        ui.call().layout().survival_video_status_label.as_deref(),
+        Some("Видео на паузе ради голоса")
+    );
+
+    // 4. Open CallMore bottom sheet and tap quick network mode selector -> SetNetworkModePreference.
+    let more_rect = ui.call().layout().dock_more_rect;
+    tap_rect(&mut ui, more_rect, 2.0, 70_000_000);
+    let _ = render_frame(&mut ui, &snap, &[], (824, 1830), 100_000_000);
+    let normal_btn = ui
+        .call()
+        .layout()
+        .sheet_network_normal_rect
+        .expect("CallMore sheet must expose quick network mode selector");
+    tap_rect(&mut ui, normal_btn, 2.0, 110_000_000);
+    let (out, _) = render_frame(&mut ui, &snap, &[], (824, 1830), 140_000_000);
+    assert!(
+        out.commands
+            .contains(&CoreCommand::SetNetworkModePreference(
+                NetworkModePreference::Normal
+            )),
+        "expected SetNetworkModePreference(Normal) from call sheet, got: {:?}",
+        out.commands
+    );
+}
+
+#[test]
+fn mobile_call_sheet_background_tap_does_not_dismiss_while_scrim_does() {
+    let (mut snap, _chat_id, _me_id, _peer_id) = make_call_snapshot(false, false, false);
+    snap.audio_outputs = vec![MediaDevice {
+        id: "speaker".to_owned(),
+        name: "Динамик".to_owned(),
+        is_default: true,
+    }];
+
+    let mut ui = MobileUi::new();
+    let _ = render_frame(&mut ui, &snap, &[], (824, 1830), 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Call);
+    let _ = render_frame(&mut ui, &snap, &[], (824, 1830), 2_000_000);
+
+    // 1. CallMore sheet: tap inside sheet background keeps it open; tap on scrim closes it.
+    let more_rect = ui.call().layout().dock_more_rect;
+    tap_rect(&mut ui, more_rect, 2.0, 10_000_000);
+    let _ = render_frame(&mut ui, &snap, &[], (824, 1830), 40_000_000);
+    assert!(ui.stack().has_interactive_overlay());
+    let sr = ui
+        .call()
+        .layout()
+        .sheet_rect
+        .expect("CallMore sheet_rect must be set");
+
+    let inside_bg = Rect::new(sr.x + 8.0, sr.y + 8.0, 4.0, 4.0);
+    tap_rect(&mut ui, inside_bg, 2.0, 600_000_000);
+    let _ = render_frame(&mut ui, &snap, &[], (824, 1830), 640_000_000);
+    assert!(
+        ui.stack().has_interactive_overlay(),
+        "tapping empty background inside CallMore sheet must not dismiss it"
+    );
+
+    let scrim_rect = Rect::new(20.0, (sr.y * 0.5).max(10.0), 4.0, 4.0);
+    tap_rect(&mut ui, scrim_rect, 2.0, 700_000_000);
+    let _ = render_frame(&mut ui, &snap, &[], (824, 1830), 740_000_000);
+    assert!(
+        !ui.stack().has_interactive_overlay(),
+        "tapping scrim outside CallMore sheet must dismiss it"
+    );
+
+    // 2. AudioOutputPicker sheet: tap inside sheet background keeps it open; tap on scrim closes it.
+    let audio_rect = ui.call().layout().audio_output_rect;
+    tap_rect(&mut ui, audio_rect, 2.0, 800_000_000);
+    let _ = render_frame(&mut ui, &snap, &[], (824, 1830), 840_000_000);
+    assert!(ui.stack().has_interactive_overlay());
+    let audio_sr = ui
+        .call()
+        .layout()
+        .sheet_rect
+        .expect("AudioOutputPicker sheet_rect must be set");
+
+    let audio_inside_bg = Rect::new(audio_sr.x + 8.0, audio_sr.y + 8.0, 4.0, 4.0);
+    tap_rect(&mut ui, audio_inside_bg, 2.0, 1_400_000_000);
+    let _ = render_frame(&mut ui, &snap, &[], (824, 1830), 1_440_000_000);
+    assert!(
+        ui.stack().has_interactive_overlay(),
+        "tapping empty background inside AudioOutputPicker sheet must not dismiss it"
+    );
+
+    let audio_scrim = Rect::new(20.0, (audio_sr.y * 0.5).max(10.0), 4.0, 4.0);
+    tap_rect(&mut ui, audio_scrim, 2.0, 1_500_000_000);
+    let _ = render_frame(&mut ui, &snap, &[], (824, 1830), 1_540_000_000);
+    assert!(
+        !ui.stack().has_interactive_overlay(),
+        "tapping scrim outside AudioOutputPicker sheet must dismiss it"
+    );
+}

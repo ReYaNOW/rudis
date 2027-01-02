@@ -38,6 +38,251 @@ const AEC_DELAY_MAX_MS: i32 = 250;
 const AEC_DELAY_HYSTERESIS_MS: i32 = 5;
 const AEC_DELAY_EMA_ALPHA: f32 = 0.1;
 const DEFAULT_HW_CALLBACK_MS: f32 = 10.0;
+const STREAM_RECOVERY_BACKOFF_MS: [u64; 4] = [200, 500, 1000, 2000];
+/// Minimum consecutive closed-VAD 10 ms frames (1.5 s) before VAD-aware FastEnhancer-M
+/// silence bypass may engage for room noise above `-60 dBFS`.
+const VAD_SILENCE_BYPASS_MIN_CLOSED_FRAMES: u32 = 150;
+/// Minimum consecutive quiet 10 ms frames (500 ms) below the VAD-aware silence bypass
+/// threshold before entering or re-entering bypass (matches `SILENCE_HOLD_FRAMES`).
+const VAD_SILENCE_BYPASS_HOLD_FRAMES: u32 = 50;
+/// Upper ceiling (dBFS) for VAD-aware FastEnhancer-M silence bypass.
+const VAD_SILENCE_BYPASS_MAX_DB: f32 = -52.0;
+/// Safety margin (dB) below the configured VAD threshold for VAD-aware silence bypass.
+const VAD_SILENCE_BYPASS_MARGIN_DB: f32 = 10.0;
+/// Number of 10 ms pre-roll frames (20 ms) buffered during VAD-aware silence bypass
+/// to warm up FastEnhancer-M STFT/GRU state on speech onset.
+const VAD_SILENCE_BYPASS_PREROLL_FRAMES: usize = 2;
+
+/// Computes the RMS threshold (dBFS) below which VAD-aware FastEnhancer-M silence bypass
+/// may engage once VAD has been continuously closed for [`VAD_SILENCE_BYPASS_MIN_CLOSED_FRAMES`].
+fn vad_silence_bypass_threshold_db(vad_threshold_db: f32) -> f32 {
+    if vad_threshold_db.is_finite() {
+        VAD_SILENCE_BYPASS_MAX_DB.min(vad_threshold_db - VAD_SILENCE_BYPASS_MARGIN_DB)
+    } else {
+        VAD_SILENCE_BYPASS_MAX_DB
+    }
+}
+
+struct VadSilenceBypassState {
+    closed_frames: u32,
+    quiet_frames: u32,
+    bypassed: bool,
+    preroll: [[i16; FRAME_SAMPLES_10MS]; VAD_SILENCE_BYPASS_PREROLL_FRAMES],
+    preroll_write_idx: usize,
+    preroll_len: usize,
+}
+
+impl VadSilenceBypassState {
+    const fn new() -> Self {
+        Self {
+            closed_frames: 0,
+            quiet_frames: 0,
+            bypassed: false,
+            preroll: [[0; FRAME_SAMPLES_10MS]; VAD_SILENCE_BYPASS_PREROLL_FRAMES],
+            preroll_write_idx: 0,
+            preroll_len: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.closed_frames = 0;
+        self.quiet_frames = 0;
+        self.bypassed = false;
+        self.preroll_write_idx = 0;
+        self.preroll_len = 0;
+    }
+
+    fn push_preroll(&mut self, frame: &[i16; FRAME_SAMPLES_10MS]) {
+        self.preroll[self.preroll_write_idx] = *frame;
+        self.preroll_write_idx = (self.preroll_write_idx + 1) % VAD_SILENCE_BYPASS_PREROLL_FRAMES;
+        if self.preroll_len < VAD_SILENCE_BYPASS_PREROLL_FRAMES {
+            self.preroll_len += 1;
+        }
+    }
+
+    fn take_preroll(
+        &mut self,
+    ) -> (
+        [[i16; FRAME_SAMPLES_10MS]; VAD_SILENCE_BYPASS_PREROLL_FRAMES],
+        usize,
+    ) {
+        let count = self.preroll_len.min(VAD_SILENCE_BYPASS_PREROLL_FRAMES);
+        let frames = match count {
+            0 => [[0; FRAME_SAMPLES_10MS]; VAD_SILENCE_BYPASS_PREROLL_FRAMES],
+            1 => {
+                let latest_idx = (self.preroll_write_idx + VAD_SILENCE_BYPASS_PREROLL_FRAMES - 1)
+                    % VAD_SILENCE_BYPASS_PREROLL_FRAMES;
+                [self.preroll[latest_idx], [0; FRAME_SAMPLES_10MS]]
+            }
+            _ => {
+                let oldest_idx = self.preroll_write_idx;
+                let newest_idx = (self.preroll_write_idx + 1) % VAD_SILENCE_BYPASS_PREROLL_FRAMES;
+                [self.preroll[oldest_idx], self.preroll[newest_idx]]
+            }
+        };
+        self.preroll_write_idx = 0;
+        self.preroll_len = 0;
+        (frames, count)
+    }
+
+    /// Processes a post-APM 10 ms frame through `noise_suppressor`, applying VAD-aware
+    /// silence bypass in `VoiceMode::Vad` once VAD has been continuously closed for >= 1.5 s
+    /// and the frame RMS has stayed below `min(-52.0, vad_threshold_db - 10.0)` for at least
+    /// [`VAD_SILENCE_BYPASS_HOLD_FRAMES`].
+    fn process_frame(
+        &mut self,
+        frame_10ms: &mut [i16; FRAME_SAMPLES_10MS],
+        voice_mode: Option<VoiceMode>,
+        noise_suppressor: &mut VoiceNoiseSuppressor,
+    ) {
+        if !noise_suppressor.mode().uses_neural() {
+            self.reset();
+            let _ = noise_suppressor.process_10ms_with_silence_bypass(frame_10ms);
+            return;
+        }
+
+        let vad_bypass_eligible = match voice_mode {
+            Some(VoiceMode::Vad { threshold_db }) => {
+                let (_, db) = compute_rms_and_db(frame_10ms);
+                if db < vad_silence_bypass_threshold_db(threshold_db) {
+                    let eligible = self.closed_frames >= VAD_SILENCE_BYPASS_MIN_CLOSED_FRAMES
+                        && (self.bypassed || self.quiet_frames >= VAD_SILENCE_BYPASS_HOLD_FRAMES);
+                    self.quiet_frames = self.quiet_frames.saturating_add(1);
+                    eligible
+                } else {
+                    self.quiet_frames = 0;
+                    false
+                }
+            }
+            _ => {
+                self.closed_frames = 0;
+                self.quiet_frames = 0;
+                false
+            }
+        };
+
+        if vad_bypass_eligible {
+            self.push_preroll(frame_10ms);
+            self.bypassed = true;
+            frame_10ms.fill(0);
+            return;
+        }
+
+        if self.bypassed {
+            self.bypassed = false;
+            self.closed_frames = 0;
+            self.quiet_frames = 0;
+            let (mut preroll, preroll_count) = self.take_preroll();
+            for pre_frame in &mut preroll[..preroll_count] {
+                noise_suppressor.process_10ms(pre_frame);
+            }
+        }
+
+        let _ = noise_suppressor.process_10ms_with_silence_bypass(frame_10ms);
+    }
+
+    fn record_gate_outcome(&mut self, voice_mode: Option<VoiceMode>, transmitting: bool) {
+        if matches!(voice_mode, Some(VoiceMode::Vad { .. })) && !transmitting {
+            self.closed_frames = self.closed_frames.saturating_add(1);
+        } else {
+            self.closed_frames = 0;
+        }
+    }
+}
+
+fn stream_recovery_backoff(attempt: usize) -> Duration {
+    let idx = attempt.min(STREAM_RECOVERY_BACKOFF_MS.len().saturating_sub(1));
+    Duration::from_millis(STREAM_RECOVERY_BACKOFF_MS[idx])
+}
+
+fn stream_recovery_device(preferred_device: Option<&str>, attempt: usize) -> Option<&str> {
+    if attempt == 0 { preferred_device } else { None }
+}
+
+fn wait_recovery_backoff(
+    duration: Duration,
+    stop_flag: &AtomicBool,
+    wake: &AudioWakeSignal,
+) -> bool {
+    let deadline = Instant::now() + duration;
+    loop {
+        if stop_flag.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return true;
+        };
+        if remaining.is_zero() {
+            return true;
+        }
+        let _ = wake.wait_timeout(remaining);
+    }
+}
+
+fn reopen_failed_audio_stream<T, E, F>(
+    kind: &'static str,
+    preferred_device: Option<&str>,
+    stop_flag: &AtomicBool,
+    wake: &AudioWakeSignal,
+    mut open_fn: F,
+) -> Option<T>
+where
+    E: std::fmt::Display,
+    F: FnMut(Option<&str>) -> Result<T, E>,
+{
+    reopen_failed_audio_stream_with_wait(
+        kind,
+        preferred_device,
+        stop_flag,
+        |backoff| wait_recovery_backoff(backoff, stop_flag, wake),
+        &mut open_fn,
+    )
+}
+
+fn reopen_failed_audio_stream_with_wait<T, E, W, F>(
+    kind: &'static str,
+    preferred_device: Option<&str>,
+    stop_flag: &AtomicBool,
+    mut wait_fn: W,
+    mut open_fn: F,
+) -> Option<T>
+where
+    E: std::fmt::Display,
+    W: FnMut(Duration) -> bool,
+    F: FnMut(Option<&str>) -> Result<T, E>,
+{
+    tracing::warn!(
+        "audio {kind} stream failed (device={:?}); attempting recovery",
+        preferred_device
+    );
+    let mut attempt = 0usize;
+    while !stop_flag.load(Ordering::Acquire) {
+        let backoff = stream_recovery_backoff(attempt);
+        if !wait_fn(backoff) || stop_flag.load(Ordering::Acquire) {
+            return None;
+        }
+        let target_device = stream_recovery_device(preferred_device, attempt);
+        match open_fn(target_device) {
+            Ok(stream) => {
+                tracing::info!(
+                    "audio {kind} stream recovered on attempt {} (device={:?})",
+                    attempt + 1,
+                    target_device
+                );
+                return Some(stream);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "audio {kind} stream recovery attempt {} failed (device={:?}): {err}",
+                    attempt + 1,
+                    target_device
+                );
+                attempt = attempt.saturating_add(1);
+            }
+        }
+    }
+    None
+}
 
 #[inline]
 fn f32_norm_to_i16(x: f32) -> i16 {
@@ -75,12 +320,141 @@ impl Default for PeerAudioQueue {
     }
 }
 
+const ADAPTIVE_MIXER_MIN_FRAMES: usize = TARGET_MIXER_BUFFER_SAMPLES / FRAME_SAMPLES_10MS;
+const ADAPTIVE_MIXER_MAX_FRAMES: usize = 4;
+const ADAPTIVE_MIXER_UNDERRUN_WINDOW: Duration = Duration::from_secs(5);
+const ADAPTIVE_MIXER_UNDERRUN_THRESHOLD: usize = 3;
+const ADAPTIVE_MIXER_STEP_UP_COOLDOWN: Duration = Duration::from_secs(4);
+const ADAPTIVE_MIXER_CLEAN_STEP_DOWN_TICKS: u32 = 3_000;
+
+/// Zero-allocation adaptive target buffer controller for the RX playout mixer.
+///
+/// Starts at `min_frames` (20 ms) to preserve low latency on wired/stable links, steps up
+/// by 10 ms (up to 40 ms) when >= 3 playout underruns occur within a sliding 5 s window
+/// (with a step-up cooldown), and steps back down by 10 ms after 30 s of clean active playout.
+pub(super) struct AdaptiveMixerBuffer {
+    min_frames: usize,
+    max_frames: usize,
+    current_frames: usize,
+    underrun_times: [Option<Instant>; ADAPTIVE_MIXER_UNDERRUN_THRESHOLD],
+    underrun_write_idx: usize,
+    last_step_up: Option<Instant>,
+    clean_active_ticks: u32,
+}
+
+impl AdaptiveMixerBuffer {
+    pub(super) fn new() -> Self {
+        let max_allowed = (MAX_MIXER_BUFFER_SAMPLES / FRAME_SAMPLES_10MS).max(1);
+        let min_frames = ADAPTIVE_MIXER_MIN_FRAMES.clamp(1, max_allowed);
+        let max_frames = ADAPTIVE_MIXER_MAX_FRAMES.clamp(min_frames, max_allowed);
+        Self {
+            min_frames,
+            max_frames,
+            current_frames: min_frames,
+            underrun_times: [None; ADAPTIVE_MIXER_UNDERRUN_THRESHOLD],
+            underrun_write_idx: 0,
+            last_step_up: None,
+            clean_active_ticks: 0,
+        }
+    }
+
+    pub(super) fn target_frames(&self) -> usize {
+        self.current_frames
+    }
+
+    pub(super) fn target_samples(&self) -> usize {
+        self.target_frames()
+            .saturating_mul(FRAME_SAMPLES_10MS)
+            .min(MAX_MIXER_BUFFER_SAMPLES)
+    }
+
+    pub(super) fn record_underrun(&mut self, now: Instant) -> bool {
+        self.clean_active_ticks = 0;
+        self.underrun_times[self.underrun_write_idx] = Some(now);
+        self.underrun_write_idx = (self.underrun_write_idx + 1) % ADAPTIVE_MIXER_UNDERRUN_THRESHOLD;
+
+        let recent_count = self
+            .underrun_times
+            .iter()
+            .flatten()
+            .filter(|&&ts| now.saturating_duration_since(ts) <= ADAPTIVE_MIXER_UNDERRUN_WINDOW)
+            .count();
+
+        if recent_count < ADAPTIVE_MIXER_UNDERRUN_THRESHOLD {
+            return false;
+        }
+
+        let cooldown_elapsed = self.last_step_up.is_none_or(|prev| {
+            now.saturating_duration_since(prev) >= ADAPTIVE_MIXER_STEP_UP_COOLDOWN
+        });
+        if !cooldown_elapsed || self.current_frames >= self.max_frames {
+            return false;
+        }
+
+        self.current_frames += 1;
+        self.last_step_up = Some(now);
+        self.underrun_times = [None; ADAPTIVE_MIXER_UNDERRUN_THRESHOLD];
+        self.underrun_write_idx = 0;
+        tracing::debug!(
+            target_frames = self.current_frames,
+            target_ms = self.current_frames * 10,
+            "adaptive mixer buffer stepped up after underruns"
+        );
+        true
+    }
+
+    pub(super) fn record_underruns(&mut self, now: Instant, count: u64) -> bool {
+        let clamped = count.min(ADAPTIVE_MIXER_UNDERRUN_THRESHOLD as u64);
+        let mut stepped_up = false;
+        for _ in 0..clamped {
+            if self.record_underrun(now) {
+                stepped_up = true;
+            }
+        }
+        stepped_up
+    }
+
+    pub(super) fn on_active_playout_tick(&mut self) -> bool {
+        if self.current_frames <= self.min_frames {
+            self.clean_active_ticks = 0;
+            return false;
+        }
+        self.clean_active_ticks = self.clean_active_ticks.saturating_add(1);
+        if self.clean_active_ticks < ADAPTIVE_MIXER_CLEAN_STEP_DOWN_TICKS {
+            return false;
+        }
+        self.current_frames = self.current_frames.saturating_sub(1).max(self.min_frames);
+        self.clean_active_ticks = 0;
+        tracing::debug!(
+            target_frames = self.current_frames,
+            target_ms = self.current_frames * 10,
+            "adaptive mixer buffer stepped down after clean playout"
+        );
+        true
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.current_frames = self.min_frames;
+        self.underrun_times = [None; ADAPTIVE_MIXER_UNDERRUN_THRESHOLD];
+        self.underrun_write_idx = 0;
+        self.last_step_up = None;
+        self.clean_active_ticks = 0;
+    }
+}
+
+impl Default for AdaptiveMixerBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct RxMixerState {
     pub(super) peer_volumes: HashMap<Uuid, f32>,
     pub(super) screen_volumes: HashMap<Uuid, f32>,
     pub(super) voice_queues: HashMap<(Uuid, TrackSid), PeerAudioQueue>,
     pub(super) screen_audio_queues: HashMap<(Uuid, TrackSid), PeerAudioQueue>,
+    pub(super) adaptive_buffer: AdaptiveMixerBuffer,
     #[cfg(test)]
     pub(super) last_mixed_playout_frame: Option<Vec<i16>>,
 }
@@ -468,9 +842,14 @@ struct CaptureLoopState {
     gate_envelope: SmoothGateEnvelope,
     capture_limiter: PeakLimiter,
     noise_suppressor: VoiceNoiseSuppressor,
+    vad_silence_bypass: VadSilenceBypassState,
     last_vp_config: VoiceProcessingConfig,
     last_effective_apm_ns: bool,
     aec_delay: AecDelayTracker,
+    #[cfg(test)]
+    apm_process_calls: u64,
+    #[cfg(test)]
+    emitted_mic_levels: Vec<f32>,
 }
 
 impl CaptureLoopState {
@@ -523,9 +902,14 @@ impl CaptureLoopState {
             gate_envelope: SmoothGateEnvelope::new(TARGET_SAMPLE_RATE),
             capture_limiter: PeakLimiter::new(TARGET_SAMPLE_RATE),
             noise_suppressor,
+            vad_silence_bypass: VadSilenceBypassState::new(),
             last_vp_config: vp,
             last_effective_apm_ns: effective_apm_ns,
             aec_delay,
+            #[cfg(test)]
+            apm_process_calls: 0,
+            #[cfg(test)]
+            emitted_mic_levels: Vec::new(),
         }
     }
 
@@ -581,22 +965,34 @@ fn apply_capture_gate_and_gain(
     loop_state.current_input_gain = target_gain;
 }
 
-fn process_and_publish_capture_frame(
-    frame_10ms: &mut [i16; FRAME_SAMPLES_10MS],
-    audio_state: &Arc<SharedAudioState>,
-    audio_metrics: &AudioIoMetrics,
-    audio_source: &NativeAudioSource,
-    rt_handle: &tokio::runtime::Handle,
-    loop_state: &mut CaptureLoopState,
-) {
-    let t0 = Instant::now();
+fn emit_local_mic_level(level: f32, loop_state: &mut CaptureLoopState) {
+    emit_event(&WorkerEvent::LocalMicLevel { level });
     #[cfg(test)]
     {
-        audio_state
-            .capture_frames_published
-            .fetch_add(1, Ordering::Relaxed);
+        loop_state.emitted_mic_levels.push(level);
     }
+    #[cfg(not(test))]
+    {
+        let _ = loop_state;
+    }
+}
 
+fn emit_zero_mic_level_once(t0: Instant, loop_state: &mut CaptureLoopState) {
+    loop_state.peak_rms = 0.0;
+    if !loop_state.last_emitted_zero {
+        emit_local_mic_level(0.0, loop_state);
+        loop_state.last_emitted_zero = true;
+        loop_state.last_level_emit = Some(t0);
+    }
+}
+
+fn run_capture_apm_stage(
+    frame_10ms: &mut [i16; FRAME_SAMPLES_10MS],
+    audio_state: &Arc<SharedAudioState>,
+    loop_state: &mut CaptureLoopState,
+    vp: VoiceProcessingConfig,
+    effective_apm_ns: bool,
+) {
     // 1) Dynamic AEC delay (EMA + clamp [10, 250] + >=5 ms hysteresis).
     let new_delay = loop_state.aec_delay.update(
         audio_state.playout_queued_ms(),
@@ -607,18 +1003,7 @@ fn process_and_publish_capture_frame(
         audio_state.set_aec_delay_ms(delay_ms);
     }
 
-    // 2) Sync neural suppressor mode before APM so `effective_apm_noise_suppression()`
-    //    reflects FastEnhancer availability on the very same frame (including live toggles).
-    let vp = audio_state.voice_processing();
-    if loop_state.noise_suppressor.mode() != vp.noise_mode {
-        loop_state.noise_suppressor.set_mode(vp.noise_mode);
-        if vp.uses_neural() {
-            let _ = loop_state.noise_suppressor.prepare();
-        }
-    }
-
-    // 3) WebRTC APM (brief `apm` lock only; never held with any other lock).
-    let effective_apm_ns = vp.effective_apm_noise_suppression();
+    // 2) WebRTC APM (brief `apm` lock only; never held with any other lock).
     let apm_reconfig = effective_apm_ns != loop_state.last_effective_apm_ns
         || vp.apm_high_pass_filter() != loop_state.last_vp_config.apm_high_pass_filter()
         || vp.agc_enabled != loop_state.last_vp_config.agc_enabled;
@@ -636,13 +1021,143 @@ fn process_and_publish_capture_frame(
             let _ = apm.set_stream_delay_ms(delay_ms);
         }
         let _ = apm.process_stream(frame_10ms, TARGET_SAMPLE_RATE as i32, 1);
+        #[cfg(test)]
+        {
+            loop_state.apm_process_calls = loop_state.apm_process_calls.saturating_add(1);
+        }
     }
     loop_state.last_vp_config = vp;
     loop_state.last_effective_apm_ns = effective_apm_ns;
+}
 
-    // 4) Built-in FastEnhancer-M post-processing (capture-thread owned; serialized via global
-    //    C engine mutex only when neural mode is active).
-    loop_state.noise_suppressor.process_10ms(frame_10ms);
+fn publish_capture_frame_to_source(
+    frame_10ms: &[i16; FRAME_SAMPLES_10MS],
+    audio_metrics: &AudioIoMetrics,
+    audio_source: &NativeAudioSource,
+    rt_handle: &tokio::runtime::Handle,
+) {
+    let audio_frame = AudioFrame {
+        data: Cow::Borrowed(frame_10ms.as_slice()),
+        sample_rate: TARGET_SAMPLE_RATE,
+        num_channels: 1,
+        samples_per_channel: FRAME_SAMPLES_10MS as u32,
+    };
+    let t_enc = Instant::now();
+    let _ = rt_handle.block_on(audio_source.capture_frame(&audio_frame));
+    AudioIoMetrics::store_opt_ms(
+        &audio_metrics.audio_encode_ms_bits,
+        t_enc.elapsed().as_secs_f32() * 1000.0,
+    );
+}
+
+fn process_and_publish_capture_frame(
+    frame_10ms: &mut [i16; FRAME_SAMPLES_10MS],
+    audio_state: &Arc<SharedAudioState>,
+    audio_metrics: &AudioIoMetrics,
+    audio_source: &NativeAudioSource,
+    rt_handle: &tokio::runtime::Handle,
+    loop_state: &mut CaptureLoopState,
+) {
+    let t0 = Instant::now();
+    #[cfg(test)]
+    {
+        audio_state
+            .capture_frames_published
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    let deafened = audio_state.deafened();
+    let mic_muted = audio_state.mic_muted();
+    let (voice_mode, ptt_inactive_after_hold) = if !deafened && !mic_muted {
+        if let Ok(mut vg) = audio_state.voice_gate.lock() {
+            let mode = vg.mode();
+            let inactive = matches!(mode, VoiceMode::PushToTalk { active: false })
+                && !vg.evaluate(&[], t0).transmitting;
+            (Some(mode), inactive)
+        } else {
+            (None, false)
+        }
+    } else {
+        (None, false)
+    };
+
+    // Fast-path A: deafened (playout is also disabled) -> skip BOTH FastEnhancer-M and WebRTC APM.
+    if deafened {
+        loop_state.noise_suppressor.reset_for_muted();
+        loop_state.vad_silence_bypass.reset();
+        if let Ok(mut vg) = audio_state.voice_gate.lock() {
+            vg.reset();
+            let _ = vg.take_force_cut();
+        }
+        apply_capture_gate_and_gain(
+            frame_10ms,
+            false,
+            true,
+            false,
+            audio_state.input_gain(),
+            loop_state,
+        );
+        AudioIoMetrics::store_opt_ms(
+            &audio_metrics.audio_capture_ms_bits,
+            t0.elapsed().as_secs_f32() * 1000.0,
+        );
+        emit_zero_mic_level_once(t0, loop_state);
+        publish_capture_frame_to_source(frame_10ms, audio_metrics, audio_source, rt_handle);
+        return;
+    }
+
+    // Sync neural suppressor mode before APM so `effective_apm_noise_suppression()`
+    // reflects FastEnhancer availability on the very same frame (including live toggles).
+    let vp = audio_state.voice_processing();
+    if loop_state.noise_suppressor.mode() != vp.noise_mode {
+        loop_state.noise_suppressor.set_mode(vp.noise_mode);
+        loop_state.vad_silence_bypass.reset();
+        if vp.uses_neural() {
+            let _ = loop_state.noise_suppressor.prepare();
+        }
+    }
+    let effective_apm_ns = vp.effective_apm_noise_suppression();
+
+    // Fast-path B: mic_muted or PTT released after PTT_HOLD_MS (150 ms) -> keep WebRTC APM
+    // (AEC + HPF + current `effective_apm_ns`) so echo canceller stays converged without
+    // recreating APM on mute/unmute or PTT, skip FE, reset denoiser & VoiceGate, and emit
+    // LocalMicLevel { level: 0.0 } once.
+    if mic_muted || ptt_inactive_after_hold {
+        run_capture_apm_stage(frame_10ms, audio_state, loop_state, vp, effective_apm_ns);
+        loop_state.noise_suppressor.reset_for_muted();
+        loop_state.vad_silence_bypass.reset();
+        if let Ok(mut vg) = audio_state.voice_gate.lock() {
+            vg.reset();
+            let _ = vg.take_force_cut();
+        }
+        apply_capture_gate_and_gain(
+            frame_10ms,
+            false,
+            true,
+            false,
+            audio_state.input_gain(),
+            loop_state,
+        );
+        AudioIoMetrics::store_opt_ms(
+            &audio_metrics.audio_capture_ms_bits,
+            t0.elapsed().as_secs_f32() * 1000.0,
+        );
+        emit_zero_mic_level_once(t0, loop_state);
+        publish_capture_frame_to_source(frame_10ms, audio_metrics, audio_source, rt_handle);
+        return;
+    }
+
+    // 1-3) WebRTC APM (AEC + HPF + effective APM NS).
+    run_capture_apm_stage(frame_10ms, audio_state, loop_state, vp, effective_apm_ns);
+
+    // 4) Built-in FastEnhancer-M post-processing with post-APM deep-silence bypass (< -60 dBFS),
+    //    VAD-aware silence bypass (closed VAD >= 1.5 s and RMS < min(-52, vad_threshold - 10)),
+    //    and 20 ms pre-roll warmup on speech onset.
+    loop_state.vad_silence_bypass.process_frame(
+        frame_10ms,
+        voice_mode,
+        &mut loop_state.noise_suppressor,
+    );
 
     // 5) Voice gate STRICTLY BEFORE `input_gain` so VAD threshold (-42 dBFS) does not drift.
     let (gate, force_cut) = if let Ok(mut vg) = audio_state.voice_gate.lock() {
@@ -659,6 +1174,9 @@ fn process_and_publish_capture_frame(
             true,
         )
     };
+    loop_state
+        .vad_silence_bypass
+        .record_gate_outcome(voice_mode, gate.transmitting);
 
     // 6) Single-pass SmoothGateEnvelope (or immediate zero cutoff on mute/ForcePttRelease)
     //    + ramped input_gain + capture PeakLimiter.
@@ -684,27 +1202,14 @@ fn process_and_publish_capture_frame(
     if due {
         let is_zero = loop_state.peak_rms <= 0.0;
         if !is_zero || !loop_state.last_emitted_zero {
-            emit_event(&WorkerEvent::LocalMicLevel {
-                level: loop_state.peak_rms,
-            });
+            emit_local_mic_level(loop_state.peak_rms, loop_state);
             loop_state.last_emitted_zero = is_zero;
         }
         loop_state.last_level_emit = Some(t0);
         loop_state.peak_rms = 0.0;
     }
 
-    let audio_frame = AudioFrame {
-        data: Cow::Borrowed(frame_10ms.as_slice()),
-        sample_rate: TARGET_SAMPLE_RATE,
-        num_channels: 1,
-        samples_per_channel: FRAME_SAMPLES_10MS as u32,
-    };
-    let t_enc = Instant::now();
-    let _ = rt_handle.block_on(audio_source.capture_frame(&audio_frame));
-    AudioIoMetrics::store_opt_ms(
-        &audio_metrics.audio_encode_ms_bits,
-        t_enc.elapsed().as_secs_f32() * 1000.0,
-    );
+    publish_capture_frame_to_source(frame_10ms, audio_metrics, audio_source, rt_handle);
 }
 
 #[cfg(test)]
@@ -824,7 +1329,7 @@ pub(super) fn spawn_audio_capture_thread(
                 return;
             }
 
-            let stream = match AudioInputStream::open_spsc(
+            let mut stream = match AudioInputStream::open_spsc(
                 device_id.as_deref(),
                 MAX_CAPTURE_PENDING_SAMPLES,
                 Some(Arc::clone(&wake_for_thread)),
@@ -849,6 +1354,29 @@ pub(super) fn spawn_audio_capture_thread(
             stream.clear_pending();
 
             while !stop_for_thread.load(Ordering::Acquire) {
+                if stream.is_failed() {
+                    drop(stream);
+                    let Some(recovered) = reopen_failed_audio_stream(
+                        "capture",
+                        device_id.as_deref(),
+                        &stop_for_thread,
+                        &wake_for_thread,
+                        |dev| {
+                            AudioInputStream::open_spsc(
+                                dev,
+                                MAX_CAPTURE_PENDING_SAMPLES,
+                                Some(Arc::clone(&wake_for_thread)),
+                                Some(Arc::clone(&audio_metrics)),
+                            )
+                        },
+                    ) else {
+                        return;
+                    };
+                    stream = recovered;
+                    stream.clear_pending();
+                    continue;
+                }
+
                 let q_ms = stream.queued_ms();
                 AudioIoMetrics::store_opt_ms(&audio_metrics.capture_queue_ms_bits, q_ms);
                 audio_state.set_capture_queued_ms(q_ms);
@@ -940,6 +1468,9 @@ pub(super) fn mix_playout_frame_10ms(
                 any = true;
             }
         }
+        if any {
+            mixer.adaptive_buffer.on_active_playout_tick();
+        }
         any
     } else {
         false
@@ -1027,11 +1558,58 @@ pub(super) fn spawn_audio_playout_thread(
                 return;
             }
 
+            if let Ok(mut mixer) = audio_state.rx_mixer.lock() {
+                mixer.adaptive_buffer.reset();
+            }
+            let mut observed_underruns = audio_metrics
+                .playout_underrun_events
+                .load(Ordering::Relaxed);
+
             while !stop_for_thread.load(Ordering::Acquire) {
+                if stream.is_failed() {
+                    drop(stream);
+                    let Some(recovered) = reopen_failed_audio_stream(
+                        "playout",
+                        device_id.as_deref(),
+                        &stop_for_thread,
+                        &wake_for_thread,
+                        |dev| {
+                            AudioOutputStream::open_with_wake(
+                                dev,
+                                Some(Arc::clone(&wake_for_thread)),
+                                Some(Arc::clone(&audio_metrics)),
+                            )
+                        },
+                    ) else {
+                        return;
+                    };
+                    stream = recovered;
+                    if let Ok(mut mixer) = audio_state.rx_mixer.lock() {
+                        mixer.adaptive_buffer.reset();
+                    }
+                    observed_underruns = audio_metrics
+                        .playout_underrun_events
+                        .load(Ordering::Relaxed);
+                    continue;
+                }
+
                 let q_ms = stream.queued_ms();
                 audio_state.set_playout_queued_ms(q_ms);
                 if let Some(cb_ms) = stream.observed_callback_ms() {
                     audio_state.set_hw_cb_ms(cb_ms);
+                }
+
+                let current_underruns = audio_metrics
+                    .playout_underrun_events
+                    .load(Ordering::Relaxed);
+                let new_underruns = current_underruns.saturating_sub(observed_underruns);
+                observed_underruns = current_underruns;
+                if new_underruns > 0
+                    && let Ok(mut mixer) = audio_state.rx_mixer.lock()
+                {
+                    mixer
+                        .adaptive_buffer
+                        .record_underruns(Instant::now(), new_underruns);
                 }
 
                 if stream.is_queue_full() {
@@ -1139,6 +1717,7 @@ pub(super) async fn pump_remote_audio_stream(
             if cancelled.load(Ordering::Acquire) {
                 break;
             }
+            let target_buffer_samples = mixer.adaptive_buffer.target_samples();
             let init_gain = if is_screen_audio {
                 mixer.screen_volumes.get(&peer_id).copied().unwrap_or(1.0)
             } else {
@@ -1159,7 +1738,7 @@ pub(super) async fn pump_remote_audio_stream(
                 &mut queue.samples,
                 samples,
                 1,
-                TARGET_MIXER_BUFFER_SAMPLES,
+                target_buffer_samples,
                 MAX_MIXER_BUFFER_SAMPLES,
                 CROSSFADE_FRAMES_48K,
             );
@@ -1835,7 +2414,7 @@ mod tests {
         assert_eq!(NATIVE_AUDIO_SOURCE_QUEUE_MS, 0);
         assert_eq!(crate::TARGET_CAPTURE_PENDING_SAMPLES, FRAME_SAMPLES_10MS);
         assert_eq!(MAX_CAPTURE_PENDING_SAMPLES, FRAME_SAMPLES_10MS * 4);
-        assert_eq!(crate::NATIVE_AUDIO_STREAM_QUEUE_FRAMES, 3);
+        assert_eq!(crate::NATIVE_AUDIO_STREAM_QUEUE_FRAMES, 2);
         assert_eq!(TARGET_MIXER_BUFFER_SAMPLES, FRAME_SAMPLES_10MS * 2);
         assert_eq!(MAX_MIXER_BUFFER_SAMPLES, FRAME_SAMPLES_10MS * 5);
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -2275,5 +2854,1002 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn desktop_muted_and_ptt_released_skip_fe_keep_aec_and_emit_zero_mic_level_once() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+        let audio_state = Arc::new(SharedAudioState::new(
+            VoiceMode::Vad {
+                threshold_db: -42.0,
+            },
+            false,
+            false,
+            1.0,
+            1.0,
+            true,
+        ));
+        let audio_metrics = Arc::new(AudioIoMetrics::new());
+        let audio_source = NativeAudioSource::new(
+            AudioSourceOptions::default(),
+            TARGET_SAMPLE_RATE,
+            1,
+            NATIVE_AUDIO_SOURCE_QUEUE_MS,
+        );
+        let mut loop_state = CaptureLoopState::new(&audio_state);
+
+        // Process active loud frames past STFT warmup so a non-zero LocalMicLevel is emitted
+        // and `last_emitted_zero` becomes false before muting.
+        let mut phase = 0.0_f64;
+        let mut frame = [0_i16; FRAME_SAMPLES_10MS];
+        for _ in 0..4 {
+            fill_synthetic_tone_pcm(
+                &mut phase,
+                SYNTHETIC_TONE_FREQ_HZ,
+                TARGET_SAMPLE_RATE,
+                0.25,
+                &mut frame,
+            );
+            loop_state.last_level_emit = None;
+            process_and_publish_capture_frame(
+                &mut frame,
+                &audio_state,
+                &audio_metrics,
+                &audio_source,
+                rt.handle(),
+                &mut loop_state,
+            );
+        }
+        assert!(loop_state.noise_suppressor.fe_calls() >= 4);
+        assert_eq!(loop_state.apm_process_calls, 4);
+        assert!(!loop_state.last_emitted_zero);
+
+        // Mute mic: FE must be skipped, APM (AEC + HPF, effective_apm_ns = false) must keep running,
+        // and LocalMicLevel { level: 0.0 } must be emitted exactly once.
+        audio_state.set_mic_muted(true);
+        let fe_before_mute = loop_state.noise_suppressor.fe_calls();
+        let apm_before_mute = loop_state.apm_process_calls;
+        let emits_before_mute = loop_state.emitted_mic_levels.len();
+        for _ in 0..10 {
+            fill_synthetic_tone_pcm(
+                &mut phase,
+                SYNTHETIC_TONE_FREQ_HZ,
+                TARGET_SAMPLE_RATE,
+                0.25,
+                &mut frame,
+            );
+            process_and_publish_capture_frame(
+                &mut frame,
+                &audio_state,
+                &audio_metrics,
+                &audio_source,
+                rt.handle(),
+                &mut loop_state,
+            );
+            assert!(frame.iter().all(|&s| s == 0));
+        }
+        assert_eq!(
+            loop_state.noise_suppressor.fe_calls(),
+            fe_before_mute,
+            "mic_muted must skip FastEnhancer-M"
+        );
+        assert_eq!(
+            loop_state.apm_process_calls,
+            apm_before_mute + 10,
+            "mic_muted must keep WebRTC APM (AEC) running"
+        );
+        assert!(!loop_state.last_effective_apm_ns);
+        assert_eq!(
+            &loop_state.emitted_mic_levels[emits_before_mute..],
+            &[0.0],
+            "mic_muted must emit LocalMicLevel 0.0 exactly once"
+        );
+
+        // Unmute and switch to released PTT (after PTT_HOLD_MS): FE skipped, APM keeps running.
+        audio_state.set_mic_muted(false);
+        {
+            let mut vg = audio_state.voice_gate.lock().unwrap();
+            vg.set_mode(VoiceMode::PushToTalk { active: false });
+            vg.reset();
+        }
+        let fe_before_ptt = loop_state.noise_suppressor.fe_calls();
+        let apm_before_ptt = loop_state.apm_process_calls;
+        let emits_before_ptt = loop_state.emitted_mic_levels.len();
+        for _ in 0..5 {
+            fill_synthetic_tone_pcm(
+                &mut phase,
+                SYNTHETIC_TONE_FREQ_HZ,
+                TARGET_SAMPLE_RATE,
+                0.25,
+                &mut frame,
+            );
+            process_and_publish_capture_frame(
+                &mut frame,
+                &audio_state,
+                &audio_metrics,
+                &audio_source,
+                rt.handle(),
+                &mut loop_state,
+            );
+            assert!(frame.iter().all(|&s| s == 0));
+        }
+        assert_eq!(
+            loop_state.noise_suppressor.fe_calls(),
+            fe_before_ptt,
+            "released PTT after hold must skip FastEnhancer-M"
+        );
+        assert_eq!(
+            loop_state.apm_process_calls,
+            apm_before_ptt + 5,
+            "released PTT after hold must keep WebRTC APM (AEC) running"
+        );
+        assert_eq!(
+            loop_state.emitted_mic_levels.len(),
+            emits_before_ptt,
+            "already-zero mic level must not re-emit on released PTT"
+        );
+    }
+
+    #[test]
+    fn desktop_deafened_skips_both_fe_and_apm() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+        let audio_state = Arc::new(SharedAudioState::new(
+            VoiceMode::Vad {
+                threshold_db: -42.0,
+            },
+            false,
+            false,
+            1.0,
+            1.0,
+            true,
+        ));
+        let audio_metrics = Arc::new(AudioIoMetrics::new());
+        let audio_source = NativeAudioSource::new(
+            AudioSourceOptions::default(),
+            TARGET_SAMPLE_RATE,
+            1,
+            NATIVE_AUDIO_SOURCE_QUEUE_MS,
+        );
+        let mut loop_state = CaptureLoopState::new(&audio_state);
+
+        let mut phase = 0.0_f64;
+        let mut frame = [0_i16; FRAME_SAMPLES_10MS];
+        for _ in 0..4 {
+            fill_synthetic_tone_pcm(
+                &mut phase,
+                SYNTHETIC_TONE_FREQ_HZ,
+                TARGET_SAMPLE_RATE,
+                0.25,
+                &mut frame,
+            );
+            loop_state.last_level_emit = None;
+            process_and_publish_capture_frame(
+                &mut frame,
+                &audio_state,
+                &audio_metrics,
+                &audio_source,
+                rt.handle(),
+                &mut loop_state,
+            );
+        }
+        assert!(!loop_state.last_emitted_zero);
+
+        audio_state.set_deafened(true);
+        let fe_before = loop_state.noise_suppressor.fe_calls();
+        let apm_before = loop_state.apm_process_calls;
+        let emits_before = loop_state.emitted_mic_levels.len();
+        for _ in 0..10 {
+            fill_synthetic_tone_pcm(
+                &mut phase,
+                SYNTHETIC_TONE_FREQ_HZ,
+                TARGET_SAMPLE_RATE,
+                0.25,
+                &mut frame,
+            );
+            process_and_publish_capture_frame(
+                &mut frame,
+                &audio_state,
+                &audio_metrics,
+                &audio_source,
+                rt.handle(),
+                &mut loop_state,
+            );
+            assert!(frame.iter().all(|&s| s == 0));
+        }
+        assert_eq!(
+            loop_state.noise_suppressor.fe_calls(),
+            fe_before,
+            "deafened must skip FastEnhancer-M"
+        );
+        assert_eq!(
+            loop_state.apm_process_calls, apm_before,
+            "deafened must skip WebRTC APM"
+        );
+        assert_eq!(
+            &loop_state.emitted_mic_levels[emits_before..],
+            &[0.0],
+            "deafened must emit LocalMicLevel 0.0 exactly once"
+        );
+    }
+
+    #[test]
+    fn vad_minus42_dbfs_threshold_unaffected_by_minus60_silence_bypass() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+        let audio_state = Arc::new(SharedAudioState::new(
+            VoiceMode::Vad {
+                threshold_db: -42.0,
+            },
+            false,
+            false,
+            1.0,
+            1.0,
+            true,
+        ));
+        let audio_metrics = Arc::new(AudioIoMetrics::new());
+        let audio_source = NativeAudioSource::new(
+            AudioSourceOptions::default(),
+            TARGET_SAMPLE_RATE,
+            1,
+            NATIVE_AUDIO_SOURCE_QUEUE_MS,
+        );
+        let mut loop_state = CaptureLoopState::new(&audio_state);
+
+        // 1) Drive deep silence (-65 dBFS) past 500 ms hold + 3 drain frames:
+        //    FE stops being called, APM (AEC) continues running, output is zero.
+        for _ in 0..55 {
+            let mut quiet = [18_i16; FRAME_SAMPLES_10MS];
+            process_and_publish_capture_frame(
+                &mut quiet,
+                &audio_state,
+                &audio_metrics,
+                &audio_source,
+                rt.handle(),
+                &mut loop_state,
+            );
+            assert!(quiet.iter().all(|&s| s == 0));
+        }
+        let fe_after_enter_bypass = loop_state.noise_suppressor.fe_calls();
+        let apm_after_enter_bypass = loop_state.apm_process_calls;
+        for _ in 0..10 {
+            let mut quiet = [18_i16; FRAME_SAMPLES_10MS];
+            process_and_publish_capture_frame(
+                &mut quiet,
+                &audio_state,
+                &audio_metrics,
+                &audio_source,
+                rt.handle(),
+                &mut loop_state,
+            );
+            assert!(quiet.iter().all(|&s| s == 0));
+        }
+        assert_eq!(
+            loop_state.noise_suppressor.fe_calls(),
+            fe_after_enter_bypass,
+            "deep silence (-65 dBFS) must bypass FastEnhancer-M"
+        );
+        assert_eq!(
+            loop_state.apm_process_calls,
+            apm_after_enter_bypass + 10,
+            "deep silence must keep WebRTC APM (AEC) running"
+        );
+
+        // 2) Signal at ~ -48 dBFS (above -60 dBFS bypass, below -42 dBFS VAD):
+        //    wakes FE, but VAD (-42 dBFS) must remain closed.
+        let mut phase = 0.0_f64;
+        let mut sub_vad = [0_i16; FRAME_SAMPLES_10MS];
+        fill_synthetic_tone_pcm(
+            &mut phase,
+            SYNTHETIC_TONE_FREQ_HZ,
+            TARGET_SAMPLE_RATE,
+            0.0056,
+            &mut sub_vad,
+        );
+        process_and_publish_capture_frame(
+            &mut sub_vad,
+            &audio_state,
+            &audio_metrics,
+            &audio_source,
+            rt.handle(),
+            &mut loop_state,
+        );
+        assert!(
+            loop_state.noise_suppressor.fe_calls() > fe_after_enter_bypass,
+            "-48 dBFS signal must wake FastEnhancer-M from -60 dBFS silence bypass"
+        );
+        assert!(
+            sub_vad.iter().all(|&s| s == 0),
+            "-48 dBFS signal must stay gated closed by -42 dBFS VAD threshold"
+        );
+
+        // 3) Speech at ~ -20 dBFS (well above -42 dBFS VAD): must open and transmit non-zero audio.
+        let mut transmitted = false;
+        for _ in 0..4 {
+            let mut loud = [0_i16; FRAME_SAMPLES_10MS];
+            fill_synthetic_tone_pcm(
+                &mut phase,
+                SYNTHETIC_TONE_FREQ_HZ,
+                TARGET_SAMPLE_RATE,
+                0.15,
+                &mut loud,
+            );
+            process_and_publish_capture_frame(
+                &mut loud,
+                &audio_state,
+                &audio_metrics,
+                &audio_source,
+                rt.handle(),
+                &mut loop_state,
+            );
+            if loud.iter().any(|&s| s != 0) {
+                transmitted = true;
+            }
+        }
+        assert!(
+            transmitted,
+            "speech above -42 dBFS must open VAD and transmit audio"
+        );
+    }
+
+    #[test]
+    fn vad_silence_bypass_engages_after_1500ms_and_wakes_with_preroll() {
+        assert!((vad_silence_bypass_threshold_db(-40.0) - (-52.0)).abs() < 1e-6);
+        assert!((vad_silence_bypass_threshold_db(-45.0) - (-55.0)).abs() < 1e-6);
+        assert!((vad_silence_bypass_threshold_db(-30.0) - (-52.0)).abs() < 1e-6);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+        let audio_state = Arc::new(SharedAudioState::new(
+            VoiceMode::Vad {
+                threshold_db: -40.0,
+            },
+            false,
+            false,
+            1.0,
+            1.0,
+            true,
+        ));
+        let audio_metrics = Arc::new(AudioIoMetrics::new());
+        let audio_source = NativeAudioSource::new(
+            AudioSourceOptions::default(),
+            TARGET_SAMPLE_RATE,
+            1,
+            NATIVE_AUDIO_SOURCE_QUEUE_MS,
+        );
+        let mut loop_state = CaptureLoopState::new(&audio_state);
+
+        // ~ -54 dBFS tone (RMS = 0.0028 / sqrt(2) ~= -54.07 dBFS):
+        // above -60 dBFS deep-silence bypass, below min(-52, -40 - 10) = -52 dBFS.
+        let mut phase = 0.0_f64;
+        let mut frame = [0_i16; FRAME_SAMPLES_10MS];
+
+        // 1) First 150 frames (< 1.5 s before frame 150 completes): VAD-aware bypass must NOT engage.
+        for _ in 0..VAD_SILENCE_BYPASS_MIN_CLOSED_FRAMES {
+            fill_synthetic_tone_pcm(
+                &mut phase,
+                SYNTHETIC_TONE_FREQ_HZ,
+                TARGET_SAMPLE_RATE,
+                0.0028,
+                &mut frame,
+            );
+            process_and_publish_capture_frame(
+                &mut frame,
+                &audio_state,
+                &audio_metrics,
+                &audio_source,
+                rt.handle(),
+                &mut loop_state,
+            );
+            assert!(frame.iter().all(|&s| s == 0));
+        }
+        assert_eq!(
+            loop_state.noise_suppressor.fe_calls(),
+            u64::from(VAD_SILENCE_BYPASS_MIN_CLOSED_FRAMES),
+            "closed VAD < 1.5 s must keep running FastEnhancer-M on -54 dBFS noise"
+        );
+
+        // 2) After >= 1.5 s of closed VAD: -54 dBFS noise must bypass FastEnhancer-M while
+        //    keeping WebRTC APM (AEC) running.
+        let fe_before_bypass = loop_state.noise_suppressor.fe_calls();
+        let apm_before_bypass = loop_state.apm_process_calls;
+        for _ in 0..10 {
+            fill_synthetic_tone_pcm(
+                &mut phase,
+                SYNTHETIC_TONE_FREQ_HZ,
+                TARGET_SAMPLE_RATE,
+                0.0028,
+                &mut frame,
+            );
+            process_and_publish_capture_frame(
+                &mut frame,
+                &audio_state,
+                &audio_metrics,
+                &audio_source,
+                rt.handle(),
+                &mut loop_state,
+            );
+            assert!(frame.iter().all(|&s| s == 0));
+        }
+        assert_eq!(
+            loop_state.noise_suppressor.fe_calls(),
+            fe_before_bypass,
+            "closed VAD >= 1.5 s with -54 dBFS noise must bypass FastEnhancer-M"
+        );
+        assert_eq!(
+            loop_state.apm_process_calls,
+            apm_before_bypass + 10,
+            "VAD-aware silence bypass must keep WebRTC APM (AEC) running"
+        );
+
+        // 3) Speech onset (~ -20 dBFS): must immediately wake FastEnhancer-M with 20 ms
+        //    (2 frames) pre-roll warmup + current frame (3 FE calls on wake) and transmit.
+        let mut speech = [0_i16; FRAME_SAMPLES_10MS];
+        fill_synthetic_tone_pcm(
+            &mut phase,
+            SYNTHETIC_TONE_FREQ_HZ,
+            TARGET_SAMPLE_RATE,
+            0.15,
+            &mut speech,
+        );
+        process_and_publish_capture_frame(
+            &mut speech,
+            &audio_state,
+            &audio_metrics,
+            &audio_source,
+            rt.handle(),
+            &mut loop_state,
+        );
+        assert_eq!(
+            loop_state.noise_suppressor.fe_calls(),
+            fe_before_bypass + (VAD_SILENCE_BYPASS_PREROLL_FRAMES as u64) + 1,
+            "waking from VAD-aware silence bypass must run 20 ms pre-roll warmup + current frame"
+        );
+        let mut transmitted = speech.iter().any(|&s| s != 0);
+        for _ in 0..3 {
+            fill_synthetic_tone_pcm(
+                &mut phase,
+                SYNTHETIC_TONE_FREQ_HZ,
+                TARGET_SAMPLE_RATE,
+                0.15,
+                &mut speech,
+            );
+            process_and_publish_capture_frame(
+                &mut speech,
+                &audio_state,
+                &audio_metrics,
+                &audio_source,
+                rt.handle(),
+                &mut loop_state,
+            );
+            if speech.iter().any(|&s| s != 0) {
+                transmitted = true;
+            }
+        }
+        assert!(
+            transmitted,
+            "speech above -40 dBFS must open VAD and transmit audio after wake"
+        );
+    }
+
+    #[test]
+    fn vad_silence_bypass_respects_threshold_and_ptt_mode() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+        let audio_state = Arc::new(SharedAudioState::new(
+            VoiceMode::Vad {
+                threshold_db: -40.0,
+            },
+            false,
+            false,
+            1.0,
+            1.0,
+            true,
+        ));
+        let audio_metrics = Arc::new(AudioIoMetrics::new());
+        let audio_source = NativeAudioSource::new(
+            AudioSourceOptions::default(),
+            TARGET_SAMPLE_RATE,
+            1,
+            NATIVE_AUDIO_SOURCE_QUEUE_MS,
+        );
+        let mut loop_state = CaptureLoopState::new(&audio_state);
+
+        // 1) Loud room noise at ~ -45 dBFS (RMS = 0.008 / sqrt(2) ~= -44.95 dBFS):
+        //    below -40 dBFS VAD, but above min(-52, -40 - 10) = -52 dBFS -> must NOT bypass.
+        let mut phase = 0.0_f64;
+        let mut frame = [0_i16; FRAME_SAMPLES_10MS];
+        let frames = VAD_SILENCE_BYPASS_MIN_CLOSED_FRAMES + 20;
+        for _ in 0..frames {
+            fill_synthetic_tone_pcm(
+                &mut phase,
+                SYNTHETIC_TONE_FREQ_HZ,
+                TARGET_SAMPLE_RATE,
+                0.008,
+                &mut frame,
+            );
+            process_and_publish_capture_frame(
+                &mut frame,
+                &audio_state,
+                &audio_metrics,
+                &audio_source,
+                rt.handle(),
+                &mut loop_state,
+            );
+            assert!(frame.iter().all(|&s| s == 0));
+        }
+        assert_eq!(
+            loop_state.noise_suppressor.fe_calls(),
+            u64::from(frames),
+            "-45 dBFS noise above min(-52, -50) must not trigger VAD-aware silence bypass"
+        );
+
+        // 2) Active PushToTalk with -54 dBFS noise: must preserve strictly -60 dBFS behavior.
+        if let Ok(mut vg) = audio_state.voice_gate.lock() {
+            vg.set_mode(VoiceMode::PushToTalk { active: true });
+        }
+        let fe_before_ptt = loop_state.noise_suppressor.fe_calls();
+        for _ in 0..frames {
+            fill_synthetic_tone_pcm(
+                &mut phase,
+                SYNTHETIC_TONE_FREQ_HZ,
+                TARGET_SAMPLE_RATE,
+                0.0028,
+                &mut frame,
+            );
+            process_and_publish_capture_frame(
+                &mut frame,
+                &audio_state,
+                &audio_metrics,
+                &audio_source,
+                rt.handle(),
+                &mut loop_state,
+            );
+        }
+        assert_eq!(
+            loop_state.noise_suppressor.fe_calls(),
+            fe_before_ptt + u64::from(frames),
+            "active PTT must not trigger VAD-aware silence bypass on -54 dBFS noise"
+        );
+    }
+
+    #[test]
+    fn vad_silence_bypass_jitter_around_minus52_dbfs_does_not_reenter_during_hold() {
+        let voice_mode = Some(VoiceMode::Vad {
+            threshold_db: -40.0,
+        });
+        let threshold_db = vad_silence_bypass_threshold_db(-40.0);
+        assert!((threshold_db - (-52.0)).abs() < 1e-6);
+
+        let below_frame = [81_i16; FRAME_SAMPLES_10MS]; // ~ -52.14 dBFS
+        let above_frame = [83_i16; FRAME_SAMPLES_10MS]; // ~ -51.93 dBFS
+        let (_, below_db) = compute_rms_and_db(&below_frame);
+        let (_, above_db) = compute_rms_and_db(&above_frame);
+        assert!(
+            below_db < threshold_db && below_db > -52.5,
+            "expected ~ -52.1 dBFS, got {below_db:.2}"
+        );
+        assert!(
+            above_db > threshold_db && above_db < -51.5,
+            "expected ~ -51.9 dBFS, got {above_db:.2}"
+        );
+
+        let mut bypass = VadSilenceBypassState::new();
+        let mut suppressor = VoiceNoiseSuppressor::new(NoiseSuppressionMode::FastEnhancer);
+
+        // 1) Drive VAD closed for 1.5 s with below-threshold noise, then enter bypass for 2 frames.
+        for _ in 0..VAD_SILENCE_BYPASS_MIN_CLOSED_FRAMES {
+            let mut frame = below_frame;
+            bypass.process_frame(&mut frame, voice_mode, &mut suppressor);
+            bypass.record_gate_outcome(voice_mode, false);
+        }
+        let fe_before_bypass = suppressor.fe_calls();
+        for _ in 0..2 {
+            let mut frame = below_frame;
+            bypass.process_frame(&mut frame, voice_mode, &mut suppressor);
+            bypass.record_gate_outcome(voice_mode, false);
+        }
+        assert!(bypass.bypassed, "expected VAD silence bypass to be engaged");
+        assert_eq!(suppressor.fe_calls(), fe_before_bypass);
+
+        // 2) Wake on a -51.9 dBFS frame: warms up 2 pre-roll frames + current frame (3 FE calls).
+        let mut wake_frame = above_frame;
+        bypass.process_frame(&mut wake_frame, voice_mode, &mut suppressor);
+        bypass.record_gate_outcome(voice_mode, false);
+        assert!(!bypass.bypassed);
+        assert_eq!(
+            suppressor.fe_calls(),
+            fe_before_bypass + (VAD_SILENCE_BYPASS_PREROLL_FRAMES as u64) + 1
+        );
+
+        // 3) Alternate -52.1 / -51.9 dBFS past hold and min-closed windows:
+        //    must not re-enter bypass or trigger 3x FastEnhancer call spikes.
+        for step in 0..(VAD_SILENCE_BYPASS_MIN_CLOSED_FRAMES + VAD_SILENCE_BYPASS_HOLD_FRAMES) {
+            let fe_before = suppressor.fe_calls();
+            let mut frame = if step % 2 == 0 {
+                below_frame
+            } else {
+                above_frame
+            };
+            bypass.process_frame(&mut frame, voice_mode, &mut suppressor);
+            bypass.record_gate_outcome(voice_mode, false);
+            assert!(
+                !bypass.bypassed,
+                "jitter around -52 dBFS must not re-enter bypass at step {step}"
+            );
+            assert_eq!(
+                suppressor.fe_calls() - fe_before,
+                1,
+                "jitter around -52 dBFS must invoke FastEnhancer once per frame at step {step}"
+            );
+        }
+
+        // 4) Even continuous -52.1 dBFS after wake must stay active during the hold window.
+        let mut wake_again = above_frame;
+        bypass.process_frame(&mut wake_again, voice_mode, &mut suppressor);
+        bypass.record_gate_outcome(voice_mode, false);
+        for step in 0..VAD_SILENCE_BYPASS_HOLD_FRAMES {
+            let fe_before = suppressor.fe_calls();
+            let mut frame = below_frame;
+            bypass.process_frame(&mut frame, voice_mode, &mut suppressor);
+            bypass.record_gate_outcome(voice_mode, false);
+            assert!(
+                !bypass.bypassed,
+                "must stay active during hold period after wake (step {step})"
+            );
+            assert_eq!(suppressor.fe_calls() - fe_before, 1);
+        }
+    }
+
+    #[test]
+    fn vad_silence_bypass_wake_with_single_deep_silence_preroll_warms_exact_one_frame() {
+        let voice_mode = Some(VoiceMode::Vad {
+            threshold_db: -40.0,
+        });
+        let deep_silence = [18_i16; FRAME_SAMPLES_10MS]; // ~ -65.2 dBFS (< -60 dBFS)
+        let wake_speech = [4000_i16; FRAME_SAMPLES_10MS]; // ~ -18.3 dBFS
+        let (_, deep_db) = compute_rms_and_db(&deep_silence);
+        assert!(deep_db < -60.0, "expected < -60 dBFS, got {deep_db:.2}");
+
+        let mut bypass = VadSilenceBypassState::new();
+        let mut suppressor = VoiceNoiseSuppressor::new(NoiseSuppressionMode::FastEnhancer);
+
+        // 1) Run 1.5 s of < -60 dBFS deep silence so internal FastEnhancer silence bypass
+        //    enters SilencePhase::Bypassed and VAD closed_frames reaches min threshold.
+        for _ in 0..VAD_SILENCE_BYPASS_MIN_CLOSED_FRAMES {
+            let mut frame = deep_silence;
+            bypass.process_frame(&mut frame, voice_mode, &mut suppressor);
+            bypass.record_gate_outcome(voice_mode, false);
+        }
+        assert!(!bypass.bypassed);
+        let fe_after_internal_bypass = suppressor.fe_calls();
+        assert!(
+            fe_after_internal_bypass < u64::from(VAD_SILENCE_BYPASS_MIN_CLOSED_FRAMES),
+            "internal -60 dBFS silence bypass should have engaged during 1.5 s of deep silence"
+        );
+
+        // 2) Single deep-silence frame enters VAD-aware bypass with preroll_len == 1.
+        let mut bypassed_frame = deep_silence;
+        bypass.process_frame(&mut bypassed_frame, voice_mode, &mut suppressor);
+        bypass.record_gate_outcome(voice_mode, false);
+        assert!(bypass.bypassed);
+        assert_eq!(bypass.preroll_len, 1);
+        assert!(bypassed_frame.iter().all(|&s| s == 0));
+        assert_eq!(suppressor.fe_calls(), fe_after_internal_bypass);
+
+        // 3) Wake immediately on speech: must unconditionally warm up ONLY the 1 accumulated
+        //    < -60 dBFS pre-roll frame via process_10ms (exiting internal SilencePhase::Bypassed)
+        //    plus the current frame = exactly 2 FastEnhancer calls.
+        let mut frame = wake_speech;
+        bypass.process_frame(&mut frame, voice_mode, &mut suppressor);
+        bypass.record_gate_outcome(voice_mode, true);
+        assert!(!bypass.bypassed);
+        assert_eq!(bypass.preroll_len, 0);
+        assert_eq!(
+            suppressor.fe_calls(),
+            fe_after_internal_bypass + 2,
+            "wake with preroll_len == 1 must run exactly 1 pre-roll frame + 1 current frame"
+        );
+    }
+
+    #[test]
+    fn desktop_mic_muted_and_ptt_preserve_apm_ns_in_webrtc_clean_mode() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+        // `ai_noise_suppression = false` -> `NoiseSuppressionMode::WebRtcClean`,
+        // where `vp.effective_apm_noise_suppression() == true`.
+        let audio_state = Arc::new(SharedAudioState::new(
+            VoiceMode::Vad {
+                threshold_db: -42.0,
+            },
+            false,
+            false,
+            1.0,
+            1.0,
+            false,
+        ));
+        let audio_metrics = Arc::new(AudioIoMetrics::new());
+        let audio_source = NativeAudioSource::new(
+            AudioSourceOptions::default(),
+            TARGET_SAMPLE_RATE,
+            1,
+            NATIVE_AUDIO_SOURCE_QUEUE_MS,
+        );
+        let mut loop_state = CaptureLoopState::new(&audio_state);
+        assert!(
+            loop_state.last_effective_apm_ns,
+            "WebRtcClean must start with effective_apm_ns = true"
+        );
+        assert!(audio_state.apm_applied_ns());
+
+        let mut phase = 0.0_f64;
+        let mut frame = [0_i16; FRAME_SAMPLES_10MS];
+        fill_synthetic_tone_pcm(
+            &mut phase,
+            SYNTHETIC_TONE_FREQ_HZ,
+            TARGET_SAMPLE_RATE,
+            0.25,
+            &mut frame,
+        );
+        process_and_publish_capture_frame(
+            &mut frame,
+            &audio_state,
+            &audio_metrics,
+            &audio_source,
+            rt.handle(),
+            &mut loop_state,
+        );
+        assert!(loop_state.last_effective_apm_ns);
+        assert!(audio_state.apm_applied_ns());
+
+        // Mute mic: Fast-path B must keep `effective_apm_ns == true` so WebRTC APM is not
+        // recreated (preserving AEC state) on mute/unmute.
+        audio_state.set_mic_muted(true);
+        for _ in 0..3 {
+            fill_synthetic_tone_pcm(
+                &mut phase,
+                SYNTHETIC_TONE_FREQ_HZ,
+                TARGET_SAMPLE_RATE,
+                0.25,
+                &mut frame,
+            );
+            process_and_publish_capture_frame(
+                &mut frame,
+                &audio_state,
+                &audio_metrics,
+                &audio_source,
+                rt.handle(),
+                &mut loop_state,
+            );
+            assert!(frame.iter().all(|&s| s == 0));
+        }
+        assert!(
+            loop_state.last_effective_apm_ns,
+            "mic_muted in WebRtcClean must not flip effective_apm_ns to false (recreating APM)"
+        );
+        assert!(audio_state.apm_applied_ns());
+
+        // Released PTT after hold must likewise preserve `effective_apm_ns == true`.
+        audio_state.set_mic_muted(false);
+        {
+            let mut vg = audio_state.voice_gate.lock().unwrap();
+            vg.set_mode(VoiceMode::PushToTalk { active: false });
+            vg.reset();
+        }
+        for _ in 0..3 {
+            fill_synthetic_tone_pcm(
+                &mut phase,
+                SYNTHETIC_TONE_FREQ_HZ,
+                TARGET_SAMPLE_RATE,
+                0.25,
+                &mut frame,
+            );
+            process_and_publish_capture_frame(
+                &mut frame,
+                &audio_state,
+                &audio_metrics,
+                &audio_source,
+                rt.handle(),
+                &mut loop_state,
+            );
+            assert!(frame.iter().all(|&s| s == 0));
+        }
+        assert!(
+            loop_state.last_effective_apm_ns,
+            "released PTT in WebRtcClean must not flip effective_apm_ns to false (recreating APM)"
+        );
+        assert!(audio_state.apm_applied_ns());
+    }
+
+    #[test]
+    fn stream_recovery_backoff_and_default_device_fallback() {
+        assert_eq!(stream_recovery_backoff(0), Duration::from_millis(200));
+        assert_eq!(stream_recovery_backoff(1), Duration::from_millis(500));
+        assert_eq!(stream_recovery_backoff(2), Duration::from_millis(1000));
+        assert_eq!(stream_recovery_backoff(3), Duration::from_millis(2000));
+        assert_eq!(stream_recovery_backoff(10), Duration::from_millis(2000));
+
+        let stop_flag = AtomicBool::new(false);
+        let mut waits = Vec::new();
+        let mut attempted_devices = Vec::new();
+
+        let recovered = reopen_failed_audio_stream_with_wait(
+            "capture",
+            Some("usb-mic-1"),
+            &stop_flag,
+            |d| {
+                waits.push(d);
+                true
+            },
+            |dev| {
+                attempted_devices.push(dev.map(str::to_owned));
+                if attempted_devices.len() < 3 {
+                    Err("device disconnected")
+                } else {
+                    Ok("recovered-stream")
+                }
+            },
+        );
+
+        assert_eq!(recovered, Some("recovered-stream"));
+        assert_eq!(
+            waits,
+            vec![
+                Duration::from_millis(200),
+                Duration::from_millis(500),
+                Duration::from_millis(1000),
+            ]
+        );
+        assert_eq!(
+            attempted_devices,
+            vec![Some("usb-mic-1".to_string()), None, None]
+        );
+
+        let stop_during_wait = AtomicBool::new(false);
+        let mut attempts_after_stop = 0usize;
+        let cancelled = reopen_failed_audio_stream_with_wait(
+            "playout",
+            Some("usb-headset"),
+            &stop_during_wait,
+            |_| {
+                stop_during_wait.store(true, Ordering::Release);
+                false
+            },
+            |_| -> Result<(), &str> {
+                attempts_after_stop += 1;
+                Ok(())
+            },
+        );
+        assert!(cancelled.is_none());
+        assert_eq!(attempts_after_stop, 0);
+    }
+
+    #[test]
+    fn adaptive_mixer_buffer_starts_at_20ms_and_ignores_rare_underruns() {
+        let mut buf = AdaptiveMixerBuffer::new();
+        assert_eq!(buf.target_frames(), 2);
+        assert_eq!(buf.target_samples(), TARGET_MIXER_BUFFER_SAMPLES);
+        assert_eq!(buf.target_samples(), FRAME_SAMPLES_10MS * 2);
+
+        let t0 = Instant::now();
+        assert!(!buf.record_underrun(t0));
+        assert!(!buf.record_underrun(t0 + Duration::from_secs(1)));
+        assert_eq!(buf.target_frames(), 2);
+
+        // Once the first two underruns age out of the 5 s window, another 1-2 rare underruns
+        // still must not trigger a step-up.
+        assert!(!buf.record_underrun(t0 + Duration::from_millis(6_100)));
+        assert!(!buf.record_underrun(t0 + Duration::from_secs(7)));
+        assert_eq!(buf.target_frames(), 2);
+        assert_eq!(buf.target_samples(), FRAME_SAMPLES_10MS * 2);
+    }
+
+    #[test]
+    fn adaptive_mixer_buffer_steps_up_20_to_30_to_40ms_with_cooldown_and_cap() {
+        let mut buf = AdaptiveMixerBuffer::new();
+        let t0 = Instant::now();
+
+        // First burst of 3 underruns within 5 s: 20 ms -> 30 ms.
+        assert!(!buf.record_underrun(t0));
+        assert!(!buf.record_underrun(t0 + Duration::from_millis(500)));
+        assert!(buf.record_underrun(t0 + Duration::from_secs(1)));
+        assert_eq!(buf.target_frames(), 3);
+        assert_eq!(buf.target_samples(), FRAME_SAMPLES_10MS * 3);
+
+        // Another burst inside the cooldown window must not jump immediately to 40 ms.
+        assert!(!buf.record_underrun(t0 + Duration::from_millis(1_500)));
+        assert!(!buf.record_underrun(t0 + Duration::from_secs(2)));
+        assert!(!buf.record_underrun(t0 + Duration::from_millis(2_500)));
+        assert_eq!(buf.target_frames(), 3);
+
+        // After cooldown elapses and the suppressed burst ages out of the 5 s window,
+        // a new burst steps up: 30 ms -> 40 ms.
+        let t_after_cooldown = t0 + Duration::from_secs(8);
+        assert!(!buf.record_underrun(t_after_cooldown));
+        assert!(!buf.record_underrun(t_after_cooldown + Duration::from_millis(300)));
+        assert!(buf.record_underrun(t_after_cooldown + Duration::from_millis(600)));
+        assert_eq!(buf.target_frames(), 4);
+        assert_eq!(buf.target_samples(), FRAME_SAMPLES_10MS * 4);
+        assert!(buf.target_samples() <= MAX_MIXER_BUFFER_SAMPLES);
+
+        // Further underruns after cooldown must respect the 40 ms ceiling.
+        let t_capped = t_after_cooldown + Duration::from_secs(6);
+        assert!(!buf.record_underruns(t_capped, 5));
+        assert_eq!(buf.target_frames(), 4);
+        assert_eq!(buf.target_samples(), FRAME_SAMPLES_10MS * 4);
+    }
+
+    #[test]
+    fn adaptive_mixer_buffer_steps_down_40_to_30_to_20ms_after_clean_playout() {
+        let mut buf = AdaptiveMixerBuffer::new();
+        let t0 = Instant::now();
+
+        // Raise to 40 ms (4 frames).
+        assert!(buf.record_underruns(t0, 3));
+        assert_eq!(buf.target_frames(), 3);
+        assert!(buf.record_underruns(t0 + Duration::from_secs(5), 3));
+        assert_eq!(buf.target_frames(), 4);
+
+        // 29.99 s of clean ticks is not enough; an underrun resets the clean counter.
+        for _ in 0..(ADAPTIVE_MIXER_CLEAN_STEP_DOWN_TICKS - 1) {
+            assert!(!buf.on_active_playout_tick());
+        }
+        assert_eq!(buf.target_frames(), 4);
+        assert!(!buf.record_underrun(t0 + Duration::from_secs(35)));
+
+        // Full 30 s of clean active ticks steps down: 40 ms -> 30 ms.
+        for _ in 0..(ADAPTIVE_MIXER_CLEAN_STEP_DOWN_TICKS - 1) {
+            assert!(!buf.on_active_playout_tick());
+        }
+        assert!(buf.on_active_playout_tick());
+        assert_eq!(buf.target_frames(), 3);
+
+        // Another 30 s of clean active ticks steps down: 30 ms -> 20 ms.
+        for _ in 0..(ADAPTIVE_MIXER_CLEAN_STEP_DOWN_TICKS - 1) {
+            assert!(!buf.on_active_playout_tick());
+        }
+        assert!(buf.on_active_playout_tick());
+        assert_eq!(buf.target_frames(), 2);
+
+        // Stays clamped at 20 ms floor.
+        for _ in 0..ADAPTIVE_MIXER_CLEAN_STEP_DOWN_TICKS {
+            assert!(!buf.on_active_playout_tick());
+        }
+        assert_eq!(buf.target_frames(), 2);
+    }
+
+    #[test]
+    fn adaptive_mixer_buffer_reset_restores_20ms_and_clears_history() {
+        let mut buf = AdaptiveMixerBuffer::new();
+        let t0 = Instant::now();
+
+        assert!(buf.record_underruns(t0, 3));
+        assert!(buf.record_underruns(t0 + Duration::from_secs(5), 3));
+        assert_eq!(buf.target_frames(), 4);
+
+        // Add partial underrun history before reset.
+        assert!(!buf.record_underrun(t0 + Duration::from_secs(6)));
+        assert!(!buf.record_underrun(t0 + Duration::from_secs(7)));
+
+        buf.reset();
+        assert_eq!(buf.target_frames(), 2);
+        assert_eq!(buf.target_samples(), TARGET_MIXER_BUFFER_SAMPLES);
+
+        // One underrun right after reset must not combine with pre-reset history.
+        assert!(!buf.record_underrun(t0 + Duration::from_secs(8)));
+        assert_eq!(buf.target_frames(), 2);
     }
 }

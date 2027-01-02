@@ -420,6 +420,7 @@ async fn handle_ws(mut socket: WebSocket, st: HarnessState) {
             }],
             online_user_ids: vec![st.user_id, st.peer_id],
             active_calls: Vec::new(),
+            negotiated_capabilities: Vec::new(),
         };
         let payload = serde_json::to_string(&ack).unwrap();
         if socket
@@ -779,6 +780,7 @@ async fn test_network_changed_noop_when_suspended_or_logged_out() {
     // Logged out: NetworkChanged must not spawn WS.
     runtime.send_command(CoreCommand::NetworkChanged {
         force_reconnect: true,
+        transport: rudis_proto::NetworkTransportClass::Unknown,
     });
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert_eq!(st.ws_ticket_calls.load(Ordering::SeqCst), 0);
@@ -804,6 +806,7 @@ async fn test_network_changed_noop_when_suspended_or_logged_out() {
     let conns_before = st.ws_connections.load(Ordering::SeqCst);
     runtime.send_command(CoreCommand::NetworkChanged {
         force_reconnect: true,
+        transport: rudis_proto::NetworkTransportClass::Unknown,
     });
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(st.ws_ticket_calls.load(Ordering::SeqCst), tickets_before);
@@ -871,6 +874,7 @@ async fn test_foreground_resume_and_network_changed_catchup() {
 
     runtime.send_command(CoreCommand::NetworkChanged {
         force_reconnect: true,
+        transport: rudis_proto::NetworkTransportClass::Unknown,
     });
     wait_for_snapshot(&runtime, |s| {
         s.ws_state == WsConnectionState::Connected
@@ -917,24 +921,46 @@ async fn test_outbox_async_fifo_drain_retryable_only_with_session_epoch() {
     });
     wait_for_snapshot(&runtime, |s| s.selected_chat_id == Some(st.chat_id)).await;
 
-    // Queue 3 failures: 503 (retryable), 400 (non-retryable), 503 (retryable).
+    // Stage 4 DiskOutbox enforces strict per-chat FIFO:
+    // 1) A permanent 4xx transitions to Failed(retryable=false) and does NOT block later entries.
+    // 2) A retryable 5xx head-of-line entry enters backoff (UI: Failed(retryable=true)) and keeps
+    //    subsequent entries in the same chat queued behind it (UI: Sending) until it succeeds.
+    {
+        let mut behaviors = st.send_behaviors.lock().unwrap();
+        behaviors.push(SendBehavior::Fail {
+            status: StatusCode::BAD_REQUEST,
+            code: ErrorCode::ValidationError,
+        });
+    }
+
+    runtime.send_command(CoreCommand::SendMessage {
+        chat_id: st.chat_id,
+        body: "perm-4xx".to_string(),
+        reply_to_id: None,
+        attachment_ids: Vec::new(),
+    });
+    wait_for_snapshot(&runtime, |s| {
+        s.outbox.len() == 1
+            && s.outbox[0].body == "perm-4xx"
+            && matches!(
+                s.outbox[0].status,
+                OutboxStatus::Failed {
+                    retryable: false,
+                    ..
+                }
+            )
+    })
+    .await;
+
     {
         let mut behaviors = st.send_behaviors.lock().unwrap();
         behaviors.push(SendBehavior::Fail {
             status: StatusCode::SERVICE_UNAVAILABLE,
             code: ErrorCode::InternalError,
         });
-        behaviors.push(SendBehavior::Fail {
-            status: StatusCode::BAD_REQUEST,
-            code: ErrorCode::ValidationError,
-        });
-        behaviors.push(SendBehavior::Fail {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            code: ErrorCode::InternalError,
-        });
     }
 
-    for body in ["first-5xx", "perm-4xx", "second-5xx"] {
+    for body in ["first-5xx", "second-5xx"] {
         runtime.send_command(CoreCommand::SendMessage {
             chat_id: st.chat_id,
             body: body.to_string(),
@@ -945,34 +971,32 @@ async fn test_outbox_async_fifo_drain_retryable_only_with_session_epoch() {
 
     let failed_snap = wait_for_snapshot(&runtime, |s| {
         s.outbox.len() == 3
-            && s.outbox
-                .iter()
-                .all(|o| matches!(o.status, OutboxStatus::Failed { .. }))
+            && matches!(
+                s.outbox[0].status,
+                OutboxStatus::Failed {
+                    retryable: false,
+                    ..
+                }
+            )
+            && matches!(
+                s.outbox[1].status,
+                OutboxStatus::Failed {
+                    retryable: true,
+                    ..
+                }
+            )
+            && matches!(s.outbox[2].status, OutboxStatus::Sending)
     })
     .await;
-    assert!(matches!(
-        failed_snap.outbox[0].status,
-        OutboxStatus::Failed {
-            retryable: true,
-            ..
-        }
-    ));
-    assert!(matches!(
-        failed_snap.outbox[1].status,
-        OutboxStatus::Failed {
-            retryable: false,
-            ..
-        }
-    ));
-    assert!(matches!(
-        failed_snap.outbox[2].status,
-        OutboxStatus::Failed {
-            retryable: true,
-            ..
-        }
-    ));
+    assert_eq!(failed_snap.outbox[0].body, "perm-4xx");
+    assert_eq!(failed_snap.outbox[1].body, "first-5xx");
+    assert_eq!(failed_snap.outbox[2].body, "second-5xx");
+    assert!(
+        st.received_send_bodies.lock().unwrap().is_empty(),
+        "strict per-chat FIFO must not dispatch second-5xx ahead of retryable head first-5xx"
+    );
 
-    // Suspend then resume -> triggers async FIFO drain of retryable entries only.
+    // Suspend then resume -> triggers async FIFO drain of retryable/queued entries only.
     runtime.send_command(CoreCommand::SetAppForeground(false));
     wait_for_snapshot(&runtime, |s| s.is_suspended).await;
     runtime.send_command(CoreCommand::SetAppForeground(true));

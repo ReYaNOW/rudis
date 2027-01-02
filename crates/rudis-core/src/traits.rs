@@ -9,6 +9,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use rudis_proto::{EffectiveNetworkMode, NetworkTransportClass};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::broadcast;
@@ -90,6 +91,36 @@ pub struct JoinParams {
     pub audio_out: Option<DeviceId>,
     pub camera: Option<DeviceId>,
     pub ai_noise_suppression: bool,
+    pub effective_mode: EffectiveNetworkMode,
+    pub probe_pending: bool,
+}
+
+/// Source kind of a remote media track published in a LiveKit room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteTrackKind {
+    Microphone,
+    Camera,
+    ScreenShare,
+    ScreenShareAudio,
+}
+
+/// Requested simulcast video quality layer for a remote video track subscription.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteVideoQuality {
+    Low,
+    Medium,
+    High,
+}
+
+/// Active tiled screen-share subscription parameters managed by `SurvivalVideoArbiter`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TileScreenSubscription {
+    pub sharer_id: Uuid,
+    pub max_w: u16,
+    pub max_h: u16,
+    pub budget_kbps: u16,
 }
 
 /// Target bounding resolution for screen sharing (aspect-preserving, even dimensions).
@@ -801,6 +832,7 @@ pub enum MediaEvent {
         screen_codec: Option<String>,
         screen_hw_encoder: Option<bool>,
         screen_bitrate_kbps: Option<u32>,
+        available_incoming_bitrate_kbps: Option<u32>,
     },
     PipelineTelemetry(CallPipelineTelemetry),
     AudioInputSwitched(Option<DeviceId>),
@@ -837,6 +869,27 @@ pub enum MediaEvent {
     RemoteScreenAudioChanged {
         user_id: Uuid,
         active: bool,
+    },
+    RemoteTrackPublished {
+        user_id: Uuid,
+        source: RemoteTrackKind,
+        track_sid: String,
+        width: u32,
+        height: u32,
+        fps: u32,
+    },
+    RemoteTrackUnpublished {
+        user_id: Uuid,
+        source: RemoteTrackKind,
+        track_sid: String,
+    },
+    ParticipantDisconnected {
+        user_id: Uuid,
+    },
+    RoomDataReceived {
+        sender_id: Uuid,
+        topic: String,
+        payload: Vec<u8>,
     },
     Error(String),
 }
@@ -961,6 +1014,47 @@ pub trait MediaEngine: Send + Sync + 'static {
         Ok(())
     }
 
+    fn set_network_profile(
+        &self,
+        _mode: EffectiveNetworkMode,
+        _transport: NetworkTransportClass,
+        _probe_pending: bool,
+    ) -> Result<(), MediaEngineError> {
+        Ok(())
+    }
+
+    fn set_remote_track_subscription(
+        &self,
+        _user_id: Uuid,
+        _track_sid: &str,
+        _subscribed: bool,
+        _quality: Option<RemoteVideoQuality>,
+        _disable_fec: bool,
+    ) -> Result<(), MediaEngineError> {
+        Ok(())
+    }
+
+    fn set_tile_screen_subscription(
+        &self,
+        _sub: Option<TileScreenSubscription>,
+    ) -> Result<(), MediaEngineError> {
+        Ok(())
+    }
+
+    fn send_room_data(
+        &self,
+        _topic: &str,
+        _payload: Vec<u8>,
+        _reliable: bool,
+        _destination_identities: Vec<Uuid>,
+    ) -> Result<(), MediaEngineError> {
+        Ok(())
+    }
+
+    fn set_hw_h264_disabled(&self, _disabled: bool) -> Result<(), MediaEngineError> {
+        Ok(())
+    }
+
     fn subscribe_events(&self) -> broadcast::Receiver<MediaEvent>;
     fn poll_video_frames(&self, sink: &mut dyn FrameSink);
 }
@@ -991,6 +1085,36 @@ pub trait StateStorage: Send + Sync + 'static {
     /// Returns `true` if a file exists at `rel_path` without requiring callers to inspect bytes.
     fn exists_file(&self, rel_path: &str) -> bool {
         matches!(self.read_file(rel_path), Ok(Some(_)))
+    }
+}
+
+/// Streaming partial-file storage for resumable downloads and uploads.
+///
+/// Implementations append chunks directly to `.part` files without rewriting
+/// the whole file on each chunk, and persist final files and metadata atomically.
+pub trait PartFileStorage: Send + Sync + std::fmt::Debug + 'static {
+    /// Returns the current byte length of the partial file for `key`, or `0` if absent.
+    fn file_len(&self, key: &str) -> Result<u64, StorageError>;
+    /// Appends `chunk` to the partial file for `key` and returns the new total byte length.
+    fn append_chunk(&self, key: &str, chunk: &[u8]) -> Result<u64, StorageError>;
+    /// Truncates the partial file for `key` to `len` bytes.
+    fn truncate(&self, key: &str, len: u64) -> Result<(), StorageError>;
+    /// Reads up to `buf.len()` bytes starting at `offset` from the partial file for `key`.
+    /// Returns `0` at EOF or when the partial file does not exist.
+    fn read_chunk(&self, key: &str, offset: u64, buf: &mut [u8]) -> Result<usize, StorageError>;
+    /// Atomically moves the partial file for `key` to `dest_rel_path` and clears sidecar metadata.
+    fn commit_atomic(&self, key: &str, dest_rel_path: &str) -> Result<(), StorageError>;
+    /// Removes the partial file and any sidecar metadata for `key`.
+    fn delete_part(&self, key: &str) -> Result<(), StorageError>;
+    /// Reads sidecar metadata bytes for `key`, if present.
+    fn read_meta(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError>;
+    /// Atomically writes sidecar metadata bytes for `key`.
+    fn write_meta(&self, key: &str, bytes: &[u8]) -> Result<(), StorageError>;
+    /// Removes all partial files and sidecar metadata (e.g. `.parts/` contents).
+    ///
+    /// Implementations should treat a missing or empty `.parts/` directory as a clean no-op.
+    fn clear_all(&self) -> Result<(), StorageError> {
+        Ok(())
     }
 }
 
@@ -1151,6 +1275,33 @@ impl UiWaker for CountingUiWaker {
     }
 }
 
+/// Recorded `MediaEngine::set_network_profile` call on [`MockMediaEngine`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MockNetworkProfileCall {
+    pub mode: EffectiveNetworkMode,
+    pub transport: NetworkTransportClass,
+    pub probe_pending: bool,
+}
+
+/// Recorded `MediaEngine::set_remote_track_subscription` call on [`MockMediaEngine`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MockTrackSubscriptionCall {
+    pub user_id: Uuid,
+    pub track_sid: String,
+    pub subscribed: bool,
+    pub quality: Option<RemoteVideoQuality>,
+    pub disable_fec: bool,
+}
+
+/// Recorded `MediaEngine::send_room_data` call on [`MockMediaEngine`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MockRoomDataCall {
+    pub topic: String,
+    pub payload: Vec<u8>,
+    pub reliable: bool,
+    pub destination_identities: Vec<Uuid>,
+}
+
 #[derive(Debug)]
 struct MockMediaState {
     audio_inputs: Vec<MediaDevice>,
@@ -1175,6 +1326,13 @@ struct MockMediaState {
     selected_camera: Option<DeviceId>,
     frames: Vec<UiVideoFrame>,
     fail_join_error: Option<String>,
+    fail_camera_error: Option<String>,
+    network_profile_calls: Vec<MockNetworkProfileCall>,
+    track_subscription_calls: Vec<MockTrackSubscriptionCall>,
+    tile_screen_subscriptions: Vec<Option<TileScreenSubscription>>,
+    room_data_calls: Vec<MockRoomDataCall>,
+    hw_h264_disabled_calls: Vec<bool>,
+    hw_h264_disabled: bool,
 }
 
 impl Default for MockMediaState {
@@ -1202,6 +1360,13 @@ impl Default for MockMediaState {
             selected_camera: None,
             frames: Vec::new(),
             fail_join_error: None,
+            fail_camera_error: None,
+            network_profile_calls: Vec::new(),
+            track_subscription_calls: Vec::new(),
+            tile_screen_subscriptions: Vec::new(),
+            room_data_calls: Vec::new(),
+            hw_h264_disabled_calls: Vec::new(),
+            hw_h264_disabled: false,
         }
     }
 }
@@ -1226,6 +1391,12 @@ pub struct MockMediaSnapshot {
     pub ai_noise_suppression: bool,
     pub peer_volumes: HashMap<Uuid, f32>,
     pub camera_enabled: bool,
+    pub network_profile_calls: Vec<MockNetworkProfileCall>,
+    pub track_subscription_calls: Vec<MockTrackSubscriptionCall>,
+    pub tile_screen_subscriptions: Vec<Option<TileScreenSubscription>>,
+    pub room_data_calls: Vec<MockRoomDataCall>,
+    pub hw_h264_disabled_calls: Vec<bool>,
+    pub hw_h264_disabled: bool,
 }
 
 /// In-memory [`MediaEngine`] implementation for unit, core, UI, and headless tests.
@@ -1267,6 +1438,11 @@ impl MockMediaEngine {
         st.fail_join_error = error;
     }
 
+    pub fn set_fail_camera(&self, error: Option<String>) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.fail_camera_error = error;
+    }
+
     pub fn emit_event(&self, event: MediaEvent) {
         let _ = self.events_tx.send(event);
     }
@@ -1274,6 +1450,15 @@ impl MockMediaEngine {
     pub fn set_video_frames(&self, frames: Vec<UiVideoFrame>) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.frames = frames;
+    }
+
+    pub fn clear_recorded_calls(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.network_profile_calls.clear();
+        st.track_subscription_calls.clear();
+        st.tile_screen_subscriptions.clear();
+        st.room_data_calls.clear();
+        st.hw_h264_disabled_calls.clear();
     }
 
     pub fn snapshot(&self) -> MockMediaSnapshot {
@@ -1296,6 +1481,12 @@ impl MockMediaEngine {
             ai_noise_suppression: st.ai_noise_suppression,
             peer_volumes: st.peer_volumes.clone(),
             camera_enabled: st.camera_enabled,
+            network_profile_calls: st.network_profile_calls.clone(),
+            track_subscription_calls: st.track_subscription_calls.clone(),
+            tile_screen_subscriptions: st.tile_screen_subscriptions.clone(),
+            room_data_calls: st.room_data_calls.clone(),
+            hw_h264_disabled_calls: st.hw_h264_disabled_calls.clone(),
+            hw_h264_disabled: st.hw_h264_disabled,
         }
     }
 }
@@ -1481,10 +1672,80 @@ impl MediaEngine for MockMediaEngine {
         device_id: Option<DeviceId>,
     ) -> Result<(), MediaEngineError> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if enabled && let Some(err) = &st.fail_camera_error {
+            return Err(MediaEngineError::OperationFailed(err.clone()));
+        }
         st.camera_enabled = enabled;
         if device_id.is_some() {
             st.selected_camera = device_id;
         }
+        Ok(())
+    }
+
+    fn set_network_profile(
+        &self,
+        mode: EffectiveNetworkMode,
+        transport: NetworkTransportClass,
+        probe_pending: bool,
+    ) -> Result<(), MediaEngineError> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.network_profile_calls.push(MockNetworkProfileCall {
+            mode,
+            transport,
+            probe_pending,
+        });
+        Ok(())
+    }
+
+    fn set_remote_track_subscription(
+        &self,
+        user_id: Uuid,
+        track_sid: &str,
+        subscribed: bool,
+        quality: Option<RemoteVideoQuality>,
+        disable_fec: bool,
+    ) -> Result<(), MediaEngineError> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.track_subscription_calls.push(MockTrackSubscriptionCall {
+            user_id,
+            track_sid: track_sid.to_string(),
+            subscribed,
+            quality,
+            disable_fec,
+        });
+        Ok(())
+    }
+
+    fn set_tile_screen_subscription(
+        &self,
+        sub: Option<TileScreenSubscription>,
+    ) -> Result<(), MediaEngineError> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.tile_screen_subscriptions.push(sub);
+        Ok(())
+    }
+
+    fn send_room_data(
+        &self,
+        topic: &str,
+        payload: Vec<u8>,
+        reliable: bool,
+        destination_identities: Vec<Uuid>,
+    ) -> Result<(), MediaEngineError> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.room_data_calls.push(MockRoomDataCall {
+            topic: topic.to_string(),
+            payload,
+            reliable,
+            destination_identities,
+        });
+        Ok(())
+    }
+
+    fn set_hw_h264_disabled(&self, disabled: bool) -> Result<(), MediaEngineError> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.hw_h264_disabled = disabled;
+        st.hw_h264_disabled_calls.push(disabled);
         Ok(())
     }
 
@@ -1650,5 +1911,218 @@ impl SecretStore for InMemorySecretStore {
         let mut map = self.secrets.lock().unwrap_or_else(|e| e.into_inner());
         map.remove(key);
         Ok(())
+    }
+}
+
+fn validate_part_key(key: &str) -> Result<String, StorageError> {
+    if key.is_empty()
+        || key == "."
+        || key == ".."
+        || key.contains('/')
+        || key.contains('\\')
+        || key.contains('\0')
+        || key.contains(':')
+        || key.chars().any(char::is_control)
+    {
+        return Err(StorageError::InvalidPath(key.to_string()));
+    }
+    Ok(key.to_string())
+}
+
+/// In-memory [`PartFileStorage`] implementation for tests and default runtime configuration.
+#[derive(Debug, Default)]
+pub struct MemoryPartFileStorage {
+    parts: Mutex<BTreeMap<String, Vec<u8>>>,
+    metas: Mutex<BTreeMap<String, Vec<u8>>>,
+    committed: Mutex<BTreeMap<String, Vec<u8>>>,
+}
+
+impl MemoryPartFileStorage {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Reads bytes committed via [`PartFileStorage::commit_atomic`] at `dest_rel_path`.
+    #[must_use]
+    pub fn read_committed(&self, dest_rel_path: &str) -> Option<Vec<u8>> {
+        let key = normalize_rel_path(dest_rel_path, false).ok()?;
+        let map = self.committed.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&key).cloned()
+    }
+}
+
+impl PartFileStorage for MemoryPartFileStorage {
+    fn file_len(&self, key: &str) -> Result<u64, StorageError> {
+        let k = validate_part_key(key)?;
+        let parts = self.parts.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(parts.get(&k).map_or(0, |b| b.len() as u64))
+    }
+
+    fn append_chunk(&self, key: &str, chunk: &[u8]) -> Result<u64, StorageError> {
+        let k = validate_part_key(key)?;
+        let mut parts = self.parts.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = parts.entry(k).or_default();
+        entry.extend_from_slice(chunk);
+        Ok(entry.len() as u64)
+    }
+
+    fn truncate(&self, key: &str, len: u64) -> Result<(), StorageError> {
+        let k = validate_part_key(key)?;
+        let target = usize::try_from(len)
+            .map_err(|_| StorageError::Io("truncate length overflows usize".to_string()))?;
+        let mut parts = self.parts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(buf) = parts.get_mut(&k) {
+            buf.truncate(target);
+        } else if target > 0 {
+            parts.insert(k, vec![0u8; target]);
+        }
+        Ok(())
+    }
+
+    fn read_chunk(&self, key: &str, offset: u64, buf: &mut [u8]) -> Result<usize, StorageError> {
+        let k = validate_part_key(key)?;
+        let parts = self.parts.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(data) = parts.get(&k) else {
+            return Ok(0);
+        };
+        let Ok(start) = usize::try_from(offset) else {
+            return Ok(0);
+        };
+        if start >= data.len() || buf.is_empty() {
+            return Ok(0);
+        }
+        let n = (data.len() - start).min(buf.len());
+        buf[..n].copy_from_slice(&data[start..start + n]);
+        Ok(n)
+    }
+
+    fn commit_atomic(&self, key: &str, dest_rel_path: &str) -> Result<(), StorageError> {
+        let k = validate_part_key(key)?;
+        let dest = normalize_rel_path(dest_rel_path, false)?;
+        let bytes = {
+            let mut parts = self.parts.lock().unwrap_or_else(|e| e.into_inner());
+            parts
+                .remove(&k)
+                .ok_or_else(|| StorageError::Io(format!("part file not found: {k}")))?
+        };
+        {
+            let mut metas = self.metas.lock().unwrap_or_else(|e| e.into_inner());
+            metas.remove(&k);
+        }
+        let mut committed = self.committed.lock().unwrap_or_else(|e| e.into_inner());
+        committed.insert(dest, bytes);
+        Ok(())
+    }
+
+    fn delete_part(&self, key: &str) -> Result<(), StorageError> {
+        let k = validate_part_key(key)?;
+        {
+            let mut parts = self.parts.lock().unwrap_or_else(|e| e.into_inner());
+            parts.remove(&k);
+        }
+        {
+            let mut metas = self.metas.lock().unwrap_or_else(|e| e.into_inner());
+            metas.remove(&k);
+        }
+        Ok(())
+    }
+
+    fn read_meta(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        let k = validate_part_key(key)?;
+        let metas = self.metas.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(metas.get(&k).cloned())
+    }
+
+    fn write_meta(&self, key: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        let k = validate_part_key(key)?;
+        let mut metas = self.metas.lock().unwrap_or_else(|e| e.into_inner());
+        metas.insert(k, bytes.to_vec());
+        Ok(())
+    }
+
+    fn clear_all(&self) -> Result<(), StorageError> {
+        {
+            let mut parts = self.parts.lock().unwrap_or_else(|e| e.into_inner());
+            parts.clear();
+        }
+        {
+            let mut metas = self.metas.lock().unwrap_or_else(|e| e.into_inner());
+            metas.clear();
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod part_storage_tests {
+    use super::*;
+
+    #[test]
+    fn part_file_storage_append_truncate_and_atomic_commit() {
+        let storage = MemoryPartFileStorage::new();
+        let key = "att-123";
+        assert_eq!(storage.file_len(key).unwrap(), 0);
+        assert_eq!(storage.read_meta(key).unwrap(), None);
+
+        storage.write_meta(key, br#"{"etag":"abc"}"#).unwrap();
+        assert_eq!(
+            storage.read_meta(key).unwrap().as_deref(),
+            Some(br#"{"etag":"abc"}"#.as_slice())
+        );
+
+        assert_eq!(storage.append_chunk(key, b"hello ").unwrap(), 6);
+        assert_eq!(storage.append_chunk(key, b"world!").unwrap(), 12);
+        assert_eq!(storage.file_len(key).unwrap(), 12);
+
+        let mut buf = [0u8; 5];
+        assert_eq!(storage.read_chunk(key, 6, &mut buf).unwrap(), 5);
+        assert_eq!(&buf, b"world");
+
+        storage.truncate(key, 5).unwrap();
+        assert_eq!(storage.file_len(key).unwrap(), 5);
+        storage.append_chunk(key, b"-rudis").unwrap();
+
+        storage
+            .commit_atomic(key, "cache/attachments/att-123.bin")
+            .unwrap();
+        assert_eq!(storage.file_len(key).unwrap(), 0);
+        assert_eq!(storage.read_meta(key).unwrap(), None);
+        assert_eq!(
+            storage.read_committed("cache/attachments/att-123.bin"),
+            Some(b"hello-rudis".to_vec())
+        );
+
+        // Invalid keys / traversal paths must be rejected.
+        assert!(storage.append_chunk("../escape", b"x").is_err());
+        assert!(storage.commit_atomic(key, "../escape").is_err());
+    }
+
+    #[test]
+    fn part_file_storage_clear_all_removes_parts_and_metas_and_handles_empty() {
+        let storage = MemoryPartFileStorage::new();
+        storage.clear_all().unwrap();
+
+        storage.append_chunk("att-1", b"partial-1").unwrap();
+        storage.write_meta("att-1", br#"{"etag":"e1"}"#).unwrap();
+        storage.append_chunk("att-2", b"partial-2").unwrap();
+        storage.write_meta("att-2", br#"{"etag":"e2"}"#).unwrap();
+        storage.append_chunk("att-committed", b"final").unwrap();
+        storage
+            .commit_atomic("att-committed", "cache/attachments/att-committed.bin")
+            .unwrap();
+
+        storage.clear_all().unwrap();
+
+        assert_eq!(storage.file_len("att-1").unwrap(), 0);
+        assert_eq!(storage.read_meta("att-1").unwrap(), None);
+        assert_eq!(storage.file_len("att-2").unwrap(), 0);
+        assert_eq!(storage.read_meta("att-2").unwrap(), None);
+        assert_eq!(
+            storage.read_committed("cache/attachments/att-committed.bin"),
+            Some(b"final".to_vec())
+        );
+
+        storage.clear_all().unwrap();
     }
 }

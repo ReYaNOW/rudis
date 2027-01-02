@@ -434,18 +434,24 @@ impl SettingsModalState {
             .is_some_and(|r| rect_contains(r, x, y))
             && (!snapshot.audio_inputs.is_empty() || snapshot.mic_test_active)
         {
-            actions.push(UiAction::Core(CoreCommand::SetMicTest(
-                !snapshot.mic_test_active,
-            )));
+            let next = !snapshot.mic_test_active;
+            self.mic_test_requested = next;
+            if next {
+                self.mic_test_stop_sent = false;
+            }
+            actions.push(UiAction::Core(CoreCommand::SetMicTest(next)));
         } else if self
             .layout
             .camera_preview_rect
             .is_some_and(|r| rect_contains(r, x, y))
             && (!snapshot.cameras.is_empty() || snapshot.camera_preview_active)
         {
-            actions.push(UiAction::Core(CoreCommand::SetCameraPreview(
-                !snapshot.camera_preview_active,
-            )));
+            let next = !snapshot.camera_preview_active;
+            self.preview_requested = next;
+            if next {
+                self.preview_stop_sent = false;
+            }
+            actions.push(UiAction::Core(CoreCommand::SetCameraPreview(next)));
         }
     }
 

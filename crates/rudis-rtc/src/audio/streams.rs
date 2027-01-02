@@ -2,7 +2,7 @@
 //! stateful Catmull-Rom resampling, and playout clock-drift control.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,8 +19,8 @@ use super::{
 };
 use cpal::traits::DeviceTrait;
 
-/// Base software playout target latency in milliseconds (20 ms).
-const PLAYOUT_TARGET_MS: f32 = 20.0;
+/// Base software playout target latency in milliseconds (15 ms).
+const PLAYOUT_TARGET_MS: f32 = 15.0;
 /// Base software playout maximum queue latency in milliseconds (50 ms).
 const PLAYOUT_MAX_MS: f32 = 50.0;
 /// Extra headroom above the base target when `BufferSize::Default` adapts to a larger OS callback.
@@ -31,7 +31,7 @@ const CAPTURE_DOWNMIX_CHUNK: usize = 128;
 const CAPTURE_RESAMPLE_BUF: usize = 1024;
 
 /// Build a preferred `StreamConfig` for capture/playout, selecting a 10–20 ms `BufferSize`
-/// on Windows WASAPI before converting `SupportedStreamConfig`.
+/// on Windows WASAPI and macOS CoreAudio before converting `SupportedStreamConfig`.
 pub fn preferred_stream_config(
     supported: cpal::SupportedStreamConfig,
 ) -> (StreamConfig, SampleFormat) {
@@ -41,7 +41,7 @@ pub fn preferred_stream_config(
     if config.sample_rate.0 == 0 {
         config.sample_rate = SampleRate(TARGET_SAMPLE_RATE);
     }
-    if cfg!(target_os = "windows") {
+    if cfg!(any(target_os = "windows", target_os = "macos")) {
         config.buffer_size = select_cpal_buffer_size(config.sample_rate.0, &supported_buf);
     }
     (config, format)
@@ -57,7 +57,9 @@ where
     match build_and_play(config) {
         Ok(stream) => Ok((stream, config.buffer_size)),
         Err(err) => {
-            if cfg!(target_os = "windows") && matches!(config.buffer_size, BufferSize::Fixed(_)) {
+            if cfg!(any(target_os = "windows", target_os = "macos"))
+                && matches!(config.buffer_size, BufferSize::Fixed(_))
+            {
                 tracing::warn!(
                     "cpal stream open/play failed with {:?} ({err}); retrying once with BufferSize::Default",
                     config.buffer_size
@@ -243,6 +245,7 @@ pub struct AudioInputStream {
     ring: Arc<SpscRingI16>,
     wake: Arc<AudioWakeSignal>,
     observed_cb_ms_bits: Arc<AtomicU32>,
+    stream_failed: Arc<AtomicBool>,
 }
 
 impl AudioInputStream {
@@ -286,6 +289,7 @@ impl AudioInputStream {
         metrics: Option<Arc<AudioIoMetrics>>,
     ) -> Result<Self, MediaEngineError> {
         let observed_cb_ms_bits = Arc::new(AtomicU32::new(f32::NAN.to_bits()));
+        let stream_failed = Arc::new(AtomicBool::new(false));
 
         #[cfg(target_os = "linux")]
         {
@@ -313,15 +317,34 @@ impl AudioInputStream {
                     ring: Arc::clone(&ring),
                     wake: Arc::clone(&wake),
                     observed_cb_ms_bits: Arc::clone(&observed_cb_ms_bits),
+                    stream_failed: Arc::clone(&stream_failed),
                 }),
                 |err| matches!(err, crate::pulse_linux::PulseError::Unavailable(_)),
                 MediaEngineError::from,
-                || Self::open_cpal(device_id, sink, ring, wake, observed_cb_ms_bits, metrics),
+                || {
+                    Self::open_cpal(
+                        device_id,
+                        sink,
+                        ring,
+                        wake,
+                        observed_cb_ms_bits,
+                        stream_failed,
+                        metrics,
+                    )
+                },
             )
         }
         #[cfg(not(target_os = "linux"))]
         {
-            Self::open_cpal(device_id, sink, ring, wake, observed_cb_ms_bits, metrics)
+            Self::open_cpal(
+                device_id,
+                sink,
+                ring,
+                wake,
+                observed_cb_ms_bits,
+                stream_failed,
+                metrics,
+            )
         }
     }
 
@@ -331,6 +354,7 @@ impl AudioInputStream {
         ring: Arc<SpscRingI16>,
         wake: Arc<AudioWakeSignal>,
         observed_cb_ms_bits: Arc<AtomicU32>,
+        stream_failed: Arc<AtomicBool>,
         metrics: Option<Arc<AudioIoMetrics>>,
     ) -> Result<Self, MediaEngineError> {
         let device = resolve_input_device(device_id)?;
@@ -342,6 +366,7 @@ impl AudioInputStream {
         let src_channels = usize::from(config.channels).max(1);
 
         let (stream, _) = open_cpal_stream_with_buffer_fallback(&config, |cfg| {
+            stream_failed.store(false, Ordering::Release);
             let mut processor = CpalCaptureProcessor {
                 src_rate,
                 src_channels,
@@ -352,10 +377,16 @@ impl AudioInputStream {
                 observed_cb_ms_bits: Arc::clone(&observed_cb_ms_bits),
             };
             let err_metrics = metrics.clone();
-            let err_fn = move |_| {
-                if let Some(m) = err_metrics.as_ref() {
-                    m.audio_backend_errors.fetch_add(1, Ordering::Relaxed);
-                }
+            let err_failed = Arc::clone(&stream_failed);
+            let err_wake = Arc::clone(&wake);
+            let err_fn = move |err: cpal::StreamError| {
+                handle_cpal_stream_error(
+                    "input",
+                    &err,
+                    &err_failed,
+                    &err_wake,
+                    err_metrics.as_deref(),
+                );
             };
 
             let stream = match sample_format {
@@ -405,7 +436,15 @@ impl AudioInputStream {
             ring,
             wake,
             observed_cb_ms_bits,
+            stream_failed,
         })
+    }
+
+    /// Returns `true` if the underlying audio backend reported a stream error
+    /// (for example, device hot-unplug on Windows/macOS).
+    #[must_use]
+    pub fn is_failed(&self) -> bool {
+        self.stream_failed.load(Ordering::Acquire)
     }
 
     /// Pops a full `out.len()` frame from the SPSC ring if available.
@@ -464,15 +503,30 @@ impl Drop for AudioInputStream {
     }
 }
 
+fn handle_cpal_stream_error(
+    kind: &'static str,
+    err: &dyn std::fmt::Display,
+    stream_failed: &AtomicBool,
+    wake: &AudioWakeSignal,
+    metrics: Option<&AudioIoMetrics>,
+) {
+    if let Some(m) = metrics {
+        m.audio_backend_errors.fetch_add(1, Ordering::Relaxed);
+    }
+    if !stream_failed.swap(true, Ordering::AcqRel) {
+        tracing::warn!("cpal {kind} stream error (marking stream failed): {err}");
+    }
+    wake.notify_rt();
+}
+
 fn effective_cpal_target_and_max_ms(
     used_default_buffer: bool,
     observed_cb_ms: Option<f32>,
 ) -> (f32, f32) {
-    let target_ms = if used_default_buffer {
-        observed_cb_ms.map_or(PLAYOUT_TARGET_MS, |cb| PLAYOUT_TARGET_MS.max(cb + 10.0))
-    } else {
-        PLAYOUT_TARGET_MS
-    };
+    let headroom_ms = if used_default_buffer { 10.0 } else { 5.0 };
+    let target_ms = observed_cb_ms.map_or(PLAYOUT_TARGET_MS, |cb| {
+        PLAYOUT_TARGET_MS.max(cb + headroom_ms)
+    });
     let max_ms = PLAYOUT_MAX_MS.max(target_ms + 30.0);
     (target_ms, max_ms)
 }
@@ -512,6 +566,7 @@ pub struct AudioOutputStream {
     inner: OutputStreamInner,
     wake: Arc<AudioWakeSignal>,
     observed_cb_ms_bits: Arc<AtomicU32>,
+    stream_failed: Arc<AtomicBool>,
 }
 
 impl AudioOutputStream {
@@ -531,12 +586,14 @@ impl AudioOutputStream {
     ) -> Result<Self, MediaEngineError> {
         let wake = wake.unwrap_or_else(|| Arc::new(AudioWakeSignal::new()));
         let observed_cb_ms_bits = Arc::new(AtomicU32::new(f32::NAN.to_bits()));
+        let stream_failed = Arc::new(AtomicBool::new(false));
 
         #[cfg(target_os = "linux")]
         {
             // PulseAudio holds ~20 ms (`tlength = 1920`, `prebuf = 960`, `minreq = 960`),
-            // so keep the SW ring tight at 20 ms target / 50 ms max.
-            let target_samples = FRAME_SAMPLES_10MS * 2;
+            // so keep the SW ring tight at 15 ms target / 50 ms max.
+            let target_samples =
+                playout_samples_for_ms(TARGET_SAMPLE_RATE, 1, PLAYOUT_TARGET_MS.ceil() as usize);
             let max_samples = FRAME_SAMPLES_10MS * 5;
             let ring = Arc::new(SpscRingI16::with_capacity(max_samples));
             let ring_cb = Arc::clone(&ring);
@@ -583,15 +640,16 @@ impl AudioOutputStream {
                     },
                     wake: Arc::clone(&wake),
                     observed_cb_ms_bits: Arc::clone(&observed_cb_ms_bits),
+                    stream_failed: Arc::clone(&stream_failed),
                 }),
                 |err| matches!(err, crate::pulse_linux::PulseError::Unavailable(_)),
                 MediaEngineError::from,
-                || Self::open_cpal(device_id, wake, observed_cb_ms_bits, metrics),
+                || Self::open_cpal(device_id, wake, observed_cb_ms_bits, stream_failed, metrics),
             )
         }
         #[cfg(not(target_os = "linux"))]
         {
-            Self::open_cpal(device_id, wake, observed_cb_ms_bits, metrics)
+            Self::open_cpal(device_id, wake, observed_cb_ms_bits, stream_failed, metrics)
         }
     }
 
@@ -599,6 +657,7 @@ impl AudioOutputStream {
         device_id: Option<&str>,
         wake: Arc<AudioWakeSignal>,
         observed_cb_ms_bits: Arc<AtomicU32>,
+        stream_failed: Arc<AtomicBool>,
         metrics: Option<Arc<AudioIoMetrics>>,
     ) -> Result<Self, MediaEngineError> {
         let device = resolve_output_device(device_id)?;
@@ -616,15 +675,22 @@ impl AudioOutputStream {
         let ring = Arc::new(SpscRingF32::with_capacity(ring_cap));
 
         let (stream, actual_buf_size) = open_cpal_stream_with_buffer_fallback(&config, |cfg| {
+            stream_failed.store(false, Ordering::Release);
             let ring_cb = Arc::clone(&ring);
             let wake_cb = Arc::clone(&wake);
             let metrics_cb = metrics.clone();
             let cb_ms_bits = Arc::clone(&observed_cb_ms_bits);
             let err_metrics = metrics.clone();
-            let err_fn = move |_| {
-                if let Some(m) = err_metrics.as_ref() {
-                    m.audio_backend_errors.fetch_add(1, Ordering::Relaxed);
-                }
+            let err_failed = Arc::clone(&stream_failed);
+            let err_wake = Arc::clone(&wake);
+            let err_fn = move |err: cpal::StreamError| {
+                handle_cpal_stream_error(
+                    "output",
+                    &err,
+                    &err_failed,
+                    &err_wake,
+                    err_metrics.as_deref(),
+                );
             };
 
             let stream = match sample_format {
@@ -710,7 +776,15 @@ impl AudioOutputStream {
             },
             wake,
             observed_cb_ms_bits,
+            stream_failed,
         })
+    }
+
+    /// Returns `true` if the underlying audio backend reported a stream error
+    /// (for example, device hot-unplug on Windows/macOS).
+    #[must_use]
+    pub fn is_failed(&self) -> bool {
+        self.stream_failed.load(Ordering::Acquire)
     }
 
     /// Returns true when the internal playout queue already holds at least the target latency
@@ -960,12 +1034,17 @@ mod tests {
 
     #[test]
     fn adaptive_cpal_floor_raises_target_for_large_default_callbacks() {
-        // Fixed buffer always stays at 20 ms / 50 ms regardless of callback observation.
+        // Fixed buffer adapts to large observed callbacks with 5 ms headroom.
         assert_eq!(
             effective_cpal_target_and_max_ms(false, Some(30.0)),
-            (20.0, 50.0)
+            (35.0, 65.0)
         );
-        // Default buffer with small callback stays at 20 ms / 50 ms.
+        // Default buffer with small callback stays at 15 ms / 50 ms.
+        assert_eq!(
+            effective_cpal_target_and_max_ms(true, Some(5.0)),
+            (15.0, 50.0)
+        );
+        // Default buffer with 10 ms callback raises target to 20 ms while max stays 50 ms.
         assert_eq!(
             effective_cpal_target_and_max_ms(true, Some(10.0)),
             (20.0, 50.0)
@@ -975,6 +1054,54 @@ mod tests {
             effective_cpal_target_and_max_ms(true, Some(25.0)),
             (35.0, 65.0)
         );
+    }
+
+    #[test]
+    fn fixed_buffer_adapts_target_and_max_for_large_observed_callbacks() {
+        assert_eq!(effective_cpal_target_and_max_ms(false, None), (15.0, 50.0));
+        assert_eq!(
+            effective_cpal_target_and_max_ms(false, Some(10.0)),
+            (15.0, 50.0)
+        );
+        let (target_ms, max_ms) = effective_cpal_target_and_max_ms(false, Some(20.0));
+        assert!(
+            target_ms >= 25.0,
+            "expected fixed-buffer target >= 25.0 ms for 20 ms callback, got {target_ms}"
+        );
+        assert!(
+            max_ms > target_ms,
+            "expected max_ms ({max_ms}) > target_ms ({target_ms})"
+        );
+        assert_eq!((target_ms, max_ms), (25.0, 55.0));
+    }
+
+    #[test]
+    fn cpal_stream_error_marks_failed_wakes_and_counts_metrics() {
+        let stream_failed = AtomicBool::new(false);
+        let wake = AudioWakeSignal::new();
+        let metrics = AudioIoMetrics::new();
+
+        handle_cpal_stream_error(
+            "output",
+            &"device invalidated",
+            &stream_failed,
+            &wake,
+            Some(&metrics),
+        );
+        assert!(stream_failed.load(Ordering::Acquire));
+        assert!(wake.wait_timeout(Duration::ZERO));
+        assert_eq!(metrics.audio_backend_errors.load(Ordering::Relaxed), 1);
+
+        handle_cpal_stream_error(
+            "output",
+            &"device invalidated again",
+            &stream_failed,
+            &wake,
+            Some(&metrics),
+        );
+        assert!(stream_failed.load(Ordering::Acquire));
+        assert!(wake.wait_timeout(Duration::ZERO));
+        assert_eq!(metrics.audio_backend_errors.load(Ordering::Relaxed), 2);
     }
 
     #[test]

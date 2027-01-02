@@ -266,6 +266,8 @@ async fn invalid_join_url_returns_clean_error() {
             audio_out: None,
             camera: None,
             ai_noise_suppression: true,
+            effective_mode: rudis_core::EffectiveNetworkMode::Normal,
+            probe_pending: false,
         };
         let err = engine
             .join_room(params)
@@ -291,6 +293,8 @@ async fn invalid_join_url_returns_clean_error() {
         audio_out: None,
         camera: None,
         ai_noise_suppression: true,
+        effective_mode: rudis_core::EffectiveNetworkMode::Normal,
+        probe_pending: false,
     };
     let err = engine
         .join_room(empty_token)
@@ -851,6 +855,8 @@ async fn worker_unexpected_exit_emits_disconnected_and_cleans_up_shm() {
             audio_out: None,
             camera: None,
             ai_noise_suppression: true,
+            effective_mode: rudis_core::EffectiveNetworkMode::Normal,
+            probe_pending: false,
         })
         .await
         .expect("join_room with crashing mock worker");
@@ -908,6 +914,8 @@ async fn worker_graceful_leave_drop_cleanup_and_serialized_joins() {
         audio_out: None,
         camera: None,
         ai_noise_suppression: true,
+        effective_mode: rudis_core::EffectiveNetworkMode::Normal,
+        probe_pending: false,
     };
     let params2 = JoinParams {
         url: "wss://livekit.example.com".to_string(),
@@ -918,6 +926,8 @@ async fn worker_graceful_leave_drop_cleanup_and_serialized_joins() {
         audio_out: None,
         camera: None,
         ai_noise_suppression: true,
+        effective_mode: rudis_core::EffectiveNetworkMode::Normal,
+        probe_pending: false,
     };
 
     // Concurrent join_room calls must be serialized by the lifecycle mutex without leaking.
@@ -1020,6 +1030,8 @@ async fn set_deafened_before_join_sends_muted_and_deafened_to_worker() {
             audio_out: None,
             camera: None,
             ai_noise_suppression: true,
+            effective_mode: rudis_core::EffectiveNetworkMode::Normal,
+            probe_pending: false,
         })
         .await
         .expect("join_room while deafened");
@@ -1078,6 +1090,8 @@ async fn c3_leave_room_resets_mic_muted_and_deafened_for_next_call() {
             audio_out: None,
             camera: None,
             ai_noise_suppression: true,
+            effective_mode: rudis_core::EffectiveNetworkMode::Normal,
+            probe_pending: false,
         })
         .await
         .expect("join call 1");
@@ -1100,6 +1114,8 @@ async fn c3_leave_room_resets_mic_muted_and_deafened_for_next_call() {
             audio_out: None,
             camera: None,
             ai_noise_suppression: true,
+            effective_mode: rudis_core::EffectiveNetworkMode::Normal,
+            probe_pending: false,
         })
         .await
         .expect("join call 2");
@@ -1150,6 +1166,8 @@ async fn c4_refresh_token_restarts_crashed_worker_with_new_token() {
             audio_out: None,
             camera: None,
             ai_noise_suppression: true,
+            effective_mode: rudis_core::EffectiveNetworkMode::Normal,
+            probe_pending: false,
         })
         .await
         .expect("initial join_room");
@@ -1222,6 +1240,8 @@ async fn r2_refresh_token_restart_respects_disabled_camera_and_call_state() {
             audio_out: None,
             camera: None,
             ai_noise_suppression: true,
+            effective_mode: rudis_core::EffectiveNetworkMode::Normal,
+            probe_pending: false,
         })
         .await
         .expect("initial video join_room");
@@ -1311,6 +1331,8 @@ async fn c4_refresh_token_retains_active_join_after_failed_restart_and_recovers(
             audio_out: None,
             camera: None,
             ai_noise_suppression: true,
+            effective_mode: rudis_core::EffectiveNetworkMode::Normal,
+            probe_pending: false,
         })
         .await
         .expect("initial join_room");
@@ -1440,6 +1462,8 @@ async fn r2_reg_failed_enable_camera_on_crashed_worker_does_not_enable_on_restar
             audio_out: None,
             camera: None,
             ai_noise_suppression: true,
+            effective_mode: rudis_core::EffectiveNetworkMode::Normal,
+            probe_pending: false,
         })
         .await
         .expect("initial audio-only join_room");

@@ -552,6 +552,21 @@ mod tests {
         assert_eq!(STAGE1_SCENES.len(), 12);
         assert_eq!(rudis_headless::UPDATE_SCENES.len(), 5);
 
+        for stage4_scene in [
+            "stage4-survival-chat",
+            "stage4-survival-call",
+            "stage4-survival-video-paused",
+            "stage4-settings-network",
+        ] {
+            let parsed = parse_cli_args([
+                "rudis-headless".to_string(),
+                "--scene".to_string(),
+                stage4_scene.to_string(),
+            ])
+            .unwrap();
+            assert_eq!(parsed.scene.as_deref(), Some(stage4_scene));
+        }
+
         let mobile_all = parse_cli_args([
             "rudis-headless".to_string(),
             "--scene".to_string(),

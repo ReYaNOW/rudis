@@ -97,6 +97,18 @@ impl SidebarState {
         }
     }
 
+    /// Clears session-bound sidebar filter, scroll, and pointer interaction state.
+    pub fn reset_session(&mut self) {
+        self.search_input.set_value("");
+        self.search_input.set_focused(false);
+        self.scroll = ScrollArea::new();
+        self.hovered_chat = None;
+        self.hovered_voice_chat = None;
+        self.hovered_button = None;
+        self.pressed_button = None;
+        self.layout = SidebarLayout::default();
+    }
+
     pub fn desired_cursor(&self, pointer: Option<(f32, f32)>) -> UiCursor {
         if self.scroll.is_hovered() || self.scroll.is_dragging() {
             return UiCursor::Pointer;

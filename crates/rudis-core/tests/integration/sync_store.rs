@@ -349,6 +349,7 @@ async fn ws_reconnect_backoff_and_resync_reloads_chats_and_messages() {
                             ],
                             online_user_ids: vec![st.user_id],
                             active_calls: Vec::new(),
+                            negotiated_capabilities: Vec::new(),
                         };
                         let _ = socket
                             .send(AxumWsMessage::Text(
@@ -451,6 +452,7 @@ async fn ws_hello_removes_kicked_chat_immediately() {
                         }],
                         online_user_ids: Vec::new(),
                         active_calls: Vec::new(),
+                        negotiated_capabilities: Vec::new(),
                     };
                     let _ = socket
                         .send(AxumWsMessage::Text(
@@ -905,6 +907,7 @@ async fn negative_malformed_json_and_http_errors() {
                             chats: Vec::new(),
                             online_user_ids: Vec::new(),
                             active_calls: Vec::new(),
+                            negotiated_capabilities: Vec::new(),
                         };
                         let _ = socket
                             .send(AxumWsMessage::Text(
@@ -1113,6 +1116,7 @@ async fn ws_resync_failure_preserves_cursor_and_retries_on_reconnect() {
                             ],
                             online_user_ids: Vec::new(),
                             active_calls: Vec::new(),
+                            negotiated_capabilities: Vec::new(),
                         };
                         let _ = socket
                             .send(AxumWsMessage::Text(
@@ -1245,6 +1249,7 @@ async fn run_hello_ack_handshake_case(
                                 chats: Vec::new(),
                                 online_user_ids: Vec::new(),
                                 active_calls: Vec::new(),
+                                negotiated_capabilities: Vec::new(),
                             };
                             let _ = socket
                                 .send(AxumWsMessage::Text(
@@ -1369,6 +1374,7 @@ async fn ws_chat_created_tracks_cursor_and_hello_ack_removes_absent_chats() {
                             chats: Vec::new(),
                             online_user_ids: Vec::new(),
                             active_calls: Vec::new(),
+                            negotiated_capabilities: Vec::new(),
                         };
                         let _ = socket
                             .send(AxumWsMessage::Text(

@@ -7,10 +7,13 @@ use std::time::Duration;
 
 use rudis_core::traits::{ScreenAudioMode, UiVideoFrame, VideoSlot};
 use rudis_core::ui_contract::{
-    ActiveCallState, AppStateSnapshot, CallParticipantView, CoreCommand,
+    ActiveCallState, AppStateSnapshot, CallParticipantView, CoreCommand, SurvivalVideoStatus,
 };
 use rudis_draw::{DrawList, Rect, palette};
-use rudis_proto::{CallKind, CallParticipantState, CallStatus, CallSummaryDto};
+use rudis_proto::{
+    CallKind, CallParticipantState, CallStatus, CallSummaryDto, EffectiveNetworkMode,
+    NetworkModePreference,
+};
 use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 use uuid::Uuid;
 
@@ -20,10 +23,11 @@ use crate::call_context_menu::{
     handle_context_menu_event, render_call_context_menu,
 };
 use crate::call_panel_screen::{
-    AUDIO_WARNING_BANNER_H, ActiveScreenMenuInfo, CallSplitterState, build_call_tiles,
-    clamp_call_panel_height_dp, compute_audio_warning_layout, compute_control_bar_layout,
-    compute_focus_layout, compute_screen_menu_layout, format_screen_hud_stats,
-    render_active_screen_menu,
+    AUDIO_WARNING_BANNER_H, ActiveScreenMenuInfo, CallSplitterState, NetworkModeMenuInfo,
+    build_call_tiles, clamp_call_panel_height_dp, compute_audio_warning_layout,
+    compute_control_bar_layout, compute_focus_layout, compute_network_mode_menu_layout,
+    compute_screen_menu_layout, format_screen_hud_stats, render_active_screen_menu,
+    render_network_mode_menu, render_survival_header_badge, survival_header_badge_width,
 };
 pub use crate::call_panel_screen::{
     CallTile, CallViewMode, ControlBarDensity, FOCUS_LOST_DEBOUNCE, VolumeTarget,
@@ -42,7 +46,9 @@ use overlay::{
     VolumePopoverView, handle_screen_menu_event, handle_volume_popover_event,
     render_active_call_body, render_group_banner, render_incoming_overlay, render_volume_popover,
 };
-pub(crate) use overlay::{call_panel_overlay_cursor, call_panel_top_cursor};
+pub(crate) use overlay::{
+    call_panel_incoming_cursor, call_panel_overlay_cursor, call_panel_top_cursor,
+};
 
 const CALL_HEADER_H: f32 = 41.0;
 const CALL_CONTROLS_H: f32 = 53.0;
@@ -87,6 +93,13 @@ pub struct VolumePopoverState {
 pub struct CallPanelLayout {
     pub panel_rect: Rect,
     pub collapse_btn_rect: Rect,
+    pub network_mode_btn_rect: Option<Rect>,
+    pub screen_audio_override_btn_rect: Option<Rect>,
+    pub survival_badge_rect: Option<Rect>,
+    pub network_menu_rect: Option<Rect>,
+    pub network_menu_auto_rect: Option<Rect>,
+    pub network_menu_normal_rect: Option<Rect>,
+    pub network_menu_lowbw_rect: Option<Rect>,
     pub grid_rect: Rect,
     pub focus_bar_rect: Option<Rect>,
     pub focus_grid_btn_rect: Option<Rect>,
@@ -137,6 +150,11 @@ type CallBtnSpec<'a> = (Rect, CallButton, &'a str, Option<Icon>, ButtonStyle, bo
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CallButton {
     Collapse,
+    NetworkMode,
+    ScreenAudioOverride,
+    NetworkMenuAuto,
+    NetworkMenuNormal,
+    NetworkMenuLowBw,
     FocusGrid,
     FocusFullscreen,
     FocusStripToggle,
@@ -178,6 +196,7 @@ pub struct CallPanelState {
     strip_collapsed: bool,
     focus_lost_remaining: Option<Duration>,
     screen_menu_open: bool,
+    network_menu_open: bool,
     control_bar_density: ControlBarDensity,
     splitter: CallSplitterState,
     hovered_button: Option<CallButton>,
@@ -257,6 +276,7 @@ impl CallPanelState {
         if collapsed {
             self.volume_popover = None;
             self.screen_menu_open = false;
+            self.network_menu_open = false;
             self.context_menu = None;
             self.fullscreen = false;
             self.splitter.clear_hover();
@@ -315,6 +335,7 @@ impl CallPanelState {
     pub fn open_context_menu(&mut self, user_id: Uuid, anchor_dp: (f32, f32)) {
         self.volume_popover = None;
         self.screen_menu_open = false;
+        self.network_menu_open = false;
         self.context_menu = Some(CallContextMenuState::new(
             self.active_call_id.unwrap_or_else(Uuid::nil),
             user_id,
@@ -330,10 +351,14 @@ impl CallPanelState {
         self.volume_popover = None;
         self.context_menu = None;
         self.screen_menu_open = false;
+        self.network_menu_open = false;
     }
 
     pub fn has_open_overlay(&self) -> bool {
-        self.volume_popover.is_some() || self.context_menu.is_some() || self.screen_menu_open
+        self.volume_popover.is_some()
+            || self.context_menu.is_some()
+            || self.screen_menu_open
+            || self.network_menu_open
     }
 
     pub fn is_dragging_overlay(&self) -> bool {
@@ -351,6 +376,7 @@ impl CallPanelState {
             self.active_call_id = None;
             self.volume_popover = None;
             self.screen_menu_open = false;
+            self.network_menu_open = false;
             self.context_menu = None;
             self.view_mode = CallViewMode::Grid;
             self.fullscreen = false;
@@ -655,6 +681,15 @@ impl CallPanelState {
             }
         }
 
+        if self.network_menu_open
+            && let Some(call) = snapshot.active_call.as_ref()
+        {
+            self.compute_call_layout(snapshot, call, top_rect, viewport);
+            if self.handle_network_menu_event(event, &mut actions) {
+                return (true, actions, outcome);
+            }
+        }
+
         if matches!(
             event,
             UiInputEvent::KeyDown {
@@ -693,6 +728,118 @@ impl CallPanelState {
         }
 
         (false, actions, outcome)
+    }
+
+    fn handle_network_menu_event(
+        &mut self,
+        event: &UiInputEvent,
+        actions: &mut Vec<UiAction>,
+    ) -> bool {
+        let Some(menu_r) = self.call_layout.network_menu_rect else {
+            self.network_menu_open = false;
+            return false;
+        };
+        let hit_item = |x: f32, y: f32| -> Option<(CallButton, NetworkModePreference)> {
+            if self
+                .call_layout
+                .network_menu_auto_rect
+                .is_some_and(|r| rect_contains(r, x, y))
+            {
+                Some((CallButton::NetworkMenuAuto, NetworkModePreference::Auto))
+            } else if self
+                .call_layout
+                .network_menu_normal_rect
+                .is_some_and(|r| rect_contains(r, x, y))
+            {
+                Some((CallButton::NetworkMenuNormal, NetworkModePreference::Normal))
+            } else if self
+                .call_layout
+                .network_menu_lowbw_rect
+                .is_some_and(|r| rect_contains(r, x, y))
+            {
+                Some((
+                    CallButton::NetworkMenuLowBw,
+                    NetworkModePreference::LowBandwidth,
+                ))
+            } else {
+                None
+            }
+        };
+        match event {
+            UiInputEvent::KeyDown {
+                key: KeyCode::Escape,
+                ..
+            } => {
+                self.network_menu_open = false;
+                self.pressed_button = None;
+                true
+            }
+            UiInputEvent::MouseMove { x_dp, y_dp } => {
+                if rect_contains(menu_r, *x_dp, *y_dp) {
+                    self.hovered_button = hit_item(*x_dp, *y_dp).map(|(b, _)| b);
+                    true
+                } else {
+                    if matches!(
+                        self.hovered_button,
+                        Some(
+                            CallButton::NetworkMenuAuto
+                                | CallButton::NetworkMenuNormal
+                                | CallButton::NetworkMenuLowBw
+                        )
+                    ) {
+                        self.hovered_button = None;
+                    }
+                    false
+                }
+            }
+            UiInputEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                state: ElementState::Pressed,
+                x_dp,
+                y_dp,
+                ..
+            } => {
+                if rect_contains(menu_r, *x_dp, *y_dp) {
+                    self.pressed_button = hit_item(*x_dp, *y_dp).map(|(b, _)| b);
+                    true
+                } else {
+                    self.network_menu_open = false;
+                    self.pressed_button = None;
+                    self.call_layout
+                        .network_mode_btn_rect
+                        .is_some_and(|r| rect_contains(r, *x_dp, *y_dp))
+                }
+            }
+            UiInputEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                state: ElementState::Released,
+                x_dp,
+                y_dp,
+                ..
+            } => {
+                let was = self.pressed_button;
+                if matches!(
+                    was,
+                    Some(
+                        CallButton::NetworkMenuAuto
+                            | CallButton::NetworkMenuNormal
+                            | CallButton::NetworkMenuLowBw
+                    )
+                ) {
+                    self.pressed_button = None;
+                    if let Some((btn, pref)) = hit_item(*x_dp, *y_dp)
+                        && Some(btn) == was
+                    {
+                        actions.push(UiAction::Core(CoreCommand::SetNetworkModePreference(pref)));
+                    }
+                    self.network_menu_open = false;
+                    true
+                } else {
+                    rect_contains(menu_r, *x_dp, *y_dp)
+                }
+            }
+            _ => false,
+        }
     }
 
     fn handle_active_call_event(
@@ -817,6 +964,17 @@ impl CallPanelState {
                         actions.push(UiAction::SetWindowFullscreen(false));
                     }
                 }
+                CallButton::NetworkMode => {
+                    self.volume_popover = None;
+                    self.context_menu = None;
+                    self.screen_menu_open = false;
+                    self.network_menu_open = !self.network_menu_open;
+                }
+                CallButton::ScreenAudioOverride => {
+                    actions.push(UiAction::Core(CoreCommand::SetScreenShareAudioOverride(
+                        !snapshot.screen_audio_override,
+                    )));
+                }
                 CallButton::FocusGrid => {
                     self.view_mode = CallViewMode::Grid;
                     self.focus_lost_remaining = None;
@@ -862,6 +1020,7 @@ impl CallPanelState {
                     if call.local_screen_share.is_some() {
                         self.volume_popover = None;
                         self.context_menu = None;
+                        self.network_menu_open = false;
                         self.screen_menu_open = !self.screen_menu_open;
                     } else {
                         *outcome = CallPanelOutcome::OpenScreenSharePickerStart;
@@ -872,6 +1031,7 @@ impl CallPanelState {
                 CallButton::Leave => {
                     self.volume_popover = None;
                     self.screen_menu_open = false;
+                    self.network_menu_open = false;
                     self.context_menu = None;
                     if self.fullscreen {
                         self.fullscreen = false;
@@ -970,7 +1130,9 @@ impl CallPanelState {
         }
     }
 
-    /// Renders floating call overlays (volume popover, active screen menu, participant context menu, and incoming DM card).
+    /// Renders floating call overlays (volume popover, active screen menu, and participant context menu).
+    /// Call [`Self::render_incoming_overlay`] separately above regular modals so the incoming DM call
+    /// card stays visible and aligned with its hit-test priority.
     pub fn render_overlays(
         &mut self,
         ctx: &mut RenderCtx<'_>,
@@ -1050,6 +1212,32 @@ impl CallPanelState {
             );
         }
 
+        if self.network_menu_open
+            && snapshot.active_call.is_some()
+            && let (Some(menu_rect), Some(auto_rect), Some(normal_rect), Some(lowbw_rect)) = (
+                self.call_layout.network_menu_rect,
+                self.call_layout.network_menu_auto_rect,
+                self.call_layout.network_menu_normal_rect,
+                self.call_layout.network_menu_lowbw_rect,
+            )
+        {
+            render_network_mode_menu(
+                ctx.list,
+                ctx.ts,
+                NetworkModeMenuInfo {
+                    menu_rect,
+                    auto_rect,
+                    normal_rect,
+                    lowbw_rect,
+                    current_pref: snapshot.network_mode_pref,
+                    hovered_auto: self.hovered_button == Some(CallButton::NetworkMenuAuto),
+                    hovered_normal: self.hovered_button == Some(CallButton::NetworkMenuNormal),
+                    hovered_lowbw: self.hovered_button == Some(CallButton::NetworkMenuLowBw),
+                    scale: s,
+                },
+            );
+        }
+
         if let (Some(call), Some(menu), Some(menu_layout)) = (
             snapshot.active_call.as_ref(),
             self.context_menu.as_ref(),
@@ -1070,7 +1258,16 @@ impl CallPanelState {
                 s,
             );
         }
+    }
 
+    /// Renders the floating incoming DM call card above regular modals (such as members/search).
+    pub fn render_incoming_overlay(
+        &mut self,
+        ctx: &mut RenderCtx<'_>,
+        snapshot: &AppStateSnapshot,
+        viewport: Viewport,
+    ) {
+        let s = safe_scale(viewport.scale);
         if let Some(incoming) = snapshot.incoming_call.as_ref() {
             self.compute_incoming_layout(viewport);
             let btn_state = |id, disabled| ButtonState {
@@ -1122,6 +1319,67 @@ impl CallPanelState {
             ),
             ..CallPanelLayout::default()
         };
+
+        if snapped.w >= 380.0 {
+            let net_w = 68.0;
+            layout.network_mode_btn_rect = Some(srect(
+                layout.collapse_btn_rect.x - 8.0 - net_w,
+                collapse_btn_y,
+                net_w,
+                collapse_btn_h,
+                s,
+            ));
+        }
+
+        let mut header_right_edge = layout
+            .network_mode_btn_rect
+            .map_or(layout.collapse_btn_rect.x, |r| r.x);
+
+        if snapshot.effective_network_mode == EffectiveNetworkMode::Survival {
+            let me_id = snapshot.me.as_ref().map(|m| m.id);
+            let has_remote_screen = snapshot.survival_video_status
+                == SurvivalVideoStatus::TileScreen
+                || call.participants.iter().any(|p| {
+                    me_id != Some(p.user_id)
+                        && p.state == CallParticipantState::Joined
+                        && p.screen_sharing
+                });
+            if has_remote_screen && header_right_edge - snapped.x >= 260.0 {
+                let audio_w = 108.0;
+                let audio_r = srect(
+                    header_right_edge - 8.0 - audio_w,
+                    collapse_btn_y,
+                    audio_w,
+                    collapse_btn_h,
+                    s,
+                );
+                header_right_edge = audio_r.x;
+                layout.screen_audio_override_btn_rect = Some(audio_r);
+            }
+            if header_right_edge - snapped.x >= 180.0 {
+                let wanted_w = survival_header_badge_width(snapshot.survival_video_status);
+                let max_w = (header_right_edge - snapped.x - 160.0).max(88.0);
+                let badge_w = wanted_w.min(max_w);
+                layout.survival_badge_rect = Some(srect(
+                    header_right_edge - 8.0 - badge_w,
+                    collapse_btn_y,
+                    badge_w,
+                    collapse_btn_h,
+                    s,
+                ));
+            }
+        }
+
+        if self.network_menu_open
+            && let Some(anchor) = layout.network_mode_btn_rect
+        {
+            let (menu_r, auto_r, normal_r, lowbw_r) =
+                compute_network_mode_menu_layout(anchor, viewport);
+            layout.network_menu_rect = Some(menu_r);
+            layout.network_menu_auto_rect = Some(auto_r);
+            layout.network_menu_normal_rect = Some(normal_r);
+            layout.network_menu_lowbw_rect = Some(lowbw_r);
+        }
 
         let visible: Vec<&CallParticipantView> = call
             .participants
@@ -1382,6 +1640,14 @@ impl CallPanelState {
                 Some(self.call_layout.collapse_btn_rect),
                 CallButton::Collapse,
             ),
+            (
+                self.call_layout.network_mode_btn_rect,
+                CallButton::NetworkMode,
+            ),
+            (
+                self.call_layout.screen_audio_override_btn_rect,
+                CallButton::ScreenAudioOverride,
+            ),
             (self.call_layout.focus_grid_btn_rect, CallButton::FocusGrid),
             (
                 self.call_layout.focus_fullscreen_btn_rect,
@@ -1483,11 +1749,13 @@ impl CallPanelState {
                 TextStyle::sans_bold(12.0, palette::WARNING),
             );
         }
-        header_p.layout(
-            ts,
-            (self.call_layout.collapse_btn_rect.x - rect.x - 24.0).max(80.0),
-            s,
-        );
+        let header_right_limit = self
+            .call_layout
+            .survival_badge_rect
+            .or(self.call_layout.screen_audio_override_btn_rect)
+            .or(self.call_layout.network_mode_btn_rect)
+            .map_or(self.call_layout.collapse_btn_rect.x, |r| r.x);
+        header_p.layout(ts, (header_right_limit - rect.x - 24.0).max(80.0), s);
         let usable_header_h = CALL_HEADER_H - 1.0;
         let hy = snap_dp(
             rect.y + ((usable_header_h - header_p.height_px() as f32 / s) * 0.5).max(2.0),
@@ -1495,25 +1763,50 @@ impl CallPanelState {
         );
         ts.draw_paragraph(list, &header_p, snap_dp(rect.x + 14.0, s), hy);
 
+        if snapshot.effective_network_mode == EffectiveNetworkMode::Survival
+            && let Some(badge_r) = self.call_layout.survival_badge_rect
+        {
+            render_survival_header_badge(list, ts, badge_r, snapshot.survival_video_status, s);
+        }
+
         let collapse_lbl = if self.collapsed {
             "Развернуть"
         } else {
             "Свернуть"
         };
-        self.draw_buttons(
-            list,
-            ts,
-            icons,
-            &[(
-                self.call_layout.collapse_btn_rect,
-                CallButton::Collapse,
-                collapse_lbl,
+        let mut header_btns: Vec<CallBtnSpec<'_>> = Vec::with_capacity(3);
+        if let Some(audio_r) = self.call_layout.screen_audio_override_btn_rect {
+            let style = if snapshot.screen_audio_override {
+                ButtonStyle::Primary
+            } else {
+                ButtonStyle::Secondary
+            };
+            header_btns.push((
+                audio_r,
+                CallButton::ScreenAudioOverride,
+                "Звук демки",
                 None,
-                ButtonStyle::Secondary,
+                style,
                 false,
-            )],
-            s,
-        );
+            ));
+        }
+        if let Some(net_r) = self.call_layout.network_mode_btn_rect {
+            let style = if self.network_menu_open {
+                ButtonStyle::Primary
+            } else {
+                ButtonStyle::Secondary
+            };
+            header_btns.push((net_r, CallButton::NetworkMode, "Сеть", None, style, false));
+        }
+        header_btns.push((
+            self.call_layout.collapse_btn_rect,
+            CallButton::Collapse,
+            collapse_lbl,
+            None,
+            ButtonStyle::Secondary,
+            false,
+        ));
+        self.draw_buttons(list, ts, icons, &header_btns, s);
 
         if self.collapsed {
             return;

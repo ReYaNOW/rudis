@@ -15,6 +15,8 @@ mod gifs;
 mod observability_diagnostics;
 mod routes_link_previews;
 mod stage2_calls_and_races;
+mod stage4_lowbw_e2e;
+mod stage4_uploads_and_range;
 mod telemetry;
 mod updates_api;
 mod ws_calls;

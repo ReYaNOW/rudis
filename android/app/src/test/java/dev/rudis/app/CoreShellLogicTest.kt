@@ -150,6 +150,223 @@ class CoreShellLogicTest {
         assertEquals(CameraEnableDecision.ReadyToUpgradeFgs, ready)
     }
 
+    @Test
+    fun callJoinDoubleTapWhilePendingDoesNotReRequestOrReset() {
+        val granted = mutableSetOf<String>()
+        val gate = CallPermissionGate(sdkInt = 34) { it in granted }
+
+        val first = gate.onCallJoinRequested(
+            CallJoinRequest(chatId = "chat-1", withVideo = false, acceptCallId = null),
+        )
+        assertTrue(first is CallJoinDecision.RequestPermissions)
+        assertTrue(gate.hasPendingRequest())
+
+        // Second tap while dialog is still open must return Pending without overwriting request.
+        val second = gate.onCallJoinRequested(
+            CallJoinRequest(chatId = "chat-2", withVideo = true, acceptCallId = "call-2"),
+        )
+        assertEquals(CallJoinDecision.Pending, second)
+        assertTrue(gate.hasPendingRequest())
+
+        // Original dialog result must still resolve the first request.
+        val proceed = gate.onCallJoinPermissionResult(
+            mapOf(
+                CallPermissionGate.PERM_RECORD_AUDIO to true,
+                CallPermissionGate.PERM_BLUETOOTH_CONNECT to true,
+                CallPermissionGate.PERM_POST_NOTIFICATIONS to true,
+            ),
+        )
+        assertTrue(proceed is CallJoinDecision.Proceed)
+        val resolved = proceed as CallJoinDecision.Proceed
+        assertEquals("chat-1", resolved.chatId)
+        assertFalse(resolved.withVideo)
+        assertNull(resolved.acceptCallId)
+        assertFalse(gate.hasPendingRequest())
+    }
+
+    @Test
+    fun cameraEnableDoubleTapWhilePendingDoesNotReRequestOrReset() {
+        val granted = mutableSetOf<String>()
+        val gate = CallPermissionGate(sdkInt = 34) { it in granted }
+
+        val first = gate.onCameraEnableRequested(isActivityVisible = true)
+        assertTrue(first is CameraEnableDecision.RequestPermission)
+        assertTrue(gate.hasPendingRequest())
+
+        val second = gate.onCameraEnableRequested(isActivityVisible = true)
+        assertEquals(CameraEnableDecision.Pending, second)
+        assertTrue(gate.hasPendingRequest())
+
+        val ready = gate.onCameraPermissionResult(granted = true, isActivityVisible = true)
+        assertEquals(CameraEnableDecision.ReadyToUpgradeFgs, ready)
+        assertFalse(gate.hasPendingRequest())
+    }
+
+    @Test
+    fun emptyPermissionResultCancelsPendingWithoutFalseError() {
+        val granted = mutableSetOf<String>()
+        val gate = CallPermissionGate(sdkInt = 34) { it in granted }
+
+        val firstCall = gate.onCallJoinRequested(
+            CallJoinRequest(chatId = "chat-1", withVideo = false, acceptCallId = null),
+        )
+        assertTrue(firstCall is CallJoinDecision.RequestPermissions)
+        assertNull(gate.onCallJoinPermissionResult(emptyMap()))
+        assertFalse(gate.hasPendingRequest())
+
+        // After cancellation, a new tap can request permissions again.
+        val retryCall = gate.onCallJoinRequested(
+            CallJoinRequest(chatId = "chat-1", withVideo = false, acceptCallId = null),
+        )
+        assertTrue(retryCall is CallJoinDecision.RequestPermissions)
+        assertNull(gate.onCallJoinPermissionResult(emptyMap()))
+
+        val firstCam = gate.onCameraEnableRequested(isActivityVisible = true)
+        assertTrue(firstCam is CameraEnableDecision.RequestPermission)
+        gate.onCameraPermissionCancelled()
+        assertFalse(gate.hasPendingRequest())
+        assertTrue(gate.onCameraEnableRequested(isActivityVisible = true) is CameraEnableDecision.RequestPermission)
+    }
+
+    private class InMemoryPermissionState(
+        val map: MutableMap<String, Any?> = LinkedHashMap(),
+    ) : PermissionStateWriter, PermissionStateReader {
+        override fun putBoolean(key: String, value: Boolean) {
+            map[key] = value
+        }
+
+        override fun putString(key: String, value: String) {
+            map[key] = value
+        }
+
+        override fun getBoolean(key: String, defaultValue: Boolean): Boolean =
+            map[key] as? Boolean ?: defaultValue
+
+        override fun getString(key: String): String? =
+            map[key] as? String
+    }
+
+    @Test
+    fun callPermissionGateSaveRestorePreservesPendingCallJoinAndCamera() {
+        val granted = mutableSetOf<String>()
+        val original = CallPermissionGate(sdkInt = 34) { it in granted }
+
+        val callAsk = original.onCallJoinRequested(
+            CallJoinRequest(chatId = "chat-77", withVideo = true, acceptCallId = "call-55"),
+        )
+        assertTrue(callAsk is CallJoinDecision.RequestPermissions)
+        val camAsk = original.onCameraEnableRequested(isActivityVisible = true)
+        assertTrue(camAsk is CameraEnableDecision.RequestPermission)
+
+        val state = InMemoryPermissionState()
+        original.saveState(state)
+
+        // Simulate Activity recreation while permission dialog is visible.
+        val restored = CallPermissionGate(sdkInt = 34) { it in granted }
+        restored.restoreState(state)
+        assertTrue(restored.hasPendingRequest())
+
+        val callResult = restored.onCallJoinPermissionResult(
+            mapOf(
+                CallPermissionGate.PERM_RECORD_AUDIO to true,
+                CallPermissionGate.PERM_CAMERA to true,
+                CallPermissionGate.PERM_BLUETOOTH_CONNECT to false,
+                CallPermissionGate.PERM_POST_NOTIFICATIONS to false,
+            ),
+        )
+        assertTrue(callResult is CallJoinDecision.Proceed)
+        val proceed = callResult as CallJoinDecision.Proceed
+        assertEquals("chat-77", proceed.chatId)
+        assertTrue(proceed.withVideo)
+        assertEquals("call-55", proceed.acceptCallId)
+
+        val camResult = restored.onCameraPermissionResult(granted = true, isActivityVisible = true)
+        assertEquals(CameraEnableDecision.ReadyToUpgradeFgs, camResult)
+        assertFalse(restored.hasPendingRequest())
+
+        // askedBluetoothOnce and askedNotificationsOnce were also restored: do not re-ask.
+        granted.add(CallPermissionGate.PERM_RECORD_AUDIO)
+        val nextCall = restored.onCallJoinRequested(
+            CallJoinRequest(chatId = "chat-78", withVideo = false, acceptCallId = null),
+        )
+        assertTrue(nextCall is CallJoinDecision.Proceed)
+    }
+
+    @Test
+    fun callPermissionGateRestoreHandlesEmptyAndCorruptBundleSafely() {
+        val granted = mutableSetOf<String>()
+
+        // Null state -> clean defaults.
+        val nullGate = CallPermissionGate(sdkInt = 34) { it in granted }
+        nullGate.restoreState(null)
+        assertFalse(nullGate.hasPendingRequest())
+        assertNull(nullGate.onCallJoinPermissionResult(mapOf(CallPermissionGate.PERM_RECORD_AUDIO to true)))
+
+        // Empty state -> clean defaults.
+        val emptyGate = CallPermissionGate(sdkInt = 34) { it in granted }
+        emptyGate.restoreState(InMemoryPermissionState())
+        assertFalse(emptyGate.hasPendingRequest())
+
+        // Corrupt state: blank chatId with extra fields -> pendingCallJoin stays null.
+        val blankChatState = InMemoryPermissionState(
+            linkedMapOf(
+                CallPermissionGate.STATE_PENDING_CALL_CHAT_ID to "   ",
+                CallPermissionGate.STATE_PENDING_CALL_WITH_VIDEO to true,
+                CallPermissionGate.STATE_PENDING_CALL_ACCEPT_ID to "call-1",
+            ),
+        )
+        val blankChatGate = CallPermissionGate(sdkInt = 34) { it in granted }
+        blankChatGate.restoreState(blankChatState)
+        assertFalse(blankChatGate.hasPendingRequest())
+        assertNull(blankChatGate.onCallJoinPermissionResult(mapOf(CallPermissionGate.PERM_RECORD_AUDIO to true)))
+
+        // Corrupt state: wrong value types -> safely ignored.
+        val wrongTypesState = InMemoryPermissionState(
+            linkedMapOf(
+                CallPermissionGate.STATE_PENDING_CALL_CHAT_ID to 12345,
+                CallPermissionGate.STATE_PENDING_CAMERA to "not-a-bool",
+                CallPermissionGate.STATE_ASKED_BLUETOOTH to 1,
+            ),
+        )
+        val wrongTypesGate = CallPermissionGate(sdkInt = 34) { it in granted }
+        wrongTypesGate.restoreState(wrongTypesState)
+        assertFalse(wrongTypesGate.hasPendingRequest())
+
+        // Blank acceptCallId normalized to null.
+        val blankAcceptState = InMemoryPermissionState(
+            linkedMapOf(
+                CallPermissionGate.STATE_PENDING_CALL_CHAT_ID to "chat-ok",
+                CallPermissionGate.STATE_PENDING_CALL_WITH_VIDEO to false,
+                CallPermissionGate.STATE_PENDING_CALL_ACCEPT_ID to "  ",
+            ),
+        )
+        val blankAcceptGate = CallPermissionGate(sdkInt = 34) { it in granted }
+        blankAcceptGate.restoreState(blankAcceptState)
+        assertTrue(blankAcceptGate.hasPendingRequest())
+        val proceed = blankAcceptGate.onCallJoinPermissionResult(
+            mapOf(CallPermissionGate.PERM_RECORD_AUDIO to true),
+        ) as? CallJoinDecision.Proceed
+        assertNotNull(proceed)
+        assertEquals("chat-ok", proceed!!.chatId)
+        assertFalse(proceed.withVideo)
+        assertNull(proceed.acceptCallId)
+    }
+
+    @Test
+    fun surfaceRecoveryControllerBacksOffCapsAndResets() {
+        val controller = SurfaceRecoveryController(maxAttempts = 4, baseDelayMs = 100L, maxDelayMs = 250L)
+        assertEquals(0L, controller.nextDelayMs())
+        assertEquals(100L, controller.nextDelayMs())
+        assertEquals(200L, controller.nextDelayMs())
+        assertEquals(250L, controller.nextDelayMs())
+        assertNull(controller.nextDelayMs())
+        assertEquals(4, controller.attemptsCount())
+
+        controller.reset()
+        assertEquals(0, controller.attemptsCount())
+        assertEquals(0L, controller.nextDelayMs())
+    }
+
     // ---- 2. NetworkCallback filtering ----
 
     @Test
@@ -198,6 +415,99 @@ class CoreShellLogicTest {
         assertTrue(monitor.setActive(false))
         assertTrue(monitor.setActive(true, initialHandle = 100L))
         assertTrue(monitor.onAvailable(200L))
+    }
+
+    @Test
+    fun networkMonitorDeduplicatesCapabilitiesChangesWithSameHandle() {
+        val monitor = NetworkMonitorLogic()
+
+        // Activate with known cellular network on handle 100.
+        assertTrue(
+            monitor.setActive(
+                enabled = true,
+                initialHandle = 100L,
+                initialTransport = NetworkMonitorLogic.TRANSPORT_CELLULAR,
+            ),
+        )
+        // Baseline onAvailable / repeated RSSI onCapabilitiesChanged with same (handle, transport) are ignored.
+        assertNull(monitor.onAvailableEvent(100L, NetworkMonitorLogic.TRANSPORT_CELLULAR))
+        assertNull(monitor.onCapabilitiesChanged(100L, NetworkMonitorLogic.TRANSPORT_CELLULAR))
+        assertNull(monitor.onCapabilitiesChanged(100L, NetworkMonitorLogic.TRANSPORT_CELLULAR))
+
+        // Transport change on the SAME handle emits force_reconnect=false with the new transport.
+        assertEquals(
+            NetworkChangeEvent(
+                forceReconnect = false,
+                transport = NetworkMonitorLogic.TRANSPORT_WIFI_OR_ETHERNET,
+            ),
+            monitor.onCapabilitiesChanged(100L, NetworkMonitorLogic.TRANSPORT_WIFI_OR_ETHERNET),
+        )
+        // Subsequent identical capabilities updates are deduplicated.
+        assertNull(monitor.onCapabilitiesChanged(100L, NetworkMonitorLogic.TRANSPORT_WIFI_OR_ETHERNET))
+
+        // Negative case: unknown/garbage transport normalizes safely and deduplicates on repeat.
+        assertEquals(
+            NetworkChangeEvent(
+                forceReconnect = false,
+                transport = NetworkMonitorLogic.TRANSPORT_UNKNOWN,
+            ),
+            monitor.onCapabilitiesChanged(100L, "invalid_transport_xyz"),
+        )
+        assertNull(monitor.onCapabilitiesChanged(100L, "another_garbage_value"))
+    }
+
+    @Test
+    fun networkMonitorForcesReconnectOnHandleChangeOrOfflineRecovery() {
+        val monitor = NetworkMonitorLogic()
+
+        assertTrue(
+            monitor.setActive(
+                enabled = true,
+                initialHandle = 100L,
+                initialTransport = NetworkMonitorLogic.TRANSPORT_WIFI_OR_ETHERNET,
+            ),
+        )
+        assertNull(monitor.onCapabilitiesChanged(100L, NetworkMonitorLogic.TRANSPORT_WIFI_OR_ETHERNET))
+
+        // Switching to a new network handle forces reconnect and reports new transport.
+        assertEquals(
+            NetworkChangeEvent(
+                forceReconnect = true,
+                transport = NetworkMonitorLogic.TRANSPORT_CELLULAR,
+            ),
+            monitor.onCapabilitiesChanged(200L, NetworkMonitorLogic.TRANSPORT_CELLULAR),
+        )
+        assertNull(monitor.onCapabilitiesChanged(200L, NetworkMonitorLogic.TRANSPORT_CELLULAR))
+
+        // Losing active network emits offline without force_reconnect; duplicate onLost is ignored.
+        assertEquals(
+            NetworkChangeEvent(
+                forceReconnect = false,
+                transport = NetworkMonitorLogic.TRANSPORT_OFFLINE,
+            ),
+            monitor.onLostEvent(200L),
+        )
+        assertNull(monitor.onLostEvent(200L))
+
+        // Recovering from offline (even with the same handle 200L) forces reconnect.
+        assertEquals(
+            NetworkChangeEvent(
+                forceReconnect = true,
+                transport = NetworkMonitorLogic.TRANSPORT_CELLULAR,
+            ),
+            monitor.onAvailableEvent(200L, NetworkMonitorLogic.TRANSPORT_CELLULAR),
+        )
+
+        // Starting while offline -> first capabilities callback forces reconnect.
+        assertTrue(monitor.setActive(false))
+        assertTrue(monitor.setActive(enabled = true, initialHandle = null))
+        assertEquals(
+            NetworkChangeEvent(
+                forceReconnect = true,
+                transport = NetworkMonitorLogic.TRANSPORT_WIFI_OR_ETHERNET,
+            ),
+            monitor.onCapabilitiesChanged(300L, NetworkMonitorLogic.TRANSPORT_WIFI_OR_ETHERNET),
+        )
     }
 
     // ---- 3. O2 Orientation controller ----

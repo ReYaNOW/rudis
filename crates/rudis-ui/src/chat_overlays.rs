@@ -1056,6 +1056,7 @@ pub(crate) struct ComposerRenderState<'a> {
     pub gif_picker_open: bool,
     pub emoji_picker_open: bool,
     pub hovered_btn: Option<ChatButton>,
+    pub in_flight_uploads: usize,
 }
 
 pub(crate) fn composer_banner_info(
@@ -1065,6 +1066,7 @@ pub(crate) fn composer_banner_info(
     reply_to: Option<Uuid>,
     snapshot: &AppStateSnapshot,
     chat_id: Uuid,
+    in_flight_uploads: usize,
 ) -> Option<(Option<Icon>, String, Color)> {
     if let Some(err) = local_error {
         Some((None, err.to_string(), palette::ERROR))
@@ -1094,10 +1096,22 @@ pub(crate) fn composer_banner_info(
             .iter()
             .filter(|a| a.chat_id == chat_id)
             .count();
-        if pending_count > 0 {
+        if pending_count > 0 && in_flight_uploads > 0 {
+            Some((
+                None,
+                format!("Прикреплено файлов: {pending_count} (загрузка: {in_flight_uploads}…)"),
+                palette::TEXT_SECONDARY,
+            ))
+        } else if pending_count > 0 {
             Some((
                 None,
                 format!("Прикреплено файлов: {pending_count}"),
+                palette::TEXT_SECONDARY,
+            ))
+        } else if in_flight_uploads > 0 {
+            Some((
+                None,
+                format!("Загрузка файлов: {in_flight_uploads}…"),
                 palette::TEXT_SECONDARY,
             ))
         } else {
@@ -1130,6 +1144,7 @@ pub(crate) fn render_composer_bar(
         state.reply_to,
         snapshot,
         chat_id,
+        state.in_flight_uploads,
     );
 
     let has_banner = banner_info.is_some();
@@ -1303,6 +1318,9 @@ pub(crate) fn chat_feed_desired_cursor(
             apply_pointer_cursor(*rect, pointer, false, &mut cursor);
         }
         for (_, _, rect) in &layout.file_hits {
+            apply_pointer_cursor(*rect, pointer, false, &mut cursor);
+        }
+        for (_, rect) in &layout.outbox_retry_hits {
             apply_pointer_cursor(*rect, pointer, false, &mut cursor);
         }
         for rect in &layout.own_avatar_hits {

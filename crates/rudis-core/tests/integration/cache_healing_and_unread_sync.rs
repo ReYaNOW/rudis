@@ -382,6 +382,7 @@ async fn ch_ws(
                     }],
                     online_user_ids: vec![st.me.id, st.peer.id],
                     active_calls: Vec::new(),
+                    negotiated_capabilities: Vec::new(),
                 };
                 let _ = socket
                     .send(AxumWsMessage::Text(
@@ -557,13 +558,13 @@ async fn disk_cache_heals_zero_byte_and_corrupt_entries_without_infinite_retry()
     })
     .await;
 
-    runtime.send_command(CoreCommand::RequestImagePreview {
+    runtime.send_command(CoreCommand::RequestImageOriginal {
         attachment_id: att_zero,
     });
-    runtime.send_command(CoreCommand::RequestImagePreview {
+    runtime.send_command(CoreCommand::RequestImageOriginal {
         attachment_id: att_corrupt,
     });
-    runtime.send_command(CoreCommand::RequestImagePreview {
+    runtime.send_command(CoreCommand::RequestImageOriginal {
         attachment_id: att_server_corrupt,
     });
 
@@ -870,6 +871,7 @@ async fn cr_ws(ws: WebSocketUpgrade, State(st): State<Arc<CallResyncServer>>) ->
                     }],
                     online_user_ids: vec![st.me.id, st.peer.id],
                     active_calls,
+                    negotiated_capabilities: Vec::new(),
                 };
                 let _ = socket
                     .send(AxumWsMessage::Text(

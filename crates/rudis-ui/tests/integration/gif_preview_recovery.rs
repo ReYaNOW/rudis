@@ -116,7 +116,7 @@ fn make_heavy_gif(frame_bytes: usize, marker: u8) -> Arc<DecodedRgba> {
 fn preview_request_ids(cmds: Vec<CoreCommand>) -> Vec<Uuid> {
     cmds.into_iter()
         .filter_map(|cmd| match cmd {
-            CoreCommand::RequestImagePreview { attachment_id } => Some(attachment_id),
+            CoreCommand::RequestImagePreview { attachment_id, .. } => Some(attachment_id),
             _ => None,
         })
         .collect()

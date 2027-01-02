@@ -1088,3 +1088,839 @@ fn test_chat_rebuild_preserves_scroll_anchor_when_unpinned() {
         "pinned-to-bottom reader must stay at the latest message after rebuild"
     );
 }
+
+#[test]
+fn mobile_chat_survival_tap_emits_user_initiated_preview_and_shows_size_badge() {
+    use rudis_media::encode_thumbhash;
+    use rudis_proto::{AttachmentDto, AttachmentKind, EffectiveNetworkMode};
+
+    let chat_id = Uuid::new_v4();
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let mut snap = base_snapshot(chat_id, me_id, peer_id);
+    snap.effective_network_mode = EffectiveNetworkMode::Survival;
+
+    let thumb_rgba = vec![120u8; 16 * 16 * 4];
+    let valid_hash = encode_thumbhash(&thumb_rgba, 16, 16).ok();
+
+    let gif_att_id = Uuid::new_v4();
+    let zero_att_id = Uuid::new_v4();
+    let mut msg = make_message(chat_id, 1, peer_id, "Смотри демку", 0, None);
+    msg.attachments = vec![
+        AttachmentDto {
+            id: gif_att_id,
+            chat_id,
+            uploader_id: peer_id,
+            kind: AttachmentKind::Image,
+            original_filename: "cat.gif".to_owned(),
+            mime_type: "image/gif".to_owned(),
+            size_bytes: 1_468_006, // ~1.4 МБ
+            width: Some(320),
+            height: Some(240),
+            thumbhash: valid_hash,
+            sha256: None,
+            source_gif_key: Some("klipy:cat".to_owned()),
+            created_at: Utc::now(),
+        },
+        AttachmentDto {
+            id: zero_att_id,
+            chat_id,
+            uploader_id: peer_id,
+            kind: AttachmentKind::Image,
+            original_filename: "unknown.png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            size_bytes: 0,
+            width: Some(320),
+            height: Some(200),
+            thumbhash: None,
+            sha256: None,
+            source_gif_key: None,
+            created_at: Utc::now(),
+        },
+    ];
+    snap.messages.push(msg);
+
+    let mut ui = MobileUi::new();
+    let _ = run_frame(&mut ui, &snap, 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Chat(chat_id));
+    let out = run_frame(&mut ui, &snap, 2_000_000);
+
+    // Survival mode must NOT auto-request image previews.
+    assert!(
+        !out.commands
+            .iter()
+            .any(|c| matches!(c, CoreCommand::RequestImagePreview { .. })),
+        "Survival mode must not auto-request image previews, got: {:?}",
+        out.commands
+    );
+
+    let row = ui
+        .chat()
+        .layout()
+        .rendered_rows
+        .iter()
+        .find(|r| r.attachment_rects.iter().any(|(id, _)| *id == gif_att_id))
+        .expect("message row with attachments must be rendered");
+
+    let gif_badge = row
+        .attachment_badges
+        .iter()
+        .find(|(id, _)| *id == gif_att_id)
+        .map(|(_, label)| label.as_str());
+    assert_eq!(gif_badge, Some("GIF · 1.4 МБ"));
+
+    let zero_badge = row
+        .attachment_badges
+        .iter()
+        .find(|(id, _)| *id == zero_att_id)
+        .map(|(_, label)| label.as_str());
+    assert_eq!(zero_badge, Some("Загрузить"));
+
+    let gif_rect = row
+        .attachment_rects
+        .iter()
+        .find(|(id, _)| *id == gif_att_id)
+        .map(|(_, r)| *r)
+        .expect("gif attachment rect");
+
+    // Tapping un-decoded media in Survival emits RequestImagePreview with user_initiated: true.
+    tap_rect(&mut ui, gif_rect, 2.0, 10_000_000);
+    let out = run_frame(&mut ui, &snap, 40_000_000);
+    assert!(
+        out.commands.contains(&CoreCommand::RequestImagePreview {
+            attachment_id: gif_att_id,
+            user_initiated: true,
+        }),
+        "expected user_initiated RequestImagePreview, got: {:?}",
+        out.commands
+    );
+}
+
+#[test]
+fn mobile_chat_renders_download_progress_percent() {
+    use rudis_core::ui_contract::AttachmentLoadState;
+    use rudis_proto::{AttachmentDto, AttachmentKind, EffectiveNetworkMode};
+
+    let chat_id = Uuid::new_v4();
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let mut snap = base_snapshot(chat_id, me_id, peer_id);
+    snap.effective_network_mode = EffectiveNetworkMode::Survival;
+
+    let img_pct_id = Uuid::new_v4();
+    let img_clamped_id = Uuid::new_v4();
+    let file_none_id = Uuid::new_v4();
+
+    let mut msg = make_message(chat_id, 1, peer_id, "Загрузки", 0, None);
+    msg.attachments = vec![
+        AttachmentDto {
+            id: img_pct_id,
+            chat_id,
+            uploader_id: peer_id,
+            kind: AttachmentKind::Image,
+            original_filename: "shot.png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            size_bytes: 512_000,
+            width: Some(320),
+            height: Some(200),
+            thumbhash: None,
+            sha256: None,
+            source_gif_key: None,
+            created_at: Utc::now(),
+        },
+        AttachmentDto {
+            id: img_clamped_id,
+            chat_id,
+            uploader_id: peer_id,
+            kind: AttachmentKind::Image,
+            original_filename: "over.png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            size_bytes: 128_000,
+            width: Some(320),
+            height: Some(200),
+            thumbhash: None,
+            sha256: None,
+            source_gif_key: None,
+            created_at: Utc::now(),
+        },
+        AttachmentDto {
+            id: file_none_id,
+            chat_id,
+            uploader_id: peer_id,
+            kind: AttachmentKind::File,
+            original_filename: "archive.zip".to_owned(),
+            mime_type: "application/zip".to_owned(),
+            size_bytes: 2_500_000,
+            width: None,
+            height: None,
+            thumbhash: None,
+            sha256: None,
+            source_gif_key: None,
+            created_at: Utc::now(),
+        },
+    ];
+    snap.messages.push(msg);
+    snap.attachment_states.insert(
+        img_pct_id,
+        AttachmentLoadState::Loading {
+            progress_pct: Some(47),
+        },
+    );
+    snap.attachment_states.insert(
+        img_clamped_id,
+        AttachmentLoadState::Loading {
+            progress_pct: Some(150),
+        },
+    );
+    snap.attachment_states.insert(
+        file_none_id,
+        AttachmentLoadState::Loading { progress_pct: None },
+    );
+
+    let mut ui = MobileUi::new();
+    let _ = run_frame(&mut ui, &snap, 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Chat(chat_id));
+    let _ = run_frame(&mut ui, &snap, 2_000_000);
+
+    let row = ui
+        .chat()
+        .layout()
+        .rendered_rows
+        .iter()
+        .find(|r| r.attachment_rects.iter().any(|(id, _)| *id == img_pct_id))
+        .expect("message row with loading attachments must be rendered");
+
+    let badge_of = |target: Uuid| {
+        row.attachment_badges
+            .iter()
+            .find(|(id, _)| *id == target)
+            .map(|(_, s)| s.as_str())
+    };
+    assert_eq!(badge_of(img_pct_id), Some("47%"));
+    assert_eq!(
+        badge_of(img_clamped_id),
+        Some("100%"),
+        "progress_pct > 100 must clamp to 100%"
+    );
+    assert_eq!(
+        badge_of(file_none_id),
+        Some("Загрузка…"),
+        "progress_pct: None must fall back to Загрузка…"
+    );
+}
+
+#[test]
+fn mobile_chat_normal_failed_loading_ready_do_not_auto_retry() {
+    use rudis_core::ui_contract::AttachmentLoadState;
+    use rudis_proto::{AttachmentDto, AttachmentKind, EffectiveNetworkMode};
+
+    let chat_id = Uuid::new_v4();
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let mut snap = base_snapshot(chat_id, me_id, peer_id);
+    snap.effective_network_mode = EffectiveNetworkMode::Normal;
+
+    let idle_id = Uuid::new_v4();
+    let loading_id = Uuid::new_v4();
+    let failed_id = Uuid::new_v4();
+    let ready_id = Uuid::new_v4();
+
+    let make_img = |id: Uuid, name: &str| AttachmentDto {
+        id,
+        chat_id,
+        uploader_id: peer_id,
+        kind: AttachmentKind::Image,
+        original_filename: name.to_owned(),
+        mime_type: "image/png".to_owned(),
+        size_bytes: 64_000,
+        width: Some(320),
+        height: Some(200),
+        thumbhash: None,
+        sha256: None,
+        source_gif_key: None,
+        created_at: Utc::now(),
+    };
+
+    let mut msg = make_message(chat_id, 1, peer_id, "Картинки", 0, None);
+    msg.attachments = vec![
+        make_img(idle_id, "idle.png"),
+        make_img(loading_id, "loading.png"),
+        make_img(failed_id, "failed.png"),
+        make_img(ready_id, "ready.png"),
+    ];
+    snap.messages.push(msg);
+    snap.attachment_states.insert(
+        loading_id,
+        AttachmentLoadState::Loading {
+            progress_pct: Some(50),
+        },
+    );
+    snap.attachment_states.insert(
+        failed_id,
+        AttachmentLoadState::Failed("http 503".to_owned()),
+    );
+    snap.attachment_states
+        .insert(ready_id, AttachmentLoadState::Ready { local_path: None });
+
+    let mut ui = MobileUi::new();
+    let _ = run_frame(&mut ui, &snap, 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Chat(chat_id));
+
+    for ts in [2_000_000_u64, 3_000_000_u64] {
+        let out = run_frame(&mut ui, &snap, ts);
+        assert!(
+            out.commands.contains(&CoreCommand::RequestImagePreview {
+                attachment_id: idle_id,
+                user_initiated: false,
+            }),
+            "Idle image in Normal mode must auto-request preview"
+        );
+        for forbidden in [loading_id, failed_id, ready_id] {
+            assert!(
+                !out.commands.iter().any(|c| matches!(
+                    c,
+                    CoreCommand::RequestImagePreview { attachment_id, .. } if *attachment_id == forbidden
+                )),
+                "Loading/Failed/Ready image ({forbidden}) must not auto-request preview, got: {:?}",
+                out.commands
+            );
+        }
+    }
+
+    let row = ui
+        .chat()
+        .layout()
+        .rendered_rows
+        .iter()
+        .find(|r| r.attachment_rects.iter().any(|(id, _)| *id == failed_id))
+        .expect("message row with failed attachment must be rendered");
+
+    let failed_badge = row
+        .attachment_badges
+        .iter()
+        .find(|(id, _)| *id == failed_id)
+        .map(|(_, label)| label.as_str());
+    assert_eq!(failed_badge, Some("Ошибка · повторить"));
+
+    let failed_rect = row
+        .attachment_rects
+        .iter()
+        .find(|(id, _)| *id == failed_id)
+        .map(|(_, r)| *r)
+        .expect("failed attachment rect");
+
+    // Explicit tap on Failed image emits user_initiated: true retry.
+    tap_rect(&mut ui, failed_rect, 2.0, 10_000_000);
+    let out = run_frame(&mut ui, &snap, 40_000_000);
+    assert!(
+        out.commands.contains(&CoreCommand::RequestImagePreview {
+            attachment_id: failed_id,
+            user_initiated: true,
+        }),
+        "tapping Failed image must emit user_initiated RequestImagePreview, got: {:?}",
+        out.commands
+    );
+}
+
+#[test]
+fn mobile_chat_thumbhash_uploads_once_across_frames() {
+    use rudis_draw::DrawCmd;
+    use rudis_media::encode_thumbhash;
+    use rudis_proto::{AttachmentDto, AttachmentKind, EffectiveNetworkMode};
+
+    let chat_id = Uuid::new_v4();
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let mut snap = base_snapshot(chat_id, me_id, peer_id);
+    snap.effective_network_mode = EffectiveNetworkMode::Survival;
+
+    let thumb_rgba = vec![90u8; 16 * 16 * 4];
+    let valid_hash = encode_thumbhash(&thumb_rgba, 16, 16).expect("encode thumbhash");
+    let att_id = Uuid::new_v4();
+
+    let mut msg = make_message(chat_id, 1, peer_id, "ThumbHash", 0, None);
+    msg.attachments = vec![AttachmentDto {
+        id: att_id,
+        chat_id,
+        uploader_id: peer_id,
+        kind: AttachmentKind::Image,
+        original_filename: "photo.jpg".to_owned(),
+        mime_type: "image/jpeg".to_owned(),
+        size_bytes: 256_000,
+        width: Some(320),
+        height: Some(240),
+        thumbhash: Some(valid_hash),
+        sha256: None,
+        source_gif_key: None,
+        created_at: Utc::now(),
+    }];
+    snap.messages.push(msg);
+
+    let mut ui = MobileUi::new();
+    let mut text = TextSystem::without_fallback();
+    let mut avatars = AvatarTextureCache::new();
+    let mut videos = VideoTexturePool::new();
+    let _ = run_frame(&mut ui, &snap, 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Chat(chat_id));
+
+    let mut list1 = DrawList::new();
+    let _ = ui.frame(MobileFrameCtx {
+        snapshot: &snap,
+        video_frames: &[],
+        list: &mut list1,
+        text: &mut text,
+        avatars: &mut avatars,
+        videos: &mut videos,
+        viewport_px: (824, 1830),
+        scale: 2.0,
+        frame_time_nanos: 2_000_000,
+    });
+    let uploads1 = list1
+        .cmds()
+        .iter()
+        .filter(|c| matches!(c, DrawCmd::UploadTexture { .. }))
+        .count();
+    assert!(
+        uploads1 >= 1,
+        "first frame must upload decoded thumbhash texture"
+    );
+
+    let mut list2 = DrawList::new();
+    let _ = ui.frame(MobileFrameCtx {
+        snapshot: &snap,
+        video_frames: &[],
+        list: &mut list2,
+        text: &mut text,
+        avatars: &mut avatars,
+        videos: &mut videos,
+        viewport_px: (824, 1830),
+        scale: 2.0,
+        frame_time_nanos: 3_000_000,
+    });
+    let uploads2 = list2
+        .cmds()
+        .iter()
+        .filter(|c| matches!(c, DrawCmd::UploadTexture { .. }))
+        .count();
+    assert_eq!(
+        uploads2, 0,
+        "subsequent frames must hit ImageTextureCache without re-uploading thumbhash"
+    );
+}
+
+#[test]
+fn mobile_chat_renders_outbox_and_retry_tap_emits_retry_command() {
+    use rudis_core::ui_contract::{OutboxItemView, OutboxStatus};
+
+    let chat_id = Uuid::new_v4();
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let sending_id = Uuid::new_v4();
+    let failed_id = Uuid::new_v4();
+    let mut snap = base_snapshot(chat_id, me_id, peer_id);
+    snap.outbox = vec![
+        OutboxItemView {
+            client_msg_id: sending_id,
+            chat_id,
+            body: "Отправляется с мобильного".to_owned(),
+            reply_to_id: None,
+            attachment_ids: Vec::new(),
+            created_at: Utc::now(),
+            status: OutboxStatus::Sending,
+        },
+        OutboxItemView {
+            client_msg_id: failed_id,
+            chat_id,
+            body: "Ошибка отправки с мобильного".to_owned(),
+            reply_to_id: None,
+            attachment_ids: Vec::new(),
+            created_at: Utc::now(),
+            status: OutboxStatus::Failed {
+                error: "Нет связи".to_owned(),
+                retryable: true,
+            },
+        },
+    ];
+
+    let mut ui = MobileUi::new();
+    let _ = run_frame(&mut ui, &snap, 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Chat(chat_id));
+    let _ = run_frame(&mut ui, &snap, 2_000_000);
+
+    let rows = &ui.chat().layout().rendered_rows;
+    let sending_row = rows
+        .iter()
+        .find(|r| r.message_id == sending_id)
+        .expect("sending outbox item must be rendered");
+    assert!(sending_row.outbox_retry_rect.is_none());
+
+    let failed_row = rows
+        .iter()
+        .find(|r| r.message_id == failed_id)
+        .expect("failed outbox item must be rendered");
+    let retry_rect = failed_row
+        .outbox_retry_rect
+        .expect("failed outbox item must render a retry button");
+
+    tap_rect(&mut ui, retry_rect, 2.0, 3_000_000);
+    let out = run_frame(&mut ui, &snap, 4_000_000);
+    assert!(
+        out.commands.contains(&CoreCommand::RetryOutbox {
+            client_msg_id: failed_id,
+        }),
+        "tapping retry must emit CoreCommand::RetryOutbox, got: {:?}",
+        out.commands
+    );
+}
+
+#[test]
+fn mobile_chat_pending_uploads_tray_remove_and_send_attachments() {
+    use rudis_proto::{AttachmentDto, AttachmentKind};
+
+    let chat_id = Uuid::new_v4();
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let att_keep = Uuid::new_v4();
+    let att_drop = Uuid::new_v4();
+    let mut snap = base_snapshot(chat_id, me_id, peer_id);
+    snap.pending_uploads = vec![
+        AttachmentDto {
+            id: att_keep,
+            chat_id,
+            uploader_id: me_id,
+            kind: AttachmentKind::Image,
+            original_filename: "photo.jpg".to_owned(),
+            mime_type: "image/jpeg".to_owned(),
+            size_bytes: 12_345,
+            width: Some(640),
+            height: Some(480),
+            thumbhash: None,
+            sha256: None,
+            source_gif_key: None,
+            created_at: Utc::now(),
+        },
+        AttachmentDto {
+            id: att_drop,
+            chat_id,
+            uploader_id: me_id,
+            kind: AttachmentKind::File,
+            original_filename: "notes.txt".to_owned(),
+            mime_type: "text/plain".to_owned(),
+            size_bytes: 512,
+            width: None,
+            height: None,
+            thumbhash: None,
+            sha256: None,
+            source_gif_key: None,
+            created_at: Utc::now(),
+        },
+    ];
+
+    let mut ui = MobileUi::new();
+    let _ = run_frame(&mut ui, &snap, 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Chat(chat_id));
+    let _ = run_frame(&mut ui, &snap, 2_000_000);
+
+    assert!(ui.chat().layout().pending_uploads_rect.is_some());
+    let drop_rect = ui
+        .chat()
+        .layout()
+        .pending_upload_remove_rects
+        .iter()
+        .find(|(id, _)| *id == att_drop)
+        .map(|(_, r)| *r)
+        .expect("pending upload remove button must be rendered");
+
+    // Remove the second pending upload before sending.
+    tap_rect(&mut ui, drop_rect, 2.0, 3_000_000);
+    let _ = run_frame(&mut ui, &snap, 4_000_000);
+    assert_eq!(ui.chat().layout().pending_upload_remove_rects.len(), 1);
+    assert_eq!(
+        ui.chat().layout().pending_upload_remove_rects[0].0,
+        att_keep
+    );
+
+    // Send with empty text: remaining attachment_id must be sent.
+    let send_rect = ui.chat().layout().send_rect;
+    tap_rect(&mut ui, send_rect, 2.0, 5_000_000);
+    let out = run_frame(&mut ui, &snap, 6_000_000);
+    assert!(
+        out.commands.contains(&CoreCommand::SendMessage {
+            chat_id,
+            body: String::new(),
+            reply_to_id: None,
+            attachment_ids: vec![att_keep],
+        }),
+        "SendMessage must include kept pending attachment_ids, got: {:?}",
+        out.commands
+    );
+}
+
+#[test]
+fn mobile_chat_multitap_send_with_attachment_does_not_duplicate_and_allows_new_upload() {
+    use rudis_proto::{AttachmentDto, AttachmentKind};
+
+    let chat_id = Uuid::new_v4();
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let att_first = Uuid::new_v4();
+    let att_second = Uuid::new_v4();
+    let make_att = |id: Uuid, name: &str| AttachmentDto {
+        id,
+        chat_id,
+        uploader_id: me_id,
+        kind: AttachmentKind::Image,
+        original_filename: name.to_owned(),
+        mime_type: "image/jpeg".to_owned(),
+        size_bytes: 12_345,
+        width: Some(640),
+        height: Some(480),
+        thumbhash: None,
+        sha256: None,
+        source_gif_key: None,
+        created_at: Utc::now(),
+    };
+
+    let mut snap = base_snapshot(chat_id, me_id, peer_id);
+    snap.pending_uploads = vec![make_att(att_first, "first.jpg")];
+
+    let mut ui = MobileUi::new();
+    let _ = run_frame(&mut ui, &snap, 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Chat(chat_id));
+    let _ = run_frame(&mut ui, &snap, 2_000_000);
+    assert!(ui.chat().layout().pending_uploads_rect.is_some());
+
+    // First tap on Send emits SendMessage with att_first.
+    let send_rect = ui.chat().layout().send_rect;
+    tap_rect(&mut ui, send_rect, 2.0, 3_000_000);
+    let out1 = run_frame(&mut ui, &snap, 19_000_000);
+    let send_count_1 = out1
+        .commands
+        .iter()
+        .filter(|c| matches!(c, CoreCommand::SendMessage { .. }))
+        .count();
+    assert_eq!(send_count_1, 1);
+    assert!(out1.commands.contains(&CoreCommand::SendMessage {
+        chat_id,
+        body: String::new(),
+        reply_to_id: None,
+        attachment_ids: vec![att_first],
+    }));
+
+    // Snapshot still contains att_first (slow 12-15 KB/s): tray stays hidden and
+    // a second tap on Send must NOT emit a duplicate SendMessage.
+    assert!(ui.chat().layout().pending_uploads_rect.is_none());
+    let send_rect = ui.chat().layout().send_rect;
+    tap_rect(&mut ui, send_rect, 2.0, 25_000_000);
+    let out2 = run_frame(&mut ui, &snap, 41_000_000);
+    assert!(
+        !out2
+            .commands
+            .iter()
+            .any(|c| matches!(c, CoreCommand::SendMessage { .. })),
+        "multi-tap Send while att_first is still in snapshot.pending_uploads must not duplicate, got: {:?}",
+        out2.commands
+    );
+
+    // Uploading a new attachment with a new id works normally.
+    snap.pending_uploads = vec![make_att(att_second, "second.jpg")];
+    let _ = run_frame(&mut ui, &snap, 60_000_000);
+    assert!(ui.chat().layout().pending_uploads_rect.is_some());
+    let send_rect = ui.chat().layout().send_rect;
+    tap_rect(&mut ui, send_rect, 2.0, 70_000_000);
+    let out3 = run_frame(&mut ui, &snap, 90_000_000);
+    assert!(
+        out3.commands.contains(&CoreCommand::SendMessage {
+            chat_id,
+            body: String::new(),
+            reply_to_id: None,
+            attachment_ids: vec![att_second],
+        }),
+        "new pending upload must send normally, got: {:?}",
+        out3.commands
+    );
+}
+
+#[test]
+fn mobile_chat_survival_failed_label_and_loading_tap_cancels_preview() {
+    use rudis_core::ui_contract::AttachmentLoadState;
+    use rudis_proto::{AttachmentDto, AttachmentKind, EffectiveNetworkMode};
+
+    let chat_id = Uuid::new_v4();
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let mut snap = base_snapshot(chat_id, me_id, peer_id);
+    snap.effective_network_mode = EffectiveNetworkMode::Survival;
+
+    let loading_id = Uuid::new_v4();
+    let failed_id = Uuid::new_v4();
+    let make_img = |id: Uuid, name: &str| AttachmentDto {
+        id,
+        chat_id,
+        uploader_id: peer_id,
+        kind: AttachmentKind::Image,
+        original_filename: name.to_owned(),
+        mime_type: "image/jpeg".to_owned(),
+        size_bytes: 120_000,
+        width: Some(640),
+        height: Some(480),
+        thumbhash: None,
+        sha256: None,
+        source_gif_key: None,
+        created_at: Utc::now(),
+    };
+    let mut msg = make_message(chat_id, 1, peer_id, "Фото в Survival", 0, None);
+    msg.attachments = vec![
+        make_img(loading_id, "loading.jpg"),
+        make_img(failed_id, "failed.jpg"),
+    ];
+    snap.messages.push(msg);
+    snap.attachment_states.insert(
+        loading_id,
+        AttachmentLoadState::Loading {
+            progress_pct: Some(35),
+        },
+    );
+    snap.attachment_states
+        .insert(failed_id, AttachmentLoadState::Failed("timeout".to_owned()));
+
+    let mut ui = MobileUi::new();
+    let _ = run_frame(&mut ui, &snap, 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Chat(chat_id));
+    let _ = run_frame(&mut ui, &snap, 2_000_000);
+
+    let row = ui
+        .chat()
+        .layout()
+        .rendered_rows
+        .iter()
+        .find(|r| r.attachment_rects.iter().any(|(id, _)| *id == loading_id))
+        .expect("message row must be rendered");
+
+    let failed_badge = row
+        .attachment_badges
+        .iter()
+        .find(|(id, _)| *id == failed_id)
+        .map(|(_, label)| label.as_str());
+    assert_eq!(failed_badge, Some("Ошибка · повторить"));
+
+    let loading_rect = row
+        .attachment_rects
+        .iter()
+        .find(|(id, _)| *id == loading_id)
+        .map(|(_, r)| *r)
+        .expect("loading attachment rect");
+
+    tap_rect(&mut ui, loading_rect, 2.0, 10_000_000);
+    let out = run_frame(&mut ui, &snap, 40_000_000);
+    assert!(
+        out.commands.contains(&CoreCommand::CancelImagePreview {
+            attachment_id: loading_id,
+        }),
+        "tapping Loading image in Survival must emit CancelImagePreview, got: {:?}",
+        out.commands
+    );
+}
+
+#[test]
+fn mobile_chat_attach_button_opens_picker_sheet_with_photo_and_file() {
+    let chat_id = Uuid::new_v4();
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let snap = base_snapshot(chat_id, me_id, peer_id);
+
+    let mut ui = MobileUi::new();
+    let _ = run_frame(&mut ui, &snap, 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Chat(chat_id));
+    let _ = run_frame(&mut ui, &snap, 2_000_000);
+
+    // Tap paperclip -> opens ChatAttachPicker sheet without immediately firing OpenPhotoPicker.
+    let attach_rect = ui.chat().layout().attach_rect;
+    tap_rect(&mut ui, attach_rect, 2.0, 10_000_000);
+    let out_open = run_frame(&mut ui, &snap, 40_000_000);
+    assert!(out_open.shell_effects.is_empty());
+    let photo_rect = ui
+        .chat()
+        .layout()
+        .attach_sheet_photo_rect
+        .expect("attach sheet must show Фото / видео");
+    let file_rect = ui
+        .chat()
+        .layout()
+        .attach_sheet_file_rect
+        .expect("attach sheet must show Файл");
+
+    // Tap "Фото / видео" -> ShellEffect::OpenPhotoPicker and closes sheet.
+    tap_rect(&mut ui, photo_rect, 2.0, 60_000_000);
+    let out_photo = run_frame(&mut ui, &snap, 90_000_000);
+    assert!(
+        out_photo
+            .shell_effects
+            .contains(&ShellEffect::OpenPhotoPicker)
+    );
+    assert_eq!(ui.chat().layout().attach_sheet_photo_rect, None);
+
+    // Re-open attach sheet and tap "Файл" -> ShellEffect::OpenFilePicker.
+    let attach_rect = ui.chat().layout().attach_rect;
+    tap_rect(&mut ui, attach_rect, 2.0, 120_000_000);
+    let _ = run_frame(&mut ui, &snap, 150_000_000);
+    let file_rect = ui
+        .chat()
+        .layout()
+        .attach_sheet_file_rect
+        .unwrap_or(file_rect);
+    tap_rect(&mut ui, file_rect, 2.0, 180_000_000);
+    let out_file = run_frame(&mut ui, &snap, 210_000_000);
+    assert!(
+        out_file
+            .shell_effects
+            .contains(&ShellEffect::OpenFilePicker)
+    );
+    assert_eq!(ui.chat().layout().attach_sheet_file_rect, None);
+}
+
+#[test]
+fn mobile_chat_leave_group_waits_for_snapshot_removal_before_popping() {
+    let chat_id = Uuid::new_v4();
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let mut snap = base_snapshot(chat_id, me_id, peer_id);
+    snap.chats_loaded = true;
+    snap.chats[0].kind = rudis_proto::ChatKind::Group;
+
+    let mut ui = MobileUi::new();
+    let _ = run_frame(&mut ui, &snap, 1_000_000);
+    ui.stack_mut().push_screen(ScreenId::Chat(chat_id));
+    let _ = run_frame(&mut ui, &snap, 2_000_000);
+
+    // Open members sheet and tap "Выйти из группы".
+    ui.stack_mut()
+        .open_bottom_sheet(BottomSheetKind::ChatMembersAndSearch, 5_000_000);
+    let _ = run_frame(&mut ui, &snap, 10_000_000);
+    let leave_rect = ui
+        .chat()
+        .layout()
+        .sheet_leave_rect
+        .expect("group members sheet must expose leave button");
+    tap_rect(&mut ui, leave_rect, 2.0, 20_000_000);
+    let out_leave = run_frame(&mut ui, &snap, 50_000_000);
+
+    assert!(
+        out_leave
+            .commands
+            .contains(&CoreCommand::LeaveChat { chat_id }),
+        "tapping leave must emit LeaveChat, got: {:?}",
+        out_leave.commands
+    );
+    assert_eq!(
+        ui.stack().current_screen(),
+        ScreenId::Chat(chat_id),
+        "chat screen must remain open until server removes chat from snapshot.chats"
+    );
+    assert!(!ui.stack().has_interactive_overlay());
+
+    // Once server confirms leave and removes chat from snapshot.chats, sync_chat_lifecycle pops it.
+    snap.chats.clear();
+    let _ = run_frame(&mut ui, &snap, 80_000_000);
+    assert_eq!(ui.stack().current_screen(), ScreenId::Chats);
+}

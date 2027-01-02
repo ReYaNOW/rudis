@@ -12,6 +12,37 @@
 //! - `destroy_surface()` unbinds and destroys surface + context without making GL calls on
 //!   the dropped `GlExecutor`.
 
+/// Standard EGL error code for success.
+pub const EGL_SUCCESS: u32 = 0x3000;
+/// Standard EGL error code when the target surface is no longer valid.
+pub const EGL_BAD_SURFACE: u32 = 0x300D;
+/// Standard EGL error code when a GPU reset or power event invalidated the EGL context.
+pub const EGL_CONTEXT_LOST: u32 = 0x300E;
+
+/// Result of presenting the back buffer via `eglSwapBuffers`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresentOutcome {
+    /// `eglSwapBuffers` succeeded (or no surface is currently bound).
+    Ok,
+    /// `EGL_CONTEXT_LOST` (`0x300E`): all GPU resources and the EGL context are lost.
+    ContextLost,
+    /// `EGL_BAD_SURFACE` (`0x300D`): the current EGL window surface is no longer valid.
+    SurfaceLost,
+    /// Any other EGL error code returned by `eglGetError()`.
+    OtherError(u32),
+}
+
+/// Classifies an `eglGetError()` code returned after a failed `eglSwapBuffers` call.
+#[must_use]
+pub fn classify_swap_error(error_code: u32) -> PresentOutcome {
+    match error_code {
+        EGL_SUCCESS => PresentOutcome::Ok,
+        EGL_CONTEXT_LOST => PresentOutcome::ContextLost,
+        EGL_BAD_SURFACE => PresentOutcome::SurfaceLost,
+        other => PresentOutcome::OtherError(other),
+    }
+}
+
 #[cfg(target_os = "android")]
 mod imp {
     use std::ffi::{CStr, CString, c_char, c_void};
@@ -19,6 +50,8 @@ mod imp {
     use std::sync::{Mutex, OnceLock};
 
     use rudis_gl::GlExecutor;
+
+    use super::{PresentOutcome, classify_swap_error};
 
     type EGLDisplay = *mut c_void;
     type EGLConfig = *mut c_void;
@@ -557,31 +590,37 @@ mod imp {
         }
     }
 
-    pub fn present() {
+    pub fn present() -> PresentOutcome {
         let Ok(api) = egl_api() else {
-            return;
+            return PresentOutcome::Ok;
         };
         let state = match EGL.lock() {
             Ok(state) => state,
-            Err(_) => return,
+            Err(_) => return PresentOutcome::Ok,
         };
         if state.surface.is_null() {
-            return;
+            return PresentOutcome::Ok;
         }
         if unsafe { (api.swap_buffers)(state.display, state.surface) } == 0 {
-            tracing::warn!("swap: eglSwapBuffers failed: 0x{:x}", unsafe {
-                (api.get_error)()
-            });
+            let code = unsafe { (api.get_error)() } as u32;
+            let outcome = classify_swap_error(code);
+            tracing::warn!("swap: eglSwapBuffers failed: 0x{code:x} ({outcome:?})");
+            return outcome;
         }
+        PresentOutcome::Ok
     }
 }
 
 #[cfg(not(target_os = "android"))]
 mod imp {
+    use super::PresentOutcome;
+
     pub fn prewarm() {}
     pub fn resize_surface(_width: u32, _height: u32) {}
     pub fn destroy_surface() {}
-    pub fn present() {}
+    pub fn present() -> PresentOutcome {
+        PresentOutcome::Ok
+    }
 }
 
 /// Process-wide Android EGL handle facade implementing [`crate::ui_session::SurfaceBackend`].
@@ -604,8 +643,8 @@ impl crate::ui_session::SurfaceBackend for EglState {
         destroy_surface();
     }
 
-    fn present(&mut self) {
-        present();
+    fn present(&mut self) -> PresentOutcome {
+        present()
     }
 }
 
@@ -613,3 +652,44 @@ pub use imp::{destroy_surface, present, prewarm, resize_surface};
 
 #[cfg(target_os = "android")]
 pub use imp::create_surface;
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        EGL_BAD_SURFACE, EGL_CONTEXT_LOST, EGL_SUCCESS, PresentOutcome, classify_swap_error,
+    };
+
+    #[test]
+    fn classify_swap_error_maps_success_to_ok() {
+        assert_eq!(classify_swap_error(EGL_SUCCESS), PresentOutcome::Ok);
+    }
+
+    #[test]
+    fn classify_swap_error_maps_context_lost() {
+        assert_eq!(
+            classify_swap_error(EGL_CONTEXT_LOST),
+            PresentOutcome::ContextLost
+        );
+    }
+
+    #[test]
+    fn classify_swap_error_maps_bad_surface() {
+        assert_eq!(
+            classify_swap_error(EGL_BAD_SURFACE),
+            PresentOutcome::SurfaceLost
+        );
+    }
+
+    #[test]
+    fn classify_swap_error_preserves_unknown_error_codes() {
+        const EGL_BAD_ALLOC: u32 = 0x3003;
+        assert_eq!(
+            classify_swap_error(EGL_BAD_ALLOC),
+            PresentOutcome::OtherError(EGL_BAD_ALLOC)
+        );
+        assert_eq!(
+            classify_swap_error(0xDEAD),
+            PresentOutcome::OtherError(0xDEAD)
+        );
+    }
+}

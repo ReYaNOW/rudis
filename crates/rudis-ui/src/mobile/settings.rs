@@ -15,7 +15,7 @@ use rudis_core::ui_contract::{
     AppStateSnapshot, ClientSettingsView, CoreCommand, WsConnectionState,
 };
 use rudis_draw::{Color, DrawList, Rect, palette};
-use rudis_proto::UserKind;
+use rudis_proto::{EffectiveNetworkMode, NetworkModePreference, UserKind};
 use rudis_text::{Icon, IconRasterizer, Paragraph, TextStyle, TextSystem, Wrap};
 
 use crate::avatar_cache::{AvatarTextureCache, UserAvatarSpec, draw_user_avatar};
@@ -55,6 +55,9 @@ const NODE_SETTINGS_AUTOSCROLL: GestureNodeId = GestureNodeId(60_022);
 const NODE_SETTINGS_GIF_META: GestureNodeId = GestureNodeId(60_023);
 const NODE_SETTINGS_CLEAR_CACHE: GestureNodeId = GestureNodeId(60_030);
 const NODE_SETTINGS_LOGOUT: GestureNodeId = GestureNodeId(60_031);
+const NODE_SETTINGS_NET_AUTO: GestureNodeId = GestureNodeId(60_040);
+const NODE_SETTINGS_NET_NORMAL: GestureNodeId = GestureNodeId(60_041);
+const NODE_SETTINGS_NET_LOWBW: GestureNodeId = GestureNodeId(60_042);
 
 /// Recorded layout geometry from the last render of [`MobileSettingsScreen`].
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -71,6 +74,10 @@ pub struct MobileSettingsLayout {
     pub guest_upgrade_submit_rect: Option<Rect>,
     pub guest_upgrade_cancel_rect: Option<Rect>,
     pub guest_upgrade_error: Option<String>,
+    pub network_mode_auto_rect: Rect,
+    pub network_mode_normal_rect: Rect,
+    pub network_mode_lowbw_rect: Rect,
+    pub network_mode_status: String,
     pub voice_mode_row_rect: Rect,
     pub ai_noise_row_rect: Rect,
     pub audio_output_row_rect: Rect,
@@ -105,6 +112,7 @@ enum SettingsHitAction {
     FocusUpgradePassword,
     SubmitGuestUpgrade,
     CancelGuestUpgrade,
+    SetNetworkMode(NetworkModePreference),
     ToggleVoiceMode,
     ToggleAiNoise,
     CycleAudioOutput,
@@ -460,18 +468,29 @@ impl MobileSettingsScreen {
             SettingsHitAction::SubmitGuestUpgrade => {
                 return self.submit_guest_upgrade(ime_texts);
             }
+            SettingsHitAction::SetNetworkMode(pref) => {
+                self.cached_settings.network_mode_pref = pref;
+                out.commands
+                    .push(CoreCommand::SetNetworkModePreference(pref));
+            }
             SettingsHitAction::ToggleVoiceMode => {
-                let next = match self.cached_settings.voice_mode {
-                    VoiceMode::Vad { .. } => VoiceMode::PushToTalk { active: false },
-                    VoiceMode::PushToTalk { .. } => VoiceMode::Vad {
-                        threshold_db: self.cached_settings.vad_threshold,
-                    },
-                };
-                out.commands.push(CoreCommand::SetVoiceMode(next));
+                if matches!(
+                    self.cached_settings.voice_mode,
+                    VoiceMode::PushToTalk { .. }
+                ) {
+                    let mut next = self.cached_settings.clone();
+                    next.voice_mode = VoiceMode::Vad {
+                        threshold_db: next.vad_threshold,
+                    };
+                    self.cached_settings = next.clone();
+                    out.commands
+                        .push(CoreCommand::UpdateClientSettings(Box::new(next)));
+                }
             }
             SettingsHitAction::ToggleAiNoise => {
                 let mut next = self.cached_settings.clone();
                 next.ai_noise_suppression = !next.ai_noise_suppression;
+                self.cached_settings = next.clone();
                 out.commands
                     .push(CoreCommand::UpdateClientSettings(Box::new(next)));
             }
@@ -485,6 +504,7 @@ impl MobileSettingsScreen {
                         .unwrap_or(0);
                     let next = (cur + 1) % self.cached_audio_outputs.len();
                     if let Some(dev_id) = self.cached_audio_outputs.get(next).cloned() {
+                        self.cached_settings.selected_audio_output = Some(dev_id.clone());
                         out.commands.push(CoreCommand::SelectDevices {
                             audio_in: self.cached_settings.selected_audio_input.clone(),
                             audio_out: Some(dev_id),
@@ -499,24 +519,28 @@ impl MobileSettingsScreen {
             SettingsHitAction::ToggleNotifications => {
                 let mut next = self.cached_settings.clone();
                 next.notifications_enabled = !next.notifications_enabled;
+                self.cached_settings = next.clone();
                 out.commands
                     .push(CoreCommand::UpdateClientSettings(Box::new(next)));
             }
             SettingsHitAction::ToggleSounds => {
                 let mut next = self.cached_settings.clone();
                 next.sounds_enabled = !next.sounds_enabled;
+                self.cached_settings = next.clone();
                 out.commands
                     .push(CoreCommand::UpdateClientSettings(Box::new(next)));
             }
             SettingsHitAction::ToggleAutoscroll => {
                 let mut next = self.cached_settings.clone();
                 next.autoscroll_on_typing = !next.autoscroll_on_typing;
+                self.cached_settings = next.clone();
                 out.commands
                     .push(CoreCommand::UpdateClientSettings(Box::new(next)));
             }
             SettingsHitAction::ToggleGifMeta => {
                 let mut next = self.cached_settings.clone();
                 next.show_gif_metadata = !next.show_gif_metadata;
+                self.cached_settings = next.clone();
                 out.commands
                     .push(CoreCommand::UpdateClientSettings(Box::new(next)));
             }
@@ -582,6 +606,7 @@ impl MobileSettingsScreen {
             self.guest_upgrade_open = false;
             self.guest_upgrade_error = None;
         }
+        cy = self.render_network_section(&mut args, pad, iw, cy, s);
         cy = self.render_audio_video_section(&mut args, pad, iw, cy, s);
         cy = self.render_notifications_section(&mut args, pad, iw, cy, s);
         cy = self.render_storage_account_section(&mut args, pad, iw, cy, s);
@@ -652,6 +677,9 @@ impl MobileSettingsScreen {
         if let Some(r) = &mut self.layout.guest_upgrade_cancel_rect {
             shift(r);
         }
+        shift(&mut self.layout.network_mode_auto_rect);
+        shift(&mut self.layout.network_mode_normal_rect);
+        shift(&mut self.layout.network_mode_lowbw_rect);
         shift(&mut self.layout.voice_mode_row_rect);
         shift(&mut self.layout.ai_noise_row_rect);
         shift(&mut self.layout.audio_output_row_rect);
@@ -1030,6 +1058,88 @@ impl MobileSettingsScreen {
         (card.bottom() + 18.0).round()
     }
 
+    fn render_network_section(
+        &mut self,
+        args: &mut SettingsRenderArgs<'_>,
+        x: f32,
+        w: f32,
+        cy: f32,
+        s: f32,
+    ) -> f32 {
+        draw_section_header(args.list, args.text, x, cy, w, "СЕТЬ И ТРАФИК", s);
+        if args.snapshot.effective_network_mode == EffectiveNetworkMode::Survival {
+            let status = "Активен: 12–15 КБ/с";
+            self.layout.network_mode_status = status.to_owned();
+            let mut p = Paragraph::new(Wrap::Words);
+            p.push(status, TextStyle::sans_bold(11.0, palette::WARNING));
+            p.layout(args.text, (w * 0.5).max(80.0), s);
+            let tw = p.max_line_width_px() / s;
+            let sx = round_px(x + w - tw - 4.0, s) / s;
+            let sy = round_px(cy + 2.0, s) / s;
+            args.text.draw_paragraph(args.list, &p, sx, sy);
+        }
+
+        let card_y = (cy + 22.0).round();
+        let card_h = 48.0;
+        let card = snap_rect(Rect::new(x, card_y, w, card_h), s);
+        args.list.rounded_rect(card, [14.0; 4], palette::BG_PANEL);
+        args.list
+            .rounded_rect_border(card, [14.0; 4], 1.0, palette::BORDER);
+
+        let inner_pad = 6.0;
+        let gap = 4.0;
+        let seg_w = ((w - inner_pad * 2.0 - gap * 2.0) / 3.0).max(40.0).floor();
+        let seg_h = (card_h - inner_pad * 2.0).round();
+        let seg_y = (card_y + inner_pad).round();
+        let active = args.snapshot.network_mode_pref;
+
+        let items = [
+            (NODE_SETTINGS_NET_AUTO, NetworkModePreference::Auto, "Авто"),
+            (
+                NODE_SETTINGS_NET_NORMAL,
+                NetworkModePreference::Normal,
+                "Обычный",
+            ),
+            (
+                NODE_SETTINGS_NET_LOWBW,
+                NetworkModePreference::LowBandwidth,
+                "12–15 КБ/с",
+            ),
+        ];
+
+        for (idx, (node, pref, label)) in items.into_iter().enumerate() {
+            let sx = (x + inner_pad + (seg_w + gap) * idx as f32).round();
+            let sw = if idx == 2 {
+                (x + w - inner_pad - sx).max(seg_w).round()
+            } else {
+                seg_w
+            };
+            let rect = snap_rect(Rect::new(sx, seg_y, sw, seg_h), s);
+            let is_selected = active == pref;
+            let bg = if is_selected {
+                palette::ACCENT
+            } else {
+                palette::BG
+            };
+            let fg = if is_selected {
+                palette::TEXT
+            } else {
+                palette::TEXT_SECONDARY
+            };
+            args.list.rounded_rect(rect, [10.0; 4], bg);
+            draw_centered_text(args.list, args.text, rect, label, 12.5, fg, s);
+            match pref {
+                NetworkModePreference::Auto => self.layout.network_mode_auto_rect = rect,
+                NetworkModePreference::Normal => self.layout.network_mode_normal_rect = rect,
+                NetworkModePreference::LowBandwidth => self.layout.network_mode_lowbw_rect = rect,
+            }
+            self.hits
+                .push((node, rect, SettingsHitAction::SetNetworkMode(pref)));
+        }
+
+        (card.bottom() + 14.0).round()
+    }
+
     fn render_audio_video_section(
         &mut self,
         args: &mut SettingsRenderArgs<'_>,
@@ -1046,10 +1156,7 @@ impl MobileSettingsScreen {
         args.list
             .rounded_rect_border(card, [14.0; 4], 1.0, palette::BORDER);
 
-        let voice_val = match args.snapshot.settings.voice_mode {
-            VoiceMode::Vad { .. } => "Активация по голосу ›",
-            VoiceMode::PushToTalk { .. } => "Нажми и говори ›",
-        };
+        let voice_val = "Активация голосом";
         let r0 = snap_rect(Rect::new(x, card_y, w, row_h), s);
         draw_value_row(
             args.list,
@@ -1554,3 +1661,157 @@ fn draw_left_text(
 #[cfg(test)]
 #[path = "settings_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod wave7_tests {
+    use super::*;
+
+    #[test]
+    fn test_voice_mode_tap_does_not_switch_vad_to_ptt() {
+        let mut screen = MobileSettingsScreen::new();
+        screen.cached_settings.voice_mode = VoiceMode::Vad {
+            threshold_db: -42.0,
+        };
+        screen.hits.push((
+            NODE_SETTINGS_VOICE_MODE,
+            Rect::new(0.0, 0.0, 200.0, 54.0),
+            SettingsHitAction::ToggleVoiceMode,
+        ));
+
+        let out = screen.handle_tap(NODE_SETTINGS_VOICE_MODE, &HashMap::new());
+        assert!(out.commands.is_empty());
+    }
+
+    #[test]
+    fn test_voice_mode_tap_resets_ptt_back_to_vad_via_update_client_settings() {
+        let mut screen = MobileSettingsScreen::new();
+        screen.cached_settings.vad_threshold = -38.0;
+        screen.cached_settings.voice_mode = VoiceMode::PushToTalk { active: false };
+        screen.hits.push((
+            NODE_SETTINGS_VOICE_MODE,
+            Rect::new(0.0, 0.0, 200.0, 54.0),
+            SettingsHitAction::ToggleVoiceMode,
+        ));
+
+        let out = screen.handle_tap(NODE_SETTINGS_VOICE_MODE, &HashMap::new());
+        assert_eq!(out.commands.len(), 1);
+        match &out.commands[0] {
+            CoreCommand::UpdateClientSettings(settings) => {
+                assert_eq!(
+                    settings.voice_mode,
+                    VoiceMode::Vad {
+                        threshold_db: -38.0,
+                    }
+                );
+            }
+            other => panic!("expected UpdateClientSettings, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_rapid_two_toggles_without_render_preserve_both_changes() {
+        let mut screen = MobileSettingsScreen::new();
+        screen.cached_settings.notifications_enabled = true;
+        screen.cached_settings.sounds_enabled = true;
+        screen.hits.push((
+            NODE_SETTINGS_NOTIFICATIONS,
+            Rect::new(0.0, 0.0, 200.0, 54.0),
+            SettingsHitAction::ToggleNotifications,
+        ));
+        screen.hits.push((
+            NODE_SETTINGS_SOUNDS,
+            Rect::new(0.0, 60.0, 200.0, 54.0),
+            SettingsHitAction::ToggleSounds,
+        ));
+
+        let out1 = screen.handle_tap(NODE_SETTINGS_NOTIFICATIONS, &HashMap::new());
+        let out2 = screen.handle_tap(NODE_SETTINGS_SOUNDS, &HashMap::new());
+
+        assert_eq!(out1.commands.len(), 1);
+        match &out1.commands[0] {
+            CoreCommand::UpdateClientSettings(settings) => {
+                assert!(!settings.notifications_enabled);
+                assert!(settings.sounds_enabled);
+            }
+            other => panic!("expected UpdateClientSettings, got {other:?}"),
+        }
+
+        assert_eq!(out2.commands.len(), 1);
+        match &out2.commands[0] {
+            CoreCommand::UpdateClientSettings(settings) => {
+                assert!(!settings.notifications_enabled);
+                assert!(!settings.sounds_enabled);
+            }
+            other => panic!("expected UpdateClientSettings, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_rapid_network_mode_then_toggle_preserves_network_mode_pref() {
+        let mut screen = MobileSettingsScreen::new();
+        screen.cached_settings.network_mode_pref = NetworkModePreference::Auto;
+        screen.cached_settings.notifications_enabled = true;
+        screen.hits.push((
+            NODE_SETTINGS_NET_LOWBW,
+            Rect::new(0.0, 0.0, 200.0, 54.0),
+            SettingsHitAction::SetNetworkMode(NetworkModePreference::LowBandwidth),
+        ));
+        screen.hits.push((
+            NODE_SETTINGS_NOTIFICATIONS,
+            Rect::new(0.0, 60.0, 200.0, 54.0),
+            SettingsHitAction::ToggleNotifications,
+        ));
+
+        let out1 = screen.handle_tap(NODE_SETTINGS_NET_LOWBW, &HashMap::new());
+        let out2 = screen.handle_tap(NODE_SETTINGS_NOTIFICATIONS, &HashMap::new());
+
+        assert!(matches!(
+            out1.commands.as_slice(),
+            [CoreCommand::SetNetworkModePreference(
+                NetworkModePreference::LowBandwidth
+            )]
+        ));
+        match out2.commands.as_slice() {
+            [CoreCommand::UpdateClientSettings(settings)] => {
+                assert_eq!(
+                    settings.network_mode_pref,
+                    NetworkModePreference::LowBandwidth
+                );
+                assert!(!settings.notifications_enabled);
+            }
+            other => panic!("expected UpdateClientSettings, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_rapid_cycle_audio_output_without_render_advances_selection() {
+        let mut screen = MobileSettingsScreen::new();
+        screen.cached_audio_outputs =
+            vec!["out-1".to_owned(), "out-2".to_owned(), "out-3".to_owned()];
+        screen.cached_settings.selected_audio_output = Some("out-1".to_owned());
+        screen.hits.push((
+            NODE_SETTINGS_AUDIO_OUTPUT,
+            Rect::new(0.0, 0.0, 200.0, 54.0),
+            SettingsHitAction::CycleAudioOutput,
+        ));
+
+        let out1 = screen.handle_tap(NODE_SETTINGS_AUDIO_OUTPUT, &HashMap::new());
+        let out2 = screen.handle_tap(NODE_SETTINGS_AUDIO_OUTPUT, &HashMap::new());
+
+        assert_eq!(out1.commands.len(), 1);
+        match &out1.commands[0] {
+            CoreCommand::SelectDevices { audio_out, .. } => {
+                assert_eq!(audio_out.as_deref(), Some("out-2"));
+            }
+            other => panic!("expected SelectDevices, got {other:?}"),
+        }
+
+        assert_eq!(out2.commands.len(), 1);
+        match &out2.commands[0] {
+            CoreCommand::SelectDevices { audio_out, .. } => {
+                assert_eq!(audio_out.as_deref(), Some("out-3"));
+            }
+            other => panic!("expected SelectDevices, got {other:?}"),
+        }
+    }
+}

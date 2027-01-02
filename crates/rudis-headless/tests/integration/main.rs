@@ -1,6 +1,8 @@
 #[cfg(target_os = "linux")]
 mod chat_gif_preview_recovery;
 #[cfg(target_os = "linux")]
+mod evo_w2_ui_scenes;
+#[cfg(target_os = "linux")]
 mod gl_executor;
 #[cfg(target_os = "linux")]
 mod social_scenes;

@@ -17,12 +17,17 @@ use crate::mobile::MobileInsets;
 use crate::mobile::gesture::GestureNodeId;
 use crate::mobile::ime::{COMPOSER_MIN_HEIGHT_DP, ImeFieldId};
 
+const NODE_SHEET_BODY: GestureNodeId = GestureNodeId(306);
+
 impl MobileChatsScreen {
     pub(super) fn handle_sheet_tap(
         &mut self,
         node_id: GestureNodeId,
         ime_texts: &HashMap<ImeFieldId, String>,
     ) -> ChatsTapOutcome {
+        if node_id == NODE_SHEET_BODY {
+            return ChatsTapOutcome::default();
+        }
         let Some(action) = self
             .sheet_hits
             .iter()
@@ -129,6 +134,8 @@ impl MobileChatsScreen {
             .rounded_rect(sr, [16.0, 16.0, 0.0, 0.0], palette::BG_PANEL);
         env.list
             .rounded_rect_border(sr, [16.0, 16.0, 0.0, 0.0], 1.0, palette::BORDER);
+        self.sheet_hits
+            .push((NODE_SHEET_BODY, sr, SheetHitAction::ScrimTap));
         let hdl = env.r((vw - 36.0) * 0.5, sy + 10.0, 36.0, 4.0);
         env.fill(hdl, 2.0, palette::TEXT_MUTED);
 
@@ -303,5 +310,71 @@ impl MobileChatsScreen {
             cy = (cy + 52.0).round();
         }
         cy
+    }
+}
+
+#[cfg(test)]
+mod wave8_tests {
+    use rudis_core::ui_contract::{AppStateSnapshot, AuthPhase};
+    use rudis_draw::DrawList;
+    use rudis_text::TextSystem;
+
+    use super::*;
+    use crate::avatar_cache::AvatarTextureCache;
+    use crate::call_panel::VideoTexturePool;
+    use crate::mobile::stack::{BottomSheetKind, ScreenId};
+    use crate::mobile::{MobileFrameCtx, MobileUi};
+
+    #[test]
+    fn test_new_chat_sheet_body_tap_does_not_dismiss_scrim() {
+        let mut ui = MobileUi::new();
+        let snap = AppStateSnapshot {
+            auth_phase: AuthPhase::Authenticated,
+            ..AppStateSnapshot::default()
+        };
+        ui.stack_mut().replace_root(ScreenId::Chats);
+        ui.stack_mut()
+            .open_bottom_sheet(BottomSheetKind::NewChatOrGroup, 1_000_000);
+
+        let mut list = DrawList::new();
+        let mut text = TextSystem::without_fallback();
+        let mut avatars = AvatarTextureCache::new();
+        let mut videos = VideoTexturePool::new();
+        let _ = ui.frame(MobileFrameCtx {
+            snapshot: &snap,
+            video_frames: &[],
+            list: &mut list,
+            text: &mut text,
+            avatars: &mut avatars,
+            videos: &mut videos,
+            viewport_px: (1000, 2000),
+            scale: 2.0,
+            frame_time_nanos: 1_000_000,
+        });
+
+        let sr = ui
+            .chats()
+            .layout()
+            .sheet_rect
+            .expect("sheet_rect must be set");
+        let empty_ime = HashMap::new();
+        // Tap on empty body area inside the sheet -> consumed, does NOT dismiss scrim.
+        let body_target = ui.chats().hit_test(
+            (sr.x + sr.w * 0.5) * 2.0,
+            (sr.y + sr.h - 20.0) * 2.0,
+            2.0,
+            true,
+        );
+        assert_eq!(body_target.tap, Some(NODE_SHEET_BODY));
+        let body_out = ui.chats_mut().handle_tap(NODE_SHEET_BODY, &empty_ime, true);
+        assert!(!body_out.dismiss_sheet_scrim);
+
+        // Tap on scrim above the sheet -> dismisses scrim.
+        let scrim_target = ui.chats().hit_test(200.0, 20.0, 2.0, true);
+        assert_eq!(scrim_target.tap, Some(NODE_SHEET_SCRIM));
+        let scrim_out = ui
+            .chats_mut()
+            .handle_tap(NODE_SHEET_SCRIM, &empty_ime, true);
+        assert!(scrim_out.dismiss_sheet_scrim);
     }
 }

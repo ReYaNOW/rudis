@@ -279,88 +279,35 @@ fn convert_bgra_to_rgba_rows(
     true
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn f32_to_i16(sample: f32) -> i16 {
-    if !sample.is_finite() {
-        return 0;
+/// Convert logical macOS points (`SCWindow.frame().size` / `SCDisplay.width()/height()`)
+/// into physical pixel dimensions using the display's backing scale factor.
+///
+/// Non-finite or non-positive scale factors safely fall back to `1.0`. Zero input
+/// dimensions return `(0, 0)`.
+#[must_use]
+pub fn scale_logical_size_for_backing(
+    logical_w: u32,
+    logical_h: u32,
+    backing_scale: f64,
+) -> (u32, u32) {
+    if logical_w == 0 || logical_h == 0 {
+        return (0, 0);
     }
-    (sample.clamp(-1.0, 1.0) * 32_767.0).round() as i16
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn decode_pcm_buffers_to_mono_i16(
-    buffers: &[&[u8]],
-    is_float: bool,
-    is_non_interleaved: bool,
-    channels: usize,
-) -> Vec<i16> {
-    if channels == 0 {
-        return Vec::new();
-    }
-    let Some(&buf0) = buffers.first() else {
-        return Vec::new();
+    let scale = if backing_scale.is_finite() && backing_scale > 0.0 {
+        backing_scale
+    } else {
+        1.0
     };
-    let read_f32 = |b: &[u8; 4]| f32::from_ne_bytes(*b);
-    let read_i16 = |b: &[u8; 2]| i16::from_ne_bytes(*b);
-
-    if is_float && is_non_interleaved {
-        if let Some(&buf1) = buffers.get(1) {
-            return buf0
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(buf1.as_chunks::<4>().0)
-                .map(|(l, r)| f32_to_i16(0.5 * (read_f32(l) + read_f32(r))))
-                .collect();
-        }
-        return buf0
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| f32_to_i16(read_f32(b)))
-            .collect();
-    }
-    if is_float {
-        let floats: Vec<f32> = buf0.as_chunks::<4>().0.iter().map(read_f32).collect();
-        if channels == 1 {
-            return floats.into_iter().map(f32_to_i16).collect();
-        }
-        return floats
-            .chunks_exact(channels)
-            .map(|f| f32_to_i16(0.5 * (f[0] + f[1])))
-            .collect();
-    }
-    if is_non_interleaved {
-        if let Some(&buf1) = buffers.get(1) {
-            return buf0
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .zip(buf1.as_chunks::<2>().0)
-                .map(|(l, r)| ((i32::from(read_i16(l)) + i32::from(read_i16(r))) / 2) as i16)
-                .collect();
-        }
-        return buf0.as_chunks::<2>().0.iter().map(read_i16).collect();
-    }
-    let samples: Vec<i16> = buf0.as_chunks::<2>().0.iter().map(read_i16).collect();
-    if channels == 1 {
-        return samples;
-    }
-    if channels == 2 {
-        let mut mono = Vec::with_capacity(samples.len() / 2);
-        crate::screen_capture::downmix_stereo_to_mono_i16(&samples, &mut mono);
-        return mono;
-    }
-    samples
-        .chunks_exact(channels)
-        .map(|f| ((i32::from(f[0]) + i32::from(f[1])) / 2) as i16)
-        .collect()
+    let max_dim = f64::from(u32::MAX);
+    let w = (f64::from(logical_w) * scale).round().clamp(1.0, max_dim) as u32;
+    let h = (f64::from(logical_h) * scale).round().clamp(1.0, max_dim) as u32;
+    (w, h)
 }
 
 #[cfg(target_os = "macos")]
 mod imp {
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
@@ -386,7 +333,11 @@ mod imp {
     use super::{
         MacOsVersion, ScStreamFilterKind, ScStreamSpec, ScStreamTopology, plan_scstream_topology,
     };
-    use crate::audio::{FRAME_SAMPLES_10MS, TARGET_SAMPLE_RATE};
+    use crate::audio::TARGET_SAMPLE_RATE;
+    use crate::screen_capture::macos_audio::{
+        MacOsAudioPipeline, classify_asbd_pcm_format, sanitize_sample_rate,
+        validate_audio_buffer_list_count, validate_audio_buffer_list_size,
+    };
     use crate::screen_capture::{
         CapturedVideoFrame, ScreenAudioPacket, ScreenCaptureError, ScreenCaptureSession,
         fit_even_dimensions, target_bounding_box,
@@ -396,7 +347,6 @@ mod imp {
     const SC_STREAM_ERROR_USER_DECLINED: NSInteger = -3801;
     const BGRA_PIXEL_FORMAT: u32 = 0x4247_5241; // kCVPixelFormatType_32BGRA ('BGRA')
     const K_CVPIXEL_BUFFER_LOCK_READ_ONLY: u64 = 1;
-    const K_AUDIO_FORMAT_FLAG_IS_FLOAT: u32 = 1 << 0;
     const K_AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED: u32 = 1 << 5;
     const K_CMSAMPLE_BUFFER_FLAG_AUDIO_BUFFER_LIST_ASSURE_16_BYTE_ALIGNMENT: u32 = 1 << 0;
     const MAX_SC_DIM: usize = 16_384;
@@ -405,7 +355,7 @@ mod imp {
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct AudioStreamBasicDescription {
-        _sample_rate: f64,
+        sample_rate: f64,
         _format_id: u32,
         format_flags: u32,
         _bytes_per_packet: u32,
@@ -424,21 +374,15 @@ mod imp {
         data: *mut c_void,
     }
 
-    impl AudioBuffer {
-        const fn empty() -> Self {
-            Self {
-                _number_channels: 0,
-                data_byte_size: 0,
-                data: std::ptr::null_mut(),
-            }
-        }
+    #[repr(C)]
+    struct AudioBufferListHeader {
+        _number_buffers: u32,
+        buffers: [AudioBuffer; 1],
     }
 
-    #[repr(C)]
-    struct AudioBufferList2 {
-        number_buffers: u32,
-        buffers: [AudioBuffer; 2],
-    }
+    #[repr(C, align(16))]
+    #[derive(Clone, Copy)]
+    struct Aligned16([u8; 16]);
 
     #[link(name = "CoreMedia", kind = "framework")]
     unsafe extern "C" {
@@ -451,7 +395,7 @@ mod imp {
         fn CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
             sbuf: *const CMSampleBuffer,
             buffer_list_size_needed_out: *mut usize,
-            buffer_list_out: *mut AudioBufferList2,
+            buffer_list_out: *mut c_void,
             buffer_list_size: usize,
             block_buffer_structure_allocator: *const c_void,
             block_buffer_memory_allocator: *const c_void,
@@ -473,6 +417,82 @@ mod imp {
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         fn CFRelease(cf: *const c_void);
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGDisplayCopyDisplayMode(display: u32) -> *const c_void;
+        fn CGDisplayModeGetPixelWidth(mode: *const c_void) -> usize;
+        fn CGDisplayModeGetWidth(mode: *const c_void) -> usize;
+        fn CGDisplayModeRelease(mode: *const c_void);
+    }
+
+    fn filter_backing_scale(filter: &SCContentFilter) -> Option<f64> {
+        // SAFETY: `respondsToSelector:` safely probes macOS 14+ `pointPixelScale`.
+        let supported = unsafe { filter.respondsToSelector(sel!(pointPixelScale)) };
+        if !supported {
+            return None;
+        }
+        // SAFETY: Selector availability verified above.
+        let scale = f64::from(unsafe { filter.pointPixelScale() });
+        if scale.is_finite() && scale > 0.0 {
+            Some(scale)
+        } else {
+            None
+        }
+    }
+
+    fn display_backing_scale(display_id: u32) -> f64 {
+        // SAFETY: `CGDisplayCopyDisplayMode` returns a retained mode or null.
+        let mode = unsafe { CGDisplayCopyDisplayMode(display_id) };
+        if mode.is_null() {
+            return 1.0;
+        }
+        // SAFETY: `mode` is non-null until released below.
+        let (pixel_w, logical_w) = unsafe {
+            (
+                CGDisplayModeGetPixelWidth(mode),
+                CGDisplayModeGetWidth(mode),
+            )
+        };
+        // SAFETY: Paired with `CGDisplayCopyDisplayMode`.
+        unsafe {
+            CGDisplayModeRelease(mode);
+        }
+        if pixel_w > 0 && logical_w > 0 {
+            let scale = (pixel_w as f64) / (logical_w as f64);
+            if scale.is_finite() && scale > 0.0 {
+                return scale;
+            }
+        }
+        1.0
+    }
+
+    fn fallback_window_backing_scale(
+        content: &SCShareableContent,
+        origin_x: f64,
+        origin_y: f64,
+        width: f64,
+        height: f64,
+    ) -> f64 {
+        let displays = unsafe { content.displays() };
+        let count = displays.count();
+        if count == 0 {
+            return 1.0;
+        }
+        let cx = origin_x + width * 0.5;
+        let cy = origin_y + height * 0.5;
+        for idx in 0..count {
+            let display = displays.objectAtIndex(idx);
+            let dframe = unsafe { display.frame() };
+            let in_x = cx >= dframe.origin.x && cx < dframe.origin.x + dframe.size.width;
+            let in_y = cy >= dframe.origin.y && cy < dframe.origin.y + dframe.size.height;
+            if in_x && in_y {
+                return display_backing_scale(unsafe { display.displayID() });
+            }
+        }
+        let primary = displays.objectAtIndex(0);
+        display_backing_scale(unsafe { primary.displayID() })
     }
 
     struct PixelBufferLockGuard(*mut c_void);
@@ -639,7 +659,6 @@ mod imp {
             });
         }
 
-        let self_pid = std::process::id() as i32;
         let windows = unsafe { content.windows() };
         for idx in 0..windows.count() {
             let win = windows.objectAtIndex(idx);
@@ -654,7 +673,10 @@ mod imp {
             }
             let app = unsafe { win.owningApplication() };
             let pid = app.as_ref().map(|a| unsafe { a.processID() });
-            if pid == Some(self_pid) {
+            if pid
+                .and_then(|p| u32::try_from(p).ok())
+                .is_some_and(crate::screen_capture::is_excluded_rudis_pid)
+            {
                 continue;
             }
             let title = unsafe { win.title() }
@@ -765,7 +787,10 @@ mod imp {
         Some(unsafe { std::slice::from_raw_parts(buf.data.cast::<u8>(), len) })
     }
 
-    fn extract_audio_mono_i16(sample_buffer: &CMSampleBuffer) -> Vec<i16> {
+    fn extract_audio_packets(
+        sample_buffer: &CMSampleBuffer,
+        audio_pipeline: &Mutex<MacOsAudioPipeline>,
+    ) -> Vec<ScreenAudioPacket> {
         // SAFETY: `sample_buffer` is a valid CMSampleBuffer reference from ScreenCaptureKit.
         let fmt_desc = unsafe { CMSampleBufferGetFormatDescription(sample_buffer as *const _) };
         if fmt_desc.is_null() {
@@ -779,19 +804,50 @@ mod imp {
         // SAFETY: `asbd_ptr` is non-null and valid for the lifetime of `fmt_desc`.
         let asbd = unsafe { *asbd_ptr };
 
-        let mut abl = AudioBufferList2 {
-            number_buffers: 0,
-            buffers: [AudioBuffer::empty(); 2],
+        let Some(pcm_format) = classify_asbd_pcm_format(asbd.format_flags, asbd.bits_per_channel)
+        else {
+            return Vec::new();
         };
+        if sanitize_sample_rate(asbd.sample_rate).is_none() {
+            return Vec::new();
+        }
+
         let mut size_needed: usize = 0;
-        let mut block_buf: *const c_void = std::ptr::null();
-        // SAFETY: `abl` is large enough for up to 2 buffers (mono/stereo planar or interleaved).
-        let status = unsafe {
+        // SAFETY: Passing `buffer_list_out = null_mut()` and `buffer_list_size = 0` queries
+        // the required `AudioBufferList` byte size without retaining a block buffer.
+        let query_status = unsafe {
             CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
                 sample_buffer as *const _,
                 &mut size_needed,
-                &mut abl,
-                std::mem::size_of::<AudioBufferList2>(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        let buffers_offset = std::mem::offset_of!(AudioBufferListHeader, buffers);
+        if query_status != 0 {
+            return Vec::new();
+        }
+        let Some(valid_size) = validate_audio_buffer_list_size(size_needed, buffers_offset) else {
+            return Vec::new();
+        };
+
+        let block_size = std::mem::size_of::<Aligned16>();
+        let mut storage = vec![Aligned16([0_u8; 16]); valid_size.div_ceil(block_size)];
+        let allocated_bytes = storage.len() * block_size;
+        let mut size_needed_actual: usize = 0;
+        let mut block_buf: *const c_void = std::ptr::null();
+        // SAFETY: `storage` is 16-byte aligned (>= align_of::<AudioBufferListHeader>()) and
+        // provides `allocated_bytes >= valid_size` writable zeroed bytes.
+        let status = unsafe {
+            CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+                sample_buffer as *const _,
+                &mut size_needed_actual,
+                storage.as_mut_ptr().cast::<c_void>(),
+                allocated_bytes,
                 std::ptr::null(),
                 std::ptr::null(),
                 K_CMSAMPLE_BUFFER_FLAG_AUDIO_BUFFER_LIST_ASSURE_16_BYTE_ALIGNMENT,
@@ -799,36 +855,58 @@ mod imp {
             )
         };
         let block_guard = CfReleaseGuard(block_buf);
-        if status != 0 || abl.number_buffers == 0 {
+        if status != 0 {
             return Vec::new();
         }
 
-        let is_float =
-            (asbd.format_flags & K_AUDIO_FORMAT_FLAG_IS_FLOAT) != 0 && asbd.bits_per_channel == 32;
-        let is_i16 =
-            (asbd.format_flags & K_AUDIO_FORMAT_FLAG_IS_FLOAT) == 0 && asbd.bits_per_channel == 16;
-        if !is_float && !is_i16 {
-            return Vec::new();
-        }
-        let is_non_interleaved = (asbd.format_flags & K_AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED) != 0;
-        let channels = (asbd.channels_per_frame as usize).max(1);
-
-        let Some(buf0) = buffer_bytes(&abl.buffers[0], &block_guard) else {
+        // SAFETY: `storage` is 16-byte aligned and `allocated_bytes >= buffers_offset >= 4`, so
+        // reading `mNumberBuffers` (`u32` at offset 0) is aligned and in-bounds.
+        let number_buffers = unsafe { *storage.as_ptr().cast::<u32>() };
+        let Some(buffer_count) = validate_audio_buffer_list_count(
+            number_buffers,
+            buffers_offset,
+            std::mem::size_of::<AudioBuffer>(),
+            allocated_bytes,
+        ) else {
             return Vec::new();
         };
-        if is_non_interleaved && abl.number_buffers >= 2 {
-            let Some(buf1) = buffer_bytes(&abl.buffers[1], &block_guard) else {
-                return Vec::new();
-            };
-            super::decode_pcm_buffers_to_mono_i16(
-                &[buf0, buf1],
-                is_float,
+
+        // SAFETY: `storage` is 16-byte aligned (>= align_of::<AudioBuffer>()), `buffers_offset` is
+        // a multiple of `align_of::<AudioBuffer>()`, and
+        // `buffers_offset + buffer_count * size_of::<AudioBuffer>() <= allocated_bytes`.
+        let audio_buffers = unsafe {
+            let ptr = storage
+                .as_ptr()
+                .cast::<u8>()
+                .add(buffers_offset)
+                .cast::<AudioBuffer>();
+            std::slice::from_raw_parts(ptr, buffer_count)
+        };
+
+        let mut slices = Vec::with_capacity(audio_buffers.len());
+        for buf in audio_buffers {
+            if let Some(bytes) = buffer_bytes(buf, &block_guard) {
+                slices.push(bytes);
+            }
+        }
+        if slices.is_empty() {
+            return Vec::new();
+        }
+
+        let is_non_interleaved = (asbd.format_flags & K_AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED) != 0;
+        let channels = asbd.channels_per_frame as usize;
+        let mut packets = Vec::new();
+        if let Ok(mut pipeline) = audio_pipeline.lock() {
+            pipeline.push_pcm_and_drain_packets(
+                &slices,
+                pcm_format,
                 is_non_interleaved,
                 channels,
-            )
-        } else {
-            super::decode_pcm_buffers_to_mono_i16(&[buf0], is_float, is_non_interleaved, channels)
+                asbd.sample_rate,
+                &mut packets,
+            );
         }
+        packets
     }
 
     struct SharedCaptureState {
@@ -839,8 +917,10 @@ mod imp {
         audio_unavailable_reason: Mutex<Option<String>>,
         video_cond: Condvar,
         video_slot: Mutex<Option<CapturedVideoFrame>>,
+        last_frame_width: AtomicU32,
+        last_frame_height: AtomicU32,
         audio_tx: Mutex<Option<SyncSender<ScreenAudioPacket>>>,
-        audio_accum: Mutex<Vec<i16>>,
+        audio_pipeline: Mutex<MacOsAudioPipeline>,
     }
 
     struct OutputIvars {
@@ -907,12 +987,20 @@ mod imp {
                 if !ivars.accept_video {
                     return;
                 }
-                if let Some(frame) = extract_video_frame(sample_buffer, ivars.state.started_at)
-                    && let Ok(mut slot) = ivars.state.video_slot.lock()
-                {
-                    *slot = Some(frame);
-                    drop(slot);
-                    ivars.state.video_cond.notify_one();
+                if let Some(frame) = extract_video_frame(sample_buffer, ivars.state.started_at) {
+                    ivars
+                        .state
+                        .last_frame_width
+                        .store(frame.width, Ordering::Release);
+                    ivars
+                        .state
+                        .last_frame_height
+                        .store(frame.height, Ordering::Release);
+                    if let Ok(mut slot) = ivars.state.video_slot.lock() {
+                        *slot = Some(frame);
+                        drop(slot);
+                        ivars.state.video_cond.notify_one();
+                    }
                 }
             } else if output_type == SCStreamOutputType::Audio {
                 if !ivars.accept_audio.load(Ordering::Acquire)
@@ -920,21 +1008,7 @@ mod imp {
                 {
                     return;
                 }
-                let mono = extract_audio_mono_i16(sample_buffer);
-                if mono.is_empty() {
-                    return;
-                }
-                let mut packets = Vec::new();
-                if let Ok(mut accum) = ivars.state.audio_accum.lock() {
-                    accum.extend_from_slice(&mono);
-                    while accum.len() >= FRAME_SAMPLES_10MS {
-                        let samples: Vec<i16> = accum.drain(..FRAME_SAMPLES_10MS).collect();
-                        packets.push(ScreenAudioPacket {
-                            samples,
-                            sample_rate: TARGET_SAMPLE_RATE,
-                        });
-                    }
-                }
+                let packets = extract_audio_packets(sample_buffer, &ivars.state.audio_pipeline);
                 if !packets.is_empty()
                     && let Ok(guard) = ivars.state.audio_tx.lock()
                     && let Some(tx) = guard.as_ref()
@@ -1068,13 +1142,15 @@ mod imp {
     }
 
     fn collect_rudis_windows(content: &SCShareableContent) -> Retained<NSArray<SCWindow>> {
-        let self_pid = std::process::id() as i32;
         let windows = unsafe { content.windows() };
         let mut own = Vec::new();
         for idx in 0..windows.count() {
             let win = windows.objectAtIndex(idx);
             let pid = unsafe { win.owningApplication() }.map(|app| unsafe { app.processID() });
-            if pid == Some(self_pid) {
+            if pid
+                .and_then(|p| u32::try_from(p).ok())
+                .is_some_and(crate::screen_capture::is_excluded_rudis_pid)
+            {
                 own.push(win);
             }
         }
@@ -1106,16 +1182,25 @@ mod imp {
             ScStreamFilterKind::DesktopIndependentWindow => {
                 let win = find_target_window(content, source_id)?;
                 let frame = unsafe { win.frame() };
-                let size = (
-                    frame.size.width.max(0.0) as u32,
-                    frame.size.height.max(0.0) as u32,
-                );
                 let filter = unsafe {
                     SCContentFilter::initWithDesktopIndependentWindow(
                         SCContentFilter::alloc(),
                         &win,
                     )
                 };
+                let logical_w = frame.size.width.max(0.0).round() as u32;
+                let logical_h = frame.size.height.max(0.0).round() as u32;
+                let backing_scale = filter_backing_scale(&filter).unwrap_or_else(|| {
+                    fallback_window_backing_scale(
+                        content,
+                        frame.origin.x,
+                        frame.origin.y,
+                        frame.size.width,
+                        frame.size.height,
+                    )
+                });
+                let size =
+                    super::scale_logical_size_for_backing(logical_w, logical_h, backing_scale);
                 Ok((filter, size))
             }
             ScStreamFilterKind::DisplayExcludingRudis => {
@@ -1124,10 +1209,6 @@ mod imp {
                 } else {
                     find_target_display(content, source_id)?
                 };
-                let size = (
-                    u32::try_from(unsafe { display.width() }).unwrap_or(0),
-                    u32::try_from(unsafe { display.height() }).unwrap_or(0),
-                );
                 let excluded_windows = collect_rudis_windows(content);
                 let filter = unsafe {
                     SCContentFilter::initWithDisplay_excludingWindows(
@@ -1136,6 +1217,12 @@ mod imp {
                         &excluded_windows,
                     )
                 };
+                let logical_w = u32::try_from(unsafe { display.width() }).unwrap_or(0);
+                let logical_h = u32::try_from(unsafe { display.height() }).unwrap_or(0);
+                let backing_scale = filter_backing_scale(&filter)
+                    .unwrap_or_else(|| display_backing_scale(unsafe { display.displayID() }));
+                let size =
+                    super::scale_logical_size_for_backing(logical_w, logical_h, backing_scale);
                 Ok((filter, size))
             }
             ScStreamFilterKind::DisplayIncludingApp { pid } => {
@@ -1372,8 +1459,10 @@ mod imp {
                 audio_unavailable_reason: Mutex::new(topology.audio_unavailable_reason.clone()),
                 video_cond: Condvar::new(),
                 video_slot: Mutex::new(None),
+                last_frame_width: AtomicU32::new(0),
+                last_frame_height: AtomicU32::new(0),
                 audio_tx: Mutex::new(Some(audio_tx)),
-                audio_accum: Mutex::new(Vec::with_capacity(FRAME_SAMPLES_10MS * 2)),
+                audio_pipeline: Mutex::new(MacOsAudioPipeline::new(TARGET_SAMPLE_RATE)),
             });
 
             // Register audio output on the video stream when Monitor+System uses 1-stream capture.
@@ -1452,6 +1541,29 @@ mod imp {
                 audio_rx: Some(audio_rx),
                 state,
             })
+        }
+
+        fn refresh_source_size(&mut self) {
+            if let Ok(content) = fetch_shareable_content()
+                && let Ok((_, size)) = build_content_filter(
+                    &content,
+                    self.topology.video_stream.filter,
+                    &self.source_id,
+                    false,
+                )
+                && size.0 > 0
+                && size.1 > 0
+            {
+                self.source_size = size;
+                return;
+            }
+            if self.source_size == (0, 0) {
+                let fw = self.state.last_frame_width.load(Ordering::Acquire);
+                let fh = self.state.last_frame_height.load(Ordering::Acquire);
+                if fw > 0 && fh > 0 {
+                    self.source_size = (fw, fh);
+                }
+            }
         }
 
         fn stop_reason(&self) -> String {
@@ -1544,6 +1656,7 @@ mod imp {
         ) -> Result<(), MediaEngineError> {
             self.resolution = resolution;
             self.fps = fps;
+            self.refresh_source_size();
             let Some(video_stream) = self.video_stream.as_ref() else {
                 return Ok(());
             };
@@ -1580,8 +1693,8 @@ mod imp {
             if let Ok(mut tx_slot) = self.state.audio_tx.lock() {
                 *tx_slot = None;
             }
-            if let Ok(mut accum) = self.state.audio_accum.lock() {
-                accum.clear();
+            if let Ok(mut pipeline) = self.state.audio_pipeline.lock() {
+                pipeline.reset();
             }
             self.audio_rx = None;
             if let Ok(mut reason) = self.state.audio_unavailable_reason.lock() {
@@ -1590,6 +1703,12 @@ mod imp {
 
             // Update video stream configuration if its embedded audio capture flag changed, or if
             // embedded audio is requested again after previously degrading/stopping to video-only.
+            if (next.video_stream.captures_audio != self.topology.video_stream.captures_audio
+                || (next.video_stream.captures_audio && !prev_audio_active))
+                && self.video_stream.is_some()
+            {
+                self.refresh_source_size();
+            }
             if (next.video_stream.captures_audio != self.topology.video_stream.captures_audio
                 || (next.video_stream.captures_audio && !prev_audio_active))
                 && let Some(video_stream) = self.video_stream.as_mut()
@@ -1806,26 +1925,7 @@ pub use imp::{MacOsScreenCapture, list_audio_app_sources, list_video_sources};
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        StreamStopEffect, classify_stream_stop, convert_bgra_to_rgba_rows,
-        decode_pcm_buffers_to_mono_i16,
-    };
-
-    fn pack_f32(samples: &[f32]) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(samples.len() * 4);
-        for s in samples {
-            bytes.extend_from_slice(&s.to_ne_bytes());
-        }
-        bytes
-    }
-
-    fn pack_i16(samples: &[i16]) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(samples.len() * 2);
-        for s in samples {
-            bytes.extend_from_slice(&s.to_ne_bytes());
-        }
-        bytes
-    }
+    use super::{StreamStopEffect, classify_stream_stop, convert_bgra_to_rgba_rows};
 
     #[test]
     fn delegate_stop_routes_video_and_helper_audio_correctly() {
@@ -1875,71 +1975,6 @@ mod tests {
     }
 
     #[test]
-    fn decode_pcm_buffers_handles_all_four_layouts_and_edge_cases() {
-        // 1. Planar f32 (stereo & mono), including NaN/Inf and +/-2.0 clamping.
-        let l_f32 = pack_f32(&[0.5, 2.0, -2.0, f32::NAN, 1.0]);
-        let r_f32 = pack_f32(&[0.5, 2.0, -2.0, 0.5, -1.0]);
-        assert_eq!(
-            decode_pcm_buffers_to_mono_i16(&[&l_f32, &r_f32], true, true, 2),
-            vec![16_384, 32_767, -32_767, 0, 0]
-        );
-        let mono_f32 = pack_f32(&[0.0, 1.0, -1.0, 2.0, -2.0, f32::NAN, f32::INFINITY]);
-        assert_eq!(
-            decode_pcm_buffers_to_mono_i16(&[&mono_f32], true, true, 1),
-            vec![0, 32_767, -32_767, 32_767, -32_767, 0, 0]
-        );
-
-        // 2. Interleaved f32 (stereo & mono).
-        let inter_f32_stereo = pack_f32(&[1.0, -1.0, 2.0, 2.0, -2.0, -2.0, f32::NAN, 0.0]);
-        assert_eq!(
-            decode_pcm_buffers_to_mono_i16(&[&inter_f32_stereo], true, false, 2),
-            vec![0, 32_767, -32_767, 0]
-        );
-        let inter_f32_mono = pack_f32(&[0.0, 1.0, -2.0]);
-        assert_eq!(
-            decode_pcm_buffers_to_mono_i16(&[&inter_f32_mono], true, false, 1),
-            vec![0, 32_767, -32_767]
-        );
-
-        // 3. Planar i16 (stereo & mono), including `i16::MIN` without overflow.
-        let l_i16 = pack_i16(&[i16::MIN, i16::MAX, 1_000, -1_000]);
-        let r_i16 = pack_i16(&[i16::MIN, i16::MAX, 3_000, 1_000]);
-        assert_eq!(
-            decode_pcm_buffers_to_mono_i16(&[&l_i16, &r_i16], false, true, 2),
-            vec![i16::MIN, i16::MAX, 2_000, 0]
-        );
-        let mono_i16 = pack_i16(&[i16::MIN, 0, i16::MAX]);
-        assert_eq!(
-            decode_pcm_buffers_to_mono_i16(&[&mono_i16], false, true, 1),
-            vec![i16::MIN, 0, i16::MAX]
-        );
-
-        // 4. Interleaved i16 (stereo & mono), including `i16::MIN` without overflow.
-        let inter_i16_stereo = pack_i16(&[i16::MIN, i16::MIN, i16::MAX, i16::MAX, 100, -100]);
-        assert_eq!(
-            decode_pcm_buffers_to_mono_i16(&[&inter_i16_stereo], false, false, 2),
-            vec![i16::MIN, i16::MAX, 0]
-        );
-        assert_eq!(
-            decode_pcm_buffers_to_mono_i16(&[&mono_i16], false, false, 1),
-            vec![i16::MIN, 0, i16::MAX]
-        );
-
-        // Edge cases: empty buffers, odd/truncated byte slices, and zero channels.
-        assert!(decode_pcm_buffers_to_mono_i16(&[], true, true, 2).is_empty());
-        assert!(decode_pcm_buffers_to_mono_i16(&[&[]], false, false, 2).is_empty());
-        assert!(decode_pcm_buffers_to_mono_i16(&[&[1, 2, 3]], true, false, 1).is_empty());
-        assert!(decode_pcm_buffers_to_mono_i16(&[&[1]], false, false, 1).is_empty());
-        let mut odd_i16_stereo = pack_i16(&[200, 400]);
-        odd_i16_stereo.push(0xFF);
-        assert_eq!(
-            decode_pcm_buffers_to_mono_i16(&[&odd_i16_stereo], false, false, 2),
-            vec![300]
-        );
-        assert!(decode_pcm_buffers_to_mono_i16(&[&mono_i16], false, false, 0).is_empty());
-    }
-
-    #[test]
     fn parse_macos_source_id_validates_prefix_kind_and_positive_ids() {
         use rudis_core::traits::ScreenSourceKind;
 
@@ -1975,5 +2010,36 @@ mod tests {
                 "expected Err for macOS source_id '{source_id}' with kind {kind:?}"
             );
         }
+    }
+
+    #[test]
+    fn scale_logical_size_for_backing_handles_retina_and_edge_cases() {
+        use super::scale_logical_size_for_backing;
+
+        // Standard 1x and Retina 2x / fractional backing scales.
+        assert_eq!(scale_logical_size_for_backing(800, 600, 1.0), (800, 600));
+        assert_eq!(scale_logical_size_for_backing(800, 600, 2.0), (1600, 1200));
+        assert_eq!(scale_logical_size_for_backing(1001, 501, 1.5), (1502, 752));
+
+        // Invalid scales (zero, negative, NaN, infinities) safely fall back to 1.0.
+        assert_eq!(scale_logical_size_for_backing(800, 600, 0.0), (800, 600));
+        assert_eq!(scale_logical_size_for_backing(800, 600, -2.0), (800, 600));
+        assert_eq!(
+            scale_logical_size_for_backing(800, 600, f64::NAN),
+            (800, 600)
+        );
+        assert_eq!(
+            scale_logical_size_for_backing(800, 600, f64::INFINITY),
+            (800, 600)
+        );
+        assert_eq!(
+            scale_logical_size_for_backing(800, 600, f64::NEG_INFINITY),
+            (800, 600)
+        );
+
+        // Zero logical dimensions always return (0, 0).
+        assert_eq!(scale_logical_size_for_backing(0, 600, 2.0), (0, 0));
+        assert_eq!(scale_logical_size_for_backing(800, 0, 2.0), (0, 0));
+        assert_eq!(scale_logical_size_for_backing(0, 0, 2.0), (0, 0));
     }
 }

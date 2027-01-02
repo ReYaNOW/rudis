@@ -4,8 +4,8 @@
 //! `rudis-core`'s background worker thread rather than the `winit` UI thread.
 
 use std::collections::HashMap;
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -14,8 +14,8 @@ use std::time::{Instant, UNIX_EPOCH};
 
 use rudis_core::CoreRuntime;
 use rudis_core::traits::{
-    FrameSink, MediaEngine, NotificationSink, SecretStore, SecretStoreError, StateStorage,
-    StorageError, StoredFileEntry, UiVideoFrame, UiWaker,
+    FrameSink, MediaEngine, NotificationSink, PartFileStorage, SecretStore, SecretStoreError,
+    StateStorage, StorageError, StoredFileEntry, UiVideoFrame, UiWaker,
 };
 use rudis_core::ui_contract::AttachmentLoadState;
 use rudis_platform::notify::DesktopNotifier;
@@ -37,6 +37,7 @@ pub enum DesktopUserEvent {
     UnreadBadge(u32),
     ClipboardText(String),
     FilePicked {
+        expected_user_id: Option<Uuid>,
         target_chat_id: Option<Uuid>,
         mode: FilePickMode,
         filename: String,
@@ -44,10 +45,14 @@ pub enum DesktopUserEvent {
         bytes: Vec<u8>,
     },
     AvatarPicked {
+        expected_user_id: Option<Uuid>,
         filename: String,
         bytes: Vec<u8>,
     },
-    AvatarPickFailed(String),
+    AvatarPickFailed {
+        expected_user_id: Option<Uuid>,
+        message: String,
+    },
     SaveFileChosen {
         attachment_id: Uuid,
         user_id: Option<Uuid>,
@@ -282,6 +287,9 @@ impl PlatformStateStorage {
             let Some(name_str) = name.to_str() else {
                 continue;
             };
+            if name_str == ".parts" {
+                continue;
+            }
             let rel_path = if rel_prefix.is_empty() {
                 name_str.to_string()
             } else {
@@ -347,6 +355,133 @@ impl StateStorage for PlatformStateStorage {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(err) => Err(StorageError::Io(err.to_string())),
         }
+    }
+}
+
+impl PlatformStateStorage {
+    fn resolve_part_paths(&self, key: &str) -> Result<(PathBuf, PathBuf), StorageError> {
+        if key.is_empty()
+            || key == "."
+            || key == ".."
+            || key.contains('/')
+            || key.contains('\\')
+            || key.contains('\0')
+            || key.contains(':')
+            || rudis_platform::validate_child_name(key).is_err()
+        {
+            return Err(StorageError::InvalidPath(key.to_string()));
+        }
+        Self::ensure_no_symlink_at(&self.root, ".parts")?;
+        let parts_dir = self.root.join(".parts");
+        Self::ensure_no_symlink_at(&parts_dir, ".parts")?;
+        let part_path = parts_dir.join(format!("{key}.part"));
+        let meta_path = parts_dir.join(format!("{key}.meta"));
+        Self::ensure_no_symlink_at(&part_path, key)?;
+        Self::ensure_no_symlink_at(&meta_path, key)?;
+        Ok((part_path, meta_path))
+    }
+}
+
+impl PartFileStorage for PlatformStateStorage {
+    fn file_len(&self, key: &str) -> Result<u64, StorageError> {
+        let (part_path, _) = self.resolve_part_paths(key)?;
+        match fs::metadata(&part_path) {
+            Ok(meta) => Ok(meta.len()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(0),
+            Err(err) => Err(StorageError::Io(err.to_string())),
+        }
+    }
+
+    fn append_chunk(&self, key: &str, chunk: &[u8]) -> Result<u64, StorageError> {
+        let (part_path, _) = self.resolve_part_paths(key)?;
+        if let Some(parent) = part_path.parent() {
+            fs::create_dir_all(parent).map_err(|err| StorageError::Io(err.to_string()))?;
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&part_path)
+            .map_err(|err| StorageError::Io(err.to_string()))?;
+        file.write_all(chunk)
+            .map_err(|err| StorageError::Io(err.to_string()))?;
+        file.flush()
+            .map_err(|err| StorageError::Io(err.to_string()))?;
+        let len = file
+            .metadata()
+            .map_err(|err| StorageError::Io(err.to_string()))?
+            .len();
+        Ok(len)
+    }
+
+    fn truncate(&self, key: &str, len: u64) -> Result<(), StorageError> {
+        let (part_path, _) = self.resolve_part_paths(key)?;
+        match OpenOptions::new().write(true).open(&part_path) {
+            Ok(file) => file
+                .set_len(len)
+                .map_err(|err| StorageError::Io(err.to_string())),
+            Err(err) if err.kind() == io::ErrorKind::NotFound && len == 0 => Ok(()),
+            Err(err) => Err(StorageError::Io(err.to_string())),
+        }
+    }
+
+    fn read_chunk(&self, key: &str, offset: u64, buf: &mut [u8]) -> Result<usize, StorageError> {
+        let (part_path, _) = self.resolve_part_paths(key)?;
+        let mut file = match fs::File::open(&part_path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(err) => return Err(StorageError::Io(err.to_string())),
+        };
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|err| StorageError::Io(err.to_string()))?;
+        file.read(buf)
+            .map_err(|err| StorageError::Io(err.to_string()))
+    }
+
+    fn commit_atomic(&self, key: &str, dest_rel_path: &str) -> Result<(), StorageError> {
+        let (part_path, meta_path) = self.resolve_part_paths(key)?;
+        let (_, dest_path) = self.resolve_rel(dest_rel_path, false)?;
+        {
+            let file = OpenOptions::new()
+                .write(true)
+                .open(&part_path)
+                .map_err(|err| StorageError::Io(err.to_string()))?;
+            file.sync_all()
+                .map_err(|err| StorageError::Io(err.to_string()))?;
+        }
+        if let Some(parent) = dest_path.parent() {
+            fs::create_dir_all(parent).map_err(|err| StorageError::Io(err.to_string()))?;
+        }
+        rudis_platform::replace_file_with_retry(&part_path, &dest_path)
+            .map_err(|err| StorageError::Io(err.to_string()))?;
+        let _ = rudis_platform::remove_path_entry(&meta_path);
+        Ok(())
+    }
+
+    fn delete_part(&self, key: &str) -> Result<(), StorageError> {
+        let (part_path, meta_path) = self.resolve_part_paths(key)?;
+        for path in [part_path, meta_path] {
+            match rudis_platform::remove_path_entry(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(StorageError::Io(err.to_string())),
+            }
+        }
+        Ok(())
+    }
+
+    fn read_meta(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        let (_, meta_path) = self.resolve_part_paths(key)?;
+        match fs::read(&meta_path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(StorageError::Io(err.to_string())),
+        }
+    }
+
+    fn write_meta(&self, key: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        let (_, meta_path) = self.resolve_part_paths(key)?;
+        rudis_platform::atomic_write(&meta_path, bytes)
+            .map_err(|err| StorageError::Io(err.to_string()))
     }
 }
 
@@ -797,6 +932,50 @@ mod tests {
 
         storage.delete_file("settings.json").unwrap();
         assert_eq!(storage.read_file("settings.json").unwrap(), None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn part_file_storage_commit_atomic_overwrites_existing_and_preserves_on_missing_part() {
+        let root = temp_test_dir("part-commit-atomic");
+        let storage = PlatformStateStorage::new(root.clone());
+        let dest_rel = "cache/attachments/sample.bin";
+
+        // 1. Initial multi-chunk commit creates destination and cleans up part + meta files.
+        assert_eq!(storage.append_chunk("dl-1", b"hello ").unwrap(), 6);
+        assert_eq!(storage.append_chunk("dl-1", b"world").unwrap(), 11);
+        storage.write_meta("dl-1", br#"{"etag":"v1"}"#).unwrap();
+        storage.commit_atomic("dl-1", dest_rel).unwrap();
+
+        assert_eq!(
+            storage.read_file(dest_rel).unwrap(),
+            Some(b"hello world".to_vec())
+        );
+        assert_eq!(storage.file_len("dl-1").unwrap(), 0);
+        assert_eq!(storage.read_meta("dl-1").unwrap(), None);
+
+        // 2. Committing a new part over an existing destination atomically replaces it.
+        assert_eq!(storage.append_chunk("dl-2", b"replaced-v2").unwrap(), 11);
+        storage.write_meta("dl-2", br#"{"etag":"v2"}"#).unwrap();
+        storage.commit_atomic("dl-2", dest_rel).unwrap();
+
+        assert_eq!(
+            storage.read_file(dest_rel).unwrap(),
+            Some(b"replaced-v2".to_vec())
+        );
+        assert_eq!(storage.file_len("dl-2").unwrap(), 0);
+        assert_eq!(storage.read_meta("dl-2").unwrap(), None);
+
+        // 3. Missing part file returns an I/O error without disturbing the existing destination.
+        assert!(matches!(
+            storage.commit_atomic("missing-part", dest_rel),
+            Err(StorageError::Io(_))
+        ));
+        assert_eq!(
+            storage.read_file(dest_rel).unwrap(),
+            Some(b"replaced-v2".to_vec())
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

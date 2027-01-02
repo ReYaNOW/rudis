@@ -5,6 +5,8 @@
 pub mod linux_wayland;
 pub mod linux_x11;
 pub mod macos;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod macos_audio;
 pub mod synthetic;
 pub mod windows;
 
@@ -25,6 +27,35 @@ pub use self::synthetic::{SYNTHETIC_SCREEN_AUDIO_FAIL_ID, SyntheticScreenCapture
 
 /// Prefix identifying synthetic screen-share capture sources.
 pub const SYNTHETIC_SOURCE_PREFIX: &str = "rudis:synthetic:";
+
+pub use crate::RUDIS_HOST_PID_ENV;
+
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", test))]
+fn parsed_host_pid() -> Option<u32> {
+    static HOST_PID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *HOST_PID.get_or_init(|| {
+        std::env::var(RUDIS_HOST_PID_ENV)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u32>().ok())
+            .filter(|&pid| pid != 0)
+    })
+}
+
+/// Pure helper checking whether `pid` belongs to either the current process (`self_pid`)
+/// or the host `rudis-desktop` process (`host_pid`).
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", test))]
+#[must_use]
+pub(crate) fn is_excluded_rudis_pid_with(pid: u32, self_pid: u32, host_pid: Option<u32>) -> bool {
+    pid == self_pid || host_pid == Some(pid)
+}
+
+/// Returns `true` if `pid` belongs to this process or to the parent `rudis-desktop` host
+/// passed via `RUDIS_HOST_PID`.
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", test))]
+#[must_use]
+pub(crate) fn is_excluded_rudis_pid(pid: u32) -> bool {
+    is_excluded_rudis_pid_with(pid, std::process::id(), parsed_host_pid())
+}
 
 /// Sentinel error text returned when a user cancels the Wayland portal picker
 /// (callers map this to `ScreenShareStopped { reason: None }`).
@@ -1763,5 +1794,19 @@ mod tests {
                 "expected Err for invalid Windows source_id '{input}'"
             );
         }
+    }
+
+    #[test]
+    fn is_excluded_rudis_pid_with_matches_self_and_host_pids() {
+        use super::{is_excluded_rudis_pid, is_excluded_rudis_pid_with};
+
+        assert!(is_excluded_rudis_pid_with(100, 100, None));
+        assert!(!is_excluded_rudis_pid_with(200, 100, None));
+
+        assert!(is_excluded_rudis_pid_with(100, 100, Some(200)));
+        assert!(is_excluded_rudis_pid_with(200, 100, Some(200)));
+        assert!(!is_excluded_rudis_pid_with(300, 100, Some(200)));
+
+        assert!(is_excluded_rudis_pid(std::process::id()));
     }
 }

@@ -345,6 +345,7 @@ async fn drive_ws(mut socket: WebSocket, st: Arc<PreviewMockServer>) {
                 }],
                 online_user_ids: vec![st.me.id, st.peer.id],
                 active_calls: Vec::new(),
+                negotiated_capabilities: Vec::new(),
             };
             let _ = socket
                 .send(AxumWsMessage::Text(
@@ -513,6 +514,7 @@ async fn request_image_preview_is_non_blocking_when_one_http_hangs() {
     // Start a hung preview request first.
     runtime.send_command(CoreCommand::RequestImagePreview {
         attachment_id: server.slow_id,
+        user_initiated: false,
     });
     tokio::time::timeout(Duration::from_secs(2), server.slow_started.notified())
         .await
@@ -522,6 +524,7 @@ async fn request_image_preview_is_non_blocking_when_one_http_hangs() {
     // must complete promptly without waiting on slow_id.
     runtime.send_command(CoreCommand::RequestImagePreview {
         attachment_id: server.fast_id,
+        user_initiated: false,
     });
     runtime.send_command(CoreCommand::SelectChat {
         chat_id: Some(server.chat.id),
@@ -572,6 +575,7 @@ async fn download_attachment_followed_by_request_image_preview_decodes_from_disk
     // Subsequent RequestImagePreview decodes from cached disk bytes (no extra network GET).
     runtime.send_command(CoreCommand::RequestImagePreview {
         attachment_id: att_id,
+        user_initiated: false,
     });
     wait_until(Duration::from_secs(2), || {
         runtime

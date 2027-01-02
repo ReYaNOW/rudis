@@ -144,6 +144,34 @@ impl ImageTextureCache {
         }
     }
 
+    /// Returns cached `TextureId` if present and refreshes its LRU timestamp
+    /// without requiring pixel data or triggering any decode.
+    pub fn get(&mut self, key: &ImageCacheKey) -> Option<TextureId> {
+        let entry = self.entries.get_mut(key)?;
+        self.tick = self.tick.saturating_add(1);
+        entry.last_used_tick = self.tick;
+        Some(entry.tex_id)
+    }
+
+    /// Returns cached `TextureId` if present (updating LRU without invoking
+    /// `produce`), otherwise invokes `produce` once on cache miss and uploads
+    /// the returned `(width, height, rgba_premul)` texture.
+    pub fn get_or_upload_with<F>(
+        &mut self,
+        key: ImageCacheKey,
+        list: &mut DrawList,
+        produce: F,
+    ) -> Option<TextureId>
+    where
+        F: FnOnce() -> Option<(u32, u32, Vec<u8>)>,
+    {
+        if let Some(tid) = self.get(&key) {
+            return Some(tid);
+        }
+        let (width, height, rgba_premul) = produce()?;
+        self.get_or_upload(key, width, height, &rgba_premul, list)
+    }
+
     /// Returns cached `TextureId` if present, otherwise uploads premultiplied
     /// RGBA pixels after evicting LRU entries to stay within `max_bytes`.
     pub fn get_or_upload(

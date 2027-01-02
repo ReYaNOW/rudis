@@ -198,6 +198,7 @@ async fn drive_ws(mut socket: WebSocket, st: Arc<EvoServerState>) {
                 }],
                 online_user_ids: vec![st.me.id, st.peer.id],
                 active_calls: Vec::new(),
+                negotiated_capabilities: Vec::new(),
             };
             let _ = socket
                 .send(AxumWsMessage::Text(
@@ -772,6 +773,7 @@ async fn f4_disconnected_clears_local_and_remote_screen_share_and_screen_stats()
         screen_codec: Some("VP9".to_string()),
         screen_hw_encoder: Some(true),
         screen_bitrate_kbps: Some(4500),
+        available_incoming_bitrate_kbps: None,
     });
 
     wait_until(Duration::from_secs(2), || {

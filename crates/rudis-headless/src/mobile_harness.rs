@@ -554,6 +554,7 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<HarnessState>) {
                 chats: summaries.clone(),
                 online_user_ids: online_user_ids.clone(),
                 active_calls: state.active_calls.clone(),
+                negotiated_capabilities: Vec::new(),
             }),
             ClientWsFrame::Ping { seq } => Some(ServerWsFrame::Pong { seq }),
             ClientWsFrame::Typing { .. } | ClientWsFrame::CallPeerTelemetry { .. } => None,
@@ -897,6 +898,7 @@ impl MobileHarnessClient {
         let avatar_hash = self.server.avatar_hash().to_owned();
         self.send(CoreCommand::RequestImagePreview {
             attachment_id: PHOTO_ATTACHMENT_ID,
+            user_initiated: false,
         })?;
         self.send(CoreCommand::RequestUserAvatar {
             user_id: OLEG_USER_ID,

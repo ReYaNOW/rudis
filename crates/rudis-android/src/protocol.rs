@@ -1,6 +1,7 @@
 //! JNI protocol parsers and strict buffer/bounds validation for Android shell callbacks.
 
-use rudis_core::{DeviceId, MediaDevice};
+use rudis_core::{DeviceId, MediaDevice, RemoteTrackKind};
+use rudis_proto::NetworkTransportClass;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -113,8 +114,29 @@ pub enum AndroidRoomEvent {
         jitter_ms: u32,
         loss_pct: f32,
         transport: String,
+        #[serde(default)]
+        available_incoming_bitrate_kbps: Option<u32>,
     },
     TrackSubscribed {
+        identity: String,
+    },
+    RemoteTrackPublished {
+        identity: String,
+        source: RemoteTrackKind,
+        track_sid: String,
+        #[serde(default)]
+        width: u32,
+        #[serde(default)]
+        height: u32,
+        #[serde(default)]
+        fps: u32,
+    },
+    RemoteTrackUnpublished {
+        identity: String,
+        source: RemoteTrackKind,
+        track_sid: String,
+    },
+    ParticipantDisconnected {
         identity: String,
     },
     Error {
@@ -128,6 +150,8 @@ pub enum AndroidRoomEvent {
 pub enum HostEvent {
     NetworkChanged {
         force_reconnect: bool,
+        #[serde(default)]
+        transport: NetworkTransportClass,
     },
     SetMuted {
         muted: bool,
@@ -421,7 +445,8 @@ mod tests {
         assert_eq!(
             parse_shell_event(br#"{"type":"network_changed","force_reconnect":true}"#),
             Ok(ShellEvent::Host(HostEvent::NetworkChanged {
-                force_reconnect: true
+                force_reconnect: true,
+                transport: NetworkTransportClass::Unknown,
             }))
         );
         assert_eq!(

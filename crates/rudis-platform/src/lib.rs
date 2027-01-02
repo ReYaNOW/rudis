@@ -1085,7 +1085,10 @@ fn temporary_sibling_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-fn replace_file_with_retry(temp_path: &Path, target_path: &Path) -> io::Result<()> {
+/// Atomically replaces `target_path` with `temp_path`, retrying transient Windows
+/// sharing/access-denied errors (e.g. antivirus or indexer holds) and falling back
+/// to `MoveFileExW` when `SetFileInformationByHandle` is unsupported.
+pub fn replace_file_with_retry(temp_path: &Path, target_path: &Path) -> io::Result<()> {
     let attempts = if cfg!(windows) { 20 } else { 1 };
     let mut last_error = None;
     for attempt in 0..attempts {

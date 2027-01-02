@@ -26,6 +26,7 @@ mod settings_audio_tab;
 pub mod settings_hotkeys_tab;
 mod settings_metrics_tab;
 pub mod settings_modal;
+mod settings_network_tab;
 mod settings_tabs;
 pub mod sidebar;
 pub mod sidebar_voice;
@@ -59,7 +60,7 @@ pub use call_panel::{
     GroupCallBannerLayout, IncomingCallLayout, VideoTexturePool, VolumePopoverState, VolumeTarget,
     active_group_banner_summary, effective_mic_gain, is_visible_call_participant,
 };
-use call_panel::{call_panel_overlay_cursor, call_panel_top_cursor};
+use call_panel::{call_panel_incoming_cursor, call_panel_overlay_cursor, call_panel_top_cursor};
 pub use chat_feed::{
     ChatFeedLayout, ChatFeedOutcome, ChatFeedState, EmojiPickerTarget, GifAttachmentStarHit,
     HoverActionHit, HoverActionKind, InlineToken, MESSAGE_GROUP_WINDOW_SECS, MessageBlock,
@@ -635,7 +636,8 @@ impl UiApp {
             prev_user_id.is_some() && next_user_id.is_some() && prev_user_id != next_user_id;
 
         if snapshot.auth_phase != AuthPhase::Authenticated || account_changed {
-            self.members_search.close_modal();
+            self.sidebar.reset_session();
+            self.members_search.reset_session();
             self.chat_feed.reset_session();
             self.avatar_textures.reset_session();
             self.settings_modal.reset_session_state();
@@ -707,6 +709,7 @@ impl UiApp {
     pub fn drain_pending_commands(&mut self) -> Vec<CoreCommand> {
         let mut cmds = self.chat_feed.drain_pending_commands();
         cmds.extend(self.avatar_textures.drain_pending_commands());
+        cmds.extend(self.settings_modal.drain_pending_commands());
         cmds
     }
 
@@ -832,6 +835,17 @@ impl UiApp {
             );
             actions.extend(auth_actions);
             return actions;
+        }
+
+        // Floating incoming DM call card takes priority over Settings and ScreenSharePicker modals.
+        if self.screen_share_picker.is_open() || self.settings_modal.is_open() {
+            let (incoming_consumed, incoming_actions) =
+                self.call_panel
+                    .handle_incoming_event(&event, &self.snapshot, self.viewport);
+            actions.extend(incoming_actions);
+            if incoming_consumed {
+                return actions;
+            }
         }
 
         // Screen-share picker modal captures all input while open (Esc beats Fullscreen).
@@ -1611,7 +1625,21 @@ impl UiApp {
                 };
                 self.settings_modal.render(&mut ctx, &self.snapshot, vp);
             }
-            if self.settings_modal.is_visible() {
+            {
+                let mut rctx = RenderCtx {
+                    list,
+                    ts,
+                    icons,
+                    avatars: &mut self.avatar_textures,
+                };
+                self.call_panel
+                    .render_incoming_overlay(&mut rctx, &self.snapshot, vp);
+            }
+            if let Some(incoming_cursor) =
+                call_panel_incoming_cursor(&self.call_panel, &self.snapshot, self.pointer_pos)
+            {
+                self.set_cursor(incoming_cursor);
+            } else if self.settings_modal.is_visible() {
                 self.set_cursor(self.settings_modal.desired_cursor());
             } else if self.screen_share_picker.is_open() {
                 self.set_cursor(self.screen_share_picker.desired_cursor(self.pointer_pos));
@@ -1745,7 +1773,21 @@ impl UiApp {
                 };
                 self.settings_modal.render(&mut ctx, &self.snapshot, vp);
             }
-            if self.settings_modal.is_visible() {
+            {
+                let mut rctx = RenderCtx {
+                    list,
+                    ts,
+                    icons,
+                    avatars: &mut self.avatar_textures,
+                };
+                self.call_panel
+                    .render_incoming_overlay(&mut rctx, &self.snapshot, vp);
+            }
+            if let Some(incoming_cursor) =
+                call_panel_incoming_cursor(&self.call_panel, &self.snapshot, self.pointer_pos)
+            {
+                self.set_cursor(incoming_cursor);
+            } else if self.settings_modal.is_visible() {
                 self.set_cursor(self.settings_modal.desired_cursor());
             } else if self.screen_share_picker.is_open() {
                 self.set_cursor(self.screen_share_picker.desired_cursor(self.pointer_pos));
@@ -1853,5 +1895,237 @@ pub fn key_matches_binding(key: KeyCode, binding: &str) -> bool {
             }
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rudis_core::ui_contract::IncomingCallState;
+
+    #[test]
+    fn incoming_dm_call_renders_above_members_search_and_matches_hit_test() {
+        let chat_id = Uuid::new_v4();
+        let call_id = Uuid::new_v4();
+        let caller_id = Uuid::new_v4();
+        let mut app = UiApp::new();
+        let snapshot = AppStateSnapshot {
+            auth_phase: AuthPhase::Authenticated,
+            selected_chat_id: Some(chat_id),
+            incoming_call: Some(IncomingCallState {
+                call_id,
+                chat_id,
+                caller_id,
+                caller_name: "Алиса".to_string(),
+                with_video: false,
+                received_at: chrono::Utc::now(),
+            }),
+            ..AppStateSnapshot::default()
+        };
+        app.apply_snapshot(snapshot);
+        app.members_search.open_search();
+        assert!(app.members_search.has_open_modal());
+
+        let vp = Viewport::new(1280, 720, 1.0);
+        let mut list = DrawList::new();
+        let mut ts = TextSystem::without_fallback();
+        let mut icons = IconRasterizer::new(1.0);
+        app.render(&mut list, &mut ts, &mut icons, vp);
+
+        let decline_r = app.call_panel.incoming_layout().decline_rect;
+        let cx = decline_r.x + decline_r.w * 0.5;
+        let cy = decline_r.y + decline_r.h * 0.5;
+
+        // Cursor over incoming call card beats members_search modal.
+        let _ = app.handle_event(UiInputEvent::MouseMove { x_dp: cx, y_dp: cy });
+        app.render(&mut list, &mut ts, &mut icons, vp);
+        assert_eq!(app.desired_cursor(), UiCursor::Pointer);
+
+        // Clicking decline on the visible incoming call card emits DeclineCall.
+        let press_actions = app.handle_event(UiInputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            state: ElementState::Pressed,
+            x_dp: cx,
+            y_dp: cy,
+            modifiers: Modifiers::default(),
+        });
+        let release_actions = app.handle_event(UiInputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            state: ElementState::Released,
+            x_dp: cx,
+            y_dp: cy,
+            modifiers: Modifiers::default(),
+        });
+        let all_actions: Vec<UiAction> = press_actions.into_iter().chain(release_actions).collect();
+        assert!(
+            all_actions
+                .iter()
+                .any(|a| matches!(a, UiAction::Core(CoreCommand::DeclineCall { call_id: id }) if *id == call_id)),
+            "clicking incoming call card over members_search must emit DeclineCall, got {all_actions:?}"
+        );
+
+        // When settings_modal is open, incoming_call renders above it and Accept immediately
+        // accepts the call without closing Settings.
+        app.settings_modal
+            .open_on_tab(SettingsTab::Profile, &app.snapshot);
+        assert!(app.settings_modal.is_open());
+
+        let accept_r = app.call_panel.incoming_layout().accept_audio_rect;
+        let ax = accept_r.x + accept_r.w * 0.5;
+        let ay = accept_r.y + accept_r.h * 0.5;
+        let _ = app.handle_event(UiInputEvent::MouseMove { x_dp: ax, y_dp: ay });
+        app.render(&mut list, &mut ts, &mut icons, vp);
+        assert_eq!(app.desired_cursor(), UiCursor::Pointer);
+
+        let press_over_settings = app.handle_event(UiInputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            state: ElementState::Pressed,
+            x_dp: ax,
+            y_dp: ay,
+            modifiers: Modifiers::default(),
+        });
+        let release_over_settings = app.handle_event(UiInputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            state: ElementState::Released,
+            x_dp: ax,
+            y_dp: ay,
+            modifiers: Modifiers::default(),
+        });
+        let settings_actions: Vec<UiAction> = press_over_settings
+            .into_iter()
+            .chain(release_over_settings)
+            .collect();
+        assert!(
+            settings_actions.iter().any(|a| matches!(
+                a,
+                UiAction::Core(CoreCommand::AcceptCall {
+                    call_id: id,
+                    with_video: false,
+                }) if *id == call_id
+            )),
+            "clicking Accept on incoming call card while Settings is open must emit AcceptCall, got {settings_actions:?}"
+        );
+        assert!(
+            app.settings_modal.is_open(),
+            "clicking incoming call card must not close Settings modal"
+        );
+
+        // Same for screen_share_picker: Decline answers the call instead of closing the picker.
+        let _ = app.settings_modal.close(&app.snapshot);
+        app.screen_share_picker.open_start(&app.snapshot);
+        assert!(app.screen_share_picker.is_open());
+        let press_over_picker = app.handle_event(UiInputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            state: ElementState::Pressed,
+            x_dp: cx,
+            y_dp: cy,
+            modifiers: Modifiers::default(),
+        });
+        let release_over_picker = app.handle_event(UiInputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            state: ElementState::Released,
+            x_dp: cx,
+            y_dp: cy,
+            modifiers: Modifiers::default(),
+        });
+        let picker_actions: Vec<UiAction> = press_over_picker
+            .into_iter()
+            .chain(release_over_picker)
+            .collect();
+        assert!(
+            picker_actions.iter().any(|a| matches!(
+                a,
+                UiAction::Core(CoreCommand::DeclineCall { call_id: id }) if *id == call_id
+            )),
+            "clicking Decline on incoming call card while ScreenSharePicker is open must emit DeclineCall, got {picker_actions:?}"
+        );
+        assert!(
+            app.screen_share_picker.is_open(),
+            "clicking incoming call card must not close ScreenSharePicker"
+        );
+    }
+
+    #[test]
+    fn logout_and_account_switch_reset_sidebar_and_members_search_state() {
+        let user_a = rudis_proto::UserDto {
+            id: Uuid::new_v4(),
+            username: Some("alice".to_string()),
+            display_name: "Алиса".to_string(),
+            kind: rudis_proto::UserKind::Registered,
+            is_admin: false,
+            disabled_at: None,
+            created_at: chrono::Utc::now(),
+            last_seen_at: None,
+            avatar_hash: None,
+        };
+        let user_b = rudis_proto::UserDto {
+            id: Uuid::new_v4(),
+            username: Some("bob".to_string()),
+            display_name: "Боб".to_string(),
+            kind: rudis_proto::UserKind::Registered,
+            is_admin: false,
+            disabled_at: None,
+            created_at: chrono::Utc::now(),
+            last_seen_at: None,
+            avatar_hash: None,
+        };
+        let chat_id = Uuid::new_v4();
+
+        let mut app = UiApp::new();
+        app.apply_snapshot(AppStateSnapshot {
+            auth_phase: AuthPhase::Authenticated,
+            me: Some(user_a.clone()),
+            selected_chat_id: Some(chat_id),
+            ..AppStateSnapshot::default()
+        });
+
+        let populate_session_state = |app: &mut UiApp| {
+            app.sidebar.search_input.set_value("секретный чат");
+            app.sidebar.search_input.set_focused(true);
+            app.sidebar.scroll.set_bounds(100.0, 600.0, 1.0);
+            app.sidebar.scroll.set_offset_dp(140.0, 1.0);
+            app.members_search.open_search();
+            app.members_search.search_input.set_value("секрет");
+            app.members_search.title_input.set_value("Черновик группы");
+            app.members_search.user_filter_input.set_value("боб");
+            app.members_search.selected_member_ids.insert(user_b.id);
+        };
+
+        let assert_session_cleared = |app: &UiApp| {
+            assert!(app.sidebar.search_input.value().is_empty());
+            assert!(!app.sidebar.search_input.is_focused());
+            assert_eq!(app.sidebar.scroll.offset_dp(1.0), 0.0);
+            assert_eq!(app.members_search.modal, ActiveModal::None);
+            assert!(!app.members_search.has_open_modal());
+            assert!(app.members_search.search_input.value().is_empty());
+            assert!(!app.members_search.search_input.is_focused());
+            assert!(app.members_search.title_input.value().is_empty());
+            assert!(app.members_search.user_filter_input.value().is_empty());
+            assert!(app.members_search.selected_member_ids.is_empty());
+        };
+
+        // Logout clears sidebar filter/scroll and members_search state.
+        populate_session_state(&mut app);
+        app.apply_snapshot(AppStateSnapshot {
+            auth_phase: AuthPhase::LoggedOut,
+            ..AppStateSnapshot::default()
+        });
+        assert_session_cleared(&app);
+
+        // Direct account switch (User A -> User B) also clears both.
+        app.apply_snapshot(AppStateSnapshot {
+            auth_phase: AuthPhase::Authenticated,
+            me: Some(user_a),
+            selected_chat_id: Some(chat_id),
+            ..AppStateSnapshot::default()
+        });
+        populate_session_state(&mut app);
+        app.apply_snapshot(AppStateSnapshot {
+            auth_phase: AuthPhase::Authenticated,
+            me: Some(user_b),
+            selected_chat_id: Some(chat_id),
+            ..AppStateSnapshot::default()
+        });
+        assert_session_cleared(&app);
     }
 }

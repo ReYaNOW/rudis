@@ -1,6 +1,11 @@
 package dev.rudis.app
 
 import android.media.AudioManager
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import java.nio.ByteBuffer
 import kotlin.math.roundToInt
 
@@ -14,6 +19,290 @@ internal data class ParsedPlayoutVolumes(
     val screenVolumes: Map<String, Float>,
 )
 
+internal const val EFFECTIVE_MODE_NORMAL = "normal"
+internal const val EFFECTIVE_MODE_SURVIVAL = "survival"
+internal const val AUDIO_BITRATE_NORMAL_BPS = 48_000
+internal const val AUDIO_BITRATE_LOW_BW_BPS = 12_000
+
+internal data class AudioPublishProfileSpec(
+    val bitrateBps: Int,
+    val dtx: Boolean,
+    val red: Boolean,
+)
+
+internal fun resolveAudioPublishProfileSpec(lowBw: Boolean): AudioPublishProfileSpec =
+    if (lowBw) {
+        AudioPublishProfileSpec(
+            bitrateBps = AUDIO_BITRATE_LOW_BW_BPS,
+            dtx = true,
+            red = false,
+        )
+    } else {
+        AudioPublishProfileSpec(
+            bitrateBps = AUDIO_BITRATE_NORMAL_BPS,
+            dtx = true,
+            red = true,
+        )
+    }
+
+internal fun normalizeEffectiveNetworkMode(raw: String?): String = when (raw?.trim()?.lowercase()) {
+    EFFECTIVE_MODE_SURVIVAL -> EFFECTIVE_MODE_SURVIVAL
+    else -> EFFECTIVE_MODE_NORMAL
+}
+
+internal fun shouldAutoSubscribe(effectiveMode: String, probePending: Boolean): Boolean =
+    !probePending && normalizeEffectiveNetworkMode(effectiveMode) != EFFECTIVE_MODE_SURVIVAL
+
+internal fun shouldUseLowBwAudioProfile(effectiveMode: String, probePending: Boolean): Boolean =
+    probePending || normalizeEffectiveNetworkMode(effectiveMode) == EFFECTIVE_MODE_SURVIVAL
+
+internal data class ProfileUpdateAction(
+    val effectiveMode: String,
+    val probePending: Boolean,
+    val useLowBwAudio: Boolean,
+    val isSurvival: Boolean,
+    val audioProfileChanged: Boolean,
+    val videoProfileChanged: Boolean,
+    val startDeferredCamera: Boolean,
+)
+
+/**
+ * Pure JVM-testable state machine tracking the active call's `EffectiveNetworkMode`,
+ * `probePending` flag, `autoSubscribe` invariant, and deferred camera start during `Probe`.
+ */
+internal class CallNetworkProfileState {
+    private var effectiveMode: String = EFFECTIVE_MODE_NORMAL
+    private var probePending: Boolean = false
+    private var initialConnectCompleted: Boolean = false
+    private var pendingCameraStart: Boolean = false
+    private var appInBackground: Boolean = false
+
+    @Synchronized
+    fun onJoinStarted(effectiveMode: String, probePending: Boolean, withVideo: Boolean) {
+        this.effectiveMode = normalizeEffectiveNetworkMode(effectiveMode)
+        this.probePending = probePending
+        this.initialConnectCompleted = false
+        this.pendingCameraStart = withVideo && !appInBackground
+    }
+
+    @Synchronized
+    fun reset() {
+        effectiveMode = EFFECTIVE_MODE_NORMAL
+        probePending = false
+        initialConnectCompleted = false
+        pendingCameraStart = false
+    }
+
+    @Synchronized
+    fun onAppForegroundChanged(foreground: Boolean) {
+        appInBackground = !foreground
+        if (appInBackground) {
+            pendingCameraStart = false
+        }
+    }
+
+    @Synchronized
+    fun isAppInBackground(): Boolean = appInBackground
+
+    @Synchronized
+    fun currentMode(): String = effectiveMode
+
+    @Synchronized
+    fun isProbePending(): Boolean = probePending
+
+    @Synchronized
+    fun isInitialConnectCompleted(): Boolean = initialConnectCompleted
+
+    @Synchronized
+    fun isSurvival(): Boolean = effectiveMode == EFFECTIVE_MODE_SURVIVAL
+
+    @Synchronized
+    fun shouldAutoSubscribe(): Boolean = shouldAutoSubscribe(effectiveMode, probePending)
+
+    @Synchronized
+    fun shouldUseLowBwAudio(): Boolean = shouldUseLowBwAudioProfile(effectiveMode, probePending)
+
+    @Synchronized
+    fun shouldStartCameraOnInitialConnect(): Boolean {
+        initialConnectCompleted = true
+        if (appInBackground) {
+            pendingCameraStart = false
+            return false
+        }
+        if (!pendingCameraStart || probePending) {
+            return false
+        }
+        pendingCameraStart = false
+        return true
+    }
+
+    @Synchronized
+    fun consumePendingCameraStartIfReady(): Boolean {
+        if (appInBackground) {
+            pendingCameraStart = false
+            return false
+        }
+        if (!initialConnectCompleted || probePending || !pendingCameraStart) {
+            return false
+        }
+        pendingCameraStart = false
+        return true
+    }
+
+    @Synchronized
+    fun hasDeferredCamera(): Boolean = pendingCameraStart
+
+    @Synchronized
+    fun onCameraRequested(enabled: Boolean): Boolean {
+        if (!enabled || appInBackground) {
+            pendingCameraStart = false
+            return false
+        }
+        if (probePending || !initialConnectCompleted) {
+            pendingCameraStart = true
+            return true
+        }
+        pendingCameraStart = false
+        return false
+    }
+
+    @Synchronized
+    fun onNetworkProfileUpdated(
+        mode: String,
+        probePending: Boolean,
+        consumeDeferredCamera: Boolean = true,
+    ): ProfileUpdateAction {
+        val prevLowBwAudio = shouldUseLowBwAudioProfile(this.effectiveMode, this.probePending)
+        val prevSurvival = this.effectiveMode == EFFECTIVE_MODE_SURVIVAL
+        val normalizedMode = normalizeEffectiveNetworkMode(mode)
+        this.effectiveMode = normalizedMode
+        this.probePending = probePending
+
+        val newLowBwAudio = shouldUseLowBwAudioProfile(normalizedMode, probePending)
+        val newSurvival = normalizedMode == EFFECTIVE_MODE_SURVIVAL
+        val startDeferred = !appInBackground && initialConnectCompleted && pendingCameraStart && !probePending
+        if (startDeferred && consumeDeferredCamera) {
+            pendingCameraStart = false
+        }
+        return ProfileUpdateAction(
+            effectiveMode = normalizedMode,
+            probePending = probePending,
+            useLowBwAudio = newLowBwAudio,
+            isSurvival = newSurvival,
+            audioProfileChanged = (newLowBwAudio != prevLowBwAudio),
+            videoProfileChanged = (newSurvival != prevSurvival),
+            startDeferredCamera = startDeferred,
+        )
+    }
+}
+
+/**
+ * Tracks all active session coroutines (connect, profile updates, camera ops, reconnects, pollers)
+ * so teardown can cancel and await them before releasing `Room`.
+ */
+internal class SessionJobTracker {
+    private val lock = Any()
+    private val jobs = LinkedHashSet<Job>()
+
+    fun track(job: Job): Job {
+        synchronized(lock) {
+            if (!job.isCompleted) {
+                jobs.add(job)
+            }
+        }
+        job.invokeOnCompletion {
+            synchronized(lock) {
+                jobs.remove(job)
+            }
+        }
+        return job
+    }
+
+    fun cancelAndDrain(): List<Job> {
+        val snapshot = synchronized(lock) {
+            val copy = jobs.toList()
+            jobs.clear()
+            copy
+        }
+        for (job in snapshot) {
+            job.cancel()
+        }
+        return snapshot
+    }
+
+    fun activeCount(): Int = synchronized(lock) { jobs.size }
+}
+
+/**
+ * Coordinates cancelling and awaiting session jobs plus acquiring `mediaPublishMutex` (with
+ * bounded timeouts) before invoking `disconnectRoom` and `releaseRoom`.
+ */
+internal suspend fun cleanupRoomWithSessionSync(
+    drainedJobs: List<Job>,
+    mediaPublishMutex: Mutex,
+    joinTimeoutMs: Long = 1_500L,
+    mutexTimeoutMs: Long = 1_000L,
+    disconnectRoom: () -> Unit,
+    releaseRoom: () -> Unit,
+) {
+    for (job in drainedJobs) {
+        job.cancel()
+    }
+    if (drainedJobs.isNotEmpty()) {
+        withTimeoutOrNull(joinTimeoutMs) {
+            drainedJobs.joinAll()
+        }
+    }
+    val locked = withTimeoutOrNull(mutexTimeoutMs) {
+        mediaPublishMutex.withLock {
+            disconnectRoom()
+            releaseRoom()
+        }
+        true
+    } ?: false
+    if (!locked) {
+        disconnectRoom()
+        releaseRoom()
+    }
+}
+
+internal const val MAX_INCOMING_DATA_PACKET_BYTES: Int = 2048
+
+/**
+ * Validates an incoming LiveKit DataChannel packet and packs it into an exact-capacity
+ * direct `ByteBuffer` matching Rust's `GetDirectBufferCapacity` JNI contract.
+ */
+internal fun prepareIncomingDataPacket(
+    sessionId: Long,
+    senderUuid: String?,
+    topic: String?,
+    data: ByteArray?,
+): ByteBuffer? {
+    if (sessionId <= 0L) return null
+    if (senderUuid.isNullOrBlank() || topic.isNullOrBlank()) return null
+    if (data == null || data.isEmpty() || data.size > MAX_INCOMING_DATA_PACKET_BYTES) return null
+    val directBuf = ByteBuffer.allocateDirect(data.size)
+    directBuf.put(data)
+    directBuf.flip()
+    return directBuf
+}
+
+internal fun parseDestinationIdentitiesJson(json: String): List<String> {
+    if (json.isBlank()) return emptyList()
+    val trimmed = json.trim()
+    if (!trimmed.startsWith("[")) return emptyList()
+    val wrapped = MiniJson.parseObject("{\"d\":$trimmed}") ?: return emptyList()
+    val arr = wrapped["d"] as? List<*> ?: return emptyList()
+    val out = ArrayList<String>(arr.size)
+    for (item in arr) {
+        val s = (item as? String)?.trim()
+        if (!s.isNullOrEmpty()) {
+            out.add(s)
+        }
+    }
+    return out
+}
+
 internal data class ParsedJoinRoomCommand(
     val callSessionId: Long,
     val url: String,
@@ -26,6 +315,8 @@ internal data class ParsedJoinRoomCommand(
     val deafened: Boolean,
     val desiredWebRtcNs: Boolean,
     val playoutVolumes: ParsedPlayoutVolumes,
+    val effectiveMode: String = EFFECTIVE_MODE_NORMAL,
+    val probePending: Boolean = false,
 )
 
 /**
@@ -260,6 +551,8 @@ internal fun parseJoinRoomCommandJson(json: String): ParsedJoinRoomCommand? {
     val micMuted = map["mic_muted"] as? Boolean ?: false
     val deafened = map["deafened"] as? Boolean ?: false
     val desiredWebRtcNs = map["desired_webrtc_ns"] as? Boolean ?: false
+    val effectiveMode = normalizeEffectiveNetworkMode(map["effective_mode"] as? String)
+    val probePending = map["probe_pending"] as? Boolean ?: false
     @Suppress("UNCHECKED_CAST")
     val volumes = parsePlayoutVolumesFromMap(map["playout_volumes"] as? Map<String, Any?>)
         ?: ParsedPlayoutVolumes(
@@ -281,6 +574,8 @@ internal fun parseJoinRoomCommandJson(json: String): ParsedJoinRoomCommand? {
         deafened = deafened,
         desiredWebRtcNs = desiredWebRtcNs,
         playoutVolumes = volumes,
+        effectiveMode = effectiveMode,
+        probePending = probePending,
     )
 }
 
@@ -636,51 +931,137 @@ internal data class RtcQualitySnapshot(
     val jitterMs: Int,
     val lossPct: Float,
     val transport: String,
+    val availableIncomingBitrateKbps: Int? = null,
+    val totalBytesReceived: Long = 0L,
+    val bytesReceivedDelta: Long? = null,
+    val totalPacketsLost: Long = 0L,
+    val totalPacketsReceived: Long = 0L,
+    val hasInboundRtp: Boolean = false,
 )
 
-/**
- * Pure JVM-testable parser for WebRTC `RTCStatsReport` maps into `ConnectionQualityChanged` fields.
- */
-internal fun extractRtcQualityFromStatsMap(
-    statsById: Map<String, Pair<String, Map<String, Any>>>,
-): RtcQualitySnapshot? {
-    var rttMs: Int? = null
-    var transport = "udp"
-    var jitterMs = 0
-    var packetsLost = 0L
-    var packetsReceived = 0L
+private data class CandidatePairStats(
+    val rttMs: Int? = null,
+    val transport: String? = null,
+    val availableIncomingBitrateKbps: Int? = null,
+    val bytesReceived: Long? = null,
+)
 
-    var nominatedPairLocalId: String? = null
+private fun extractCandidatePairStats(
+    statsById: Map<String, Pair<String, Map<String, Any>>>,
+): CandidatePairStats {
+    var selectedMembers: Map<String, Any>? = null
+    var selectedIsNominated = false
+    var selectedHasRtt = false
+
     for ((_, entry) in statsById) {
         val (type, members) = entry
-        if (type == "candidate-pair") {
-            val state = members["state"] as? String
-            val nominated = members["nominated"] as? Boolean ?: false
-            if (nominated || state == "succeeded") {
-                val rttSec = (members["currentRoundTripTime"] as? Number)?.toDouble()
-                if (rttSec != null && rttSec.isFinite() && rttSec >= 0.0) {
-                    rttMs = (rttSec * 1000.0).roundToInt().coerceAtLeast(0)
-                    nominatedPairLocalId = members["localCandidateId"] as? String
-                    if (nominated) break
-                }
-            }
+        if (type != "candidate-pair") continue
+        val state = members["state"] as? String
+        val nominated = members["nominated"] as? Boolean ?: false
+        if (!nominated && state != "succeeded") continue
+
+        val rttSec = (members["currentRoundTripTime"] as? Number)?.toDouble()
+        val hasValidRtt = rttSec != null && rttSec.isFinite() && rttSec >= 0.0
+
+        if (nominated) {
+            selectedMembers = members
+            selectedIsNominated = true
+            selectedHasRtt = hasValidRtt
+            if (state == "succeeded") break
+        } else if (!selectedIsNominated && (selectedMembers == null || (!selectedHasRtt && hasValidRtt))) {
+            selectedMembers = members
+            selectedHasRtt = hasValidRtt
         }
     }
 
-    if (nominatedPairLocalId != null) {
-        val localCand = statsById[nominatedPairLocalId]?.second
+    val members = selectedMembers ?: return CandidatePairStats()
+
+    val rttSec = (members["currentRoundTripTime"] as? Number)?.toDouble()
+    val rttMs = if (rttSec != null && rttSec.isFinite() && rttSec >= 0.0) {
+        (rttSec * 1000.0).roundToInt().coerceAtLeast(0)
+    } else {
+        null
+    }
+
+    val availBps = (members["availableIncomingBitrate"] as? Number)?.toDouble()
+    val availableIncomingBitrateKbps = if (availBps != null && availBps.isFinite() && availBps >= 0.0) {
+        (availBps / 1000.0).roundToInt().coerceAtLeast(0)
+    } else {
+        null
+    }
+
+    val bytesNum = (members["bytesReceived"] as? Number)?.toDouble()
+    val bytesReceived = if (
+        bytesNum != null &&
+        bytesNum.isFinite() &&
+        bytesNum >= 0.0 &&
+        bytesNum <= Long.MAX_VALUE.toDouble()
+    ) {
+        bytesNum.toLong()
+    } else {
+        null
+    }
+
+    val localId = members["localCandidateId"] as? String
+    val transport = if (localId != null) {
+        val localCand = statsById[localId]?.second
         val candType = (localCand?.get("candidateType") as? String)?.lowercase()
         val proto = (localCand?.get("protocol") as? String)?.lowercase()
-        transport = when {
+        when {
             candType == "relay" -> "relay"
             proto == "tcp" -> "tcp"
             else -> "udp"
         }
+    } else {
+        null
     }
+
+    return CandidatePairStats(
+        rttMs = rttMs,
+        transport = transport,
+        availableIncomingBitrateKbps = availableIncomingBitrateKbps,
+        bytesReceived = bytesReceived,
+    )
+}
+
+/**
+ * Pure JVM-testable parser for WebRTC `RTCStatsReport` maps into `ConnectionQualityChanged` fields.
+ *
+ * `statsById` is the subscriber PeerConnection stats map (priority for `inbound-rtp`,
+ * `availableIncomingBitrate`, and `candidate-pair.bytesReceived`). `publisherStatsById` is an
+ * optional publisher PeerConnection stats map used strictly as a fallback for `rttMs`/`transport`
+ * when no remote tracks are present or the subscriber pair lacks RTT.
+ */
+internal fun extractRtcQualityFromStatsMap(
+    statsById: Map<String, Pair<String, Map<String, Any>>>,
+    previousBytesReceived: Long? = null,
+    elapsedMs: Long? = null,
+    publisherStatsById: Map<String, Pair<String, Map<String, Any>>>? = null,
+    previousPacketsLost: Long? = null,
+    previousPacketsReceived: Long? = null,
+): RtcQualitySnapshot? {
+    val subPair = extractCandidatePairStats(statsById)
+    val pubPair = if (publisherStatsById != null && (subPair.rttMs == null || subPair.transport == null)) {
+        extractCandidatePairStats(publisherStatsById)
+    } else {
+        null
+    }
+
+    val finalRtt = subPair.rttMs ?: pubPair?.rttMs ?: return null
+    val transport = subPair.transport ?: pubPair?.transport ?: "udp"
+    val availableIncomingBitrateKbps = subPair.availableIncomingBitrateKbps
+
+    var jitterMs = 0
+    var packetsLost = 0L
+    var packetsReceived = 0L
+    var sawInboundRtp = false
+    var inboundBytesReceived = 0L
+    var sawInboundBytes = false
 
     for ((_, entry) in statsById) {
         val (type, members) = entry
         if (type == "inbound-rtp") {
+            sawInboundRtp = true
             val jitterSec = (members["jitter"] as? Number)?.toDouble()
             if (jitterSec != null && jitterSec.isFinite() && jitterSec >= 0.0) {
                 jitterMs = maxOf(jitterMs, (jitterSec * 1000.0).roundToInt())
@@ -689,21 +1070,85 @@ internal fun extractRtcQualityFromStatsMap(
             val recv = (members["packetsReceived"] as? Number)?.toLong() ?: 0L
             if (lost > 0L) packetsLost += lost
             if (recv > 0L) packetsReceived += recv
+
+            val bytesNum = (members["bytesReceived"] as? Number)?.toDouble()
+            if (bytesNum != null && bytesNum.isFinite() && bytesNum >= 0.0 &&
+                bytesNum <= Long.MAX_VALUE.toDouble()
+            ) {
+                val bytes = bytesNum.toLong()
+                inboundBytesReceived = if (Long.MAX_VALUE - inboundBytesReceived < bytes) {
+                    Long.MAX_VALUE
+                } else {
+                    inboundBytesReceived + bytes
+                }
+                sawInboundBytes = true
+            }
         }
     }
 
-    val total = packetsLost + packetsReceived
-    val lossPct = if (total > 0L) {
-        ((packetsLost.toDouble() / total.toDouble()) * 100.0).toFloat().coerceIn(0f, 100f)
+    // Use candidate-pair.bytesReceived alongside inbound-rtp.bytesReceived so querying a single
+    // RemoteAudioTrack still reflects total subscriber PC incoming bytes when video is active.
+    val pairBytes = subPair.bytesReceived
+    val sawBytesReceived = sawInboundBytes || pairBytes != null
+    val totalBytesReceived = when {
+        sawInboundBytes && pairBytes != null -> maxOf(inboundBytesReceived, pairBytes)
+        sawInboundBytes -> inboundBytesReceived
+        pairBytes != null -> pairBytes
+        else -> 0L
+    }
+
+    val bytesReceivedDelta = if (
+        sawBytesReceived &&
+        previousBytesReceived != null &&
+        previousBytesReceived >= 0L &&
+        totalBytesReceived >= previousBytesReceived
+    ) {
+        totalBytesReceived - previousBytesReceived
+    } else {
+        null
+    }
+
+    val effectiveBitrateKbps = availableIncomingBitrateKbps ?: if (
+        bytesReceivedDelta != null &&
+        elapsedMs != null &&
+        elapsedMs > 0L
+    ) {
+        ((bytesReceivedDelta.toDouble() * 8.0) / elapsedMs.toDouble()).roundToInt().coerceAtLeast(0)
+    } else {
+        null
+    }
+
+    val lossPct = if (
+        sawInboundRtp &&
+        previousPacketsLost != null &&
+        previousPacketsReceived != null &&
+        previousPacketsLost >= 0L &&
+        previousPacketsReceived >= 0L &&
+        packetsLost >= previousPacketsLost &&
+        packetsReceived >= previousPacketsReceived
+    ) {
+        val deltaLost = packetsLost - previousPacketsLost
+        val deltaRecv = packetsReceived - previousPacketsReceived
+        val deltaTotal = deltaLost + deltaRecv
+        if (deltaTotal > 0L) {
+            ((deltaLost.toDouble() / deltaTotal.toDouble()) * 100.0).toFloat().coerceIn(0f, 100f)
+        } else {
+            0f
+        }
     } else {
         0f
     }
 
-    val finalRtt = rttMs ?: return null
     return RtcQualitySnapshot(
         rttMs = finalRtt,
         jitterMs = jitterMs,
         lossPct = lossPct,
         transport = transport,
+        availableIncomingBitrateKbps = effectiveBitrateKbps,
+        totalBytesReceived = totalBytesReceived,
+        bytesReceivedDelta = bytesReceivedDelta,
+        totalPacketsLost = packetsLost,
+        totalPacketsReceived = packetsReceived,
+        hasInboundRtp = sawInboundRtp,
     )
 }

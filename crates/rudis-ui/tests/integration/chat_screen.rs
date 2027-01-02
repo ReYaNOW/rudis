@@ -488,6 +488,7 @@ fn feed_image_thumbhash_and_file_card_actions() {
     assert!(
         img_actions.contains(&UiAction::Core(CoreCommand::RequestImagePreview {
             attachment_id: img_att_id,
+            user_initiated: true,
         }))
     );
     assert_eq!(app.chat_feed().image_viewer_attachment, Some(img_att_id));

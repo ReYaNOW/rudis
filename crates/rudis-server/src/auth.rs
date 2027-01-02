@@ -58,6 +58,8 @@ pub const GIF_PROXY_RPM: u32 = 120;
 pub const TELEMETRY_INGEST_RPM: u32 = 20;
 /// Per-user rate limit for `POST /api/v1/diagnostics/report` (requests per minute).
 pub const DIAGNOSTIC_REPORT_RPM: u32 = 6;
+/// Per-user rate limit for `GET /api/v1/network/probe` (requests per minute).
+pub const NETWORK_PROBE_RPM: u32 = 10;
 /// Per-`(actor, target)` rate limit for `POST /api/v1/calls/{call_id}/participants/{user_id}/audio-control`
 /// (requests per second).
 pub const REMOTE_AUDIO_CONTROL_RPS: u32 = 4;
@@ -530,6 +532,7 @@ pub enum UserRateScope {
     GifProxy,
     Telemetry,
     DiagnosticReport,
+    NetworkProbe,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -708,6 +711,7 @@ impl RateLimiter {
             UserRateScope::GifProxy => GIF_PROXY_RPM,
             UserRateScope::Telemetry => TELEMETRY_INGEST_RPM,
             UserRateScope::DiagnosticReport => DIAGNOSTIC_REPORT_RPM,
+            UserRateScope::NetworkProbe => NETWORK_PROBE_RPM,
         };
         let allowed = match self.user_buckets.lock() {
             Ok(mut guard) => guard.allow((user_id, scope), rpm, RATE_LIMIT_WINDOW, Instant::now()),

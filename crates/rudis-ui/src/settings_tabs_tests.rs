@@ -152,7 +152,7 @@ fn admin_create_invite_double_click_emits_single_command_until_snapshot_updates(
 }
 
 #[test]
-fn notifications_tab_hides_minimize_to_tray_toggle_while_keeping_other_toggles() {
+fn notifications_tab_shows_and_toggles_minimize_to_tray() {
     let snapshot = AppStateSnapshot::default();
     let mut modal = SettingsModalState::new();
     let _ = modal.open_on_tab(
@@ -164,13 +164,29 @@ fn notifications_tab_hides_minimize_to_tray_toggle_while_keeping_other_toggles()
     let vp = crate::Viewport::new(1280, 720, 1.0);
     modal.compute_layout(&snapshot, &mut ts, vp);
 
-    assert!(
-        modal.layout.toggle_tray_rect.is_none(),
-        "dead minimize-to-tray toggle must not be laid out or rendered"
-    );
+    let tray_rect = modal
+        .layout
+        .toggle_tray_rect
+        .expect("minimize-to-tray toggle must be laid out and rendered");
     assert!(modal.layout.toggle_notifications_rect.is_some());
     assert!(modal.layout.toggle_sounds_rect.is_some());
     assert!(modal.layout.toggle_autoscroll_rect.is_some());
     assert!(modal.layout.toggle_telemetry_rect.is_some());
     assert!(modal.layout.toggle_gif_metadata_rect.is_some());
+
+    let mut actions = Vec::new();
+    modal.handle_notifications_click(
+        tray_rect.x + tray_rect.w * 0.5,
+        tray_rect.y + tray_rect.h * 0.5,
+        &snapshot,
+        &mut actions,
+    );
+    let mut expected = snapshot.settings.clone();
+    expected.minimize_to_tray = !expected.minimize_to_tray;
+    assert_eq!(
+        actions,
+        vec![UiAction::Core(CoreCommand::UpdateClientSettings(Box::new(
+            expected
+        )))]
+    );
 }

@@ -243,7 +243,7 @@ fn chat_gifs_recover_after_eviction_and_render_crisp_qhd_png() {
     assert!(
         recovery_cmds.iter().any(|c| matches!(
             c,
-            CoreCommand::RequestImagePreview { attachment_id } if *attachment_id == gif1_att.id
+            CoreCommand::RequestImagePreview { attachment_id, .. } if *attachment_id == gif1_att.id
         )),
         "UI must request recovery preview for evicted gif1, got {recovery_cmds:?}"
     );

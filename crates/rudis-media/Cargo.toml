@@ -5,15 +5,25 @@ edition = "2024"
 description = "Pure-Rust media codecs: ThumbHash and progressive JXL decoding"
 
 [features]
-default = []
-toc = ["dep:jxl-oxide"]
+default = ["raster", "jxl", "thumbhash"]
+raster = ["jxl", "thumbhash", "dep:image", "dep:image-webp"]
+jxl = ["dep:jxl"]
+thumbhash = ["dep:thumbhash"]
+toc = ["jxl", "dep:jxl-oxide"]
+tile-codec = ["dep:image-webp", "dep:zstd", "dep:uuid"]
 
 [dependencies]
-image = { workspace = true }
-image-webp = { workspace = true }
-jxl = "0.8.0"
-thumbhash = "0.1.0"
+image = { workspace = true, optional = true }
+image-webp = { workspace = true, optional = true }
+jxl = { version = "0.8.0", optional = true }
+thumbhash = { version = "0.1.0", optional = true }
 jxl-oxide = { version = "0.12.6", default-features = false, optional = true }
+zstd = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
 rudis-platform = { path = "../rudis-platform", default-features = false }
+
+[[test]]
+name = "integration"
+required-features = ["raster", "jxl", "thumbhash"]

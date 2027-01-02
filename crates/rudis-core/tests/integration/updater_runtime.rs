@@ -592,6 +592,7 @@ async fn drive_ws(mut socket: WebSocket, state: Arc<MockUpdateServer>) {
         }],
         active_calls: Vec::new(),
         online_user_ids: vec![state.me.id],
+        negotiated_capabilities: Vec::new(),
     };
     let text = serde_json::to_string(&hello_ack).unwrap();
     let _ = socket.send(WsMsg::Text(text.into())).await;

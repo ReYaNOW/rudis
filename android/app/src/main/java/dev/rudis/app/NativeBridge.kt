@@ -131,6 +131,14 @@ object NativeBridge {
     @JvmStatic
     external fun nativeDesiredWebRtcNs(): Boolean
 
+    @JvmStatic
+    external fun nativeRoomDataReceived(
+        sessionId: Long,
+        senderUuid: String,
+        topic: String,
+        directBuf: ByteBuffer,
+    ): Boolean
+
     fun sendHostEventJson(json: JSONObject): Boolean =
         nativeHostEvent(json.toString().toByteArray(Charsets.UTF_8))
 

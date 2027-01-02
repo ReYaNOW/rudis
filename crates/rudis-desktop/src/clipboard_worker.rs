@@ -77,6 +77,7 @@ pub(crate) fn spawn_pick_file_dialog(
     mode: FilePickMode,
     max_attachment_bytes: u64,
     target_chat_id: Uuid,
+    expected_user_id: Option<Uuid>,
 ) {
     dispatch_dialog_then_background(
         rudis_platform::native_dialog_requires_main_thread(),
@@ -87,6 +88,7 @@ pub(crate) fn spawn_pick_file_dialog(
             &path,
             max_attachment_bytes,
             Some(target_chat_id),
+            expected_user_id,
         ) {
             Ok(event) => {
                 let _ = proxy.send_event(event);
@@ -102,18 +104,22 @@ pub(crate) fn spawn_pick_file_dialog(
 pub(crate) fn spawn_pick_avatar_image(
     sink: ExternalRequestSink,
     proxy: EventLoopProxy<DesktopUserEvent>,
+    expected_user_id: Option<Uuid>,
 ) {
     dispatch_dialog_then_background(
         rudis_platform::native_dialog_requires_main_thread(),
         "rudis-pick-avatar",
         move || open_pick_file_dialog(&sink, FilePickMode::Image),
-        move |path| match read_picked_avatar_event(&path) {
+        move |path| match read_picked_avatar_event(&path, expected_user_id) {
             Ok(event) => {
                 let _ = proxy.send_event(event);
             }
             Err(message) => {
                 tracing::warn!(error = %message, "avatar image pick failed");
-                let _ = proxy.send_event(DesktopUserEvent::AvatarPickFailed(message));
+                let _ = proxy.send_event(DesktopUserEvent::AvatarPickFailed {
+                    expected_user_id,
+                    message,
+                });
             }
         },
     );
@@ -129,7 +135,10 @@ fn is_supported_avatar_image(bytes: &[u8]) -> bool {
         || bytes.starts_with(b"GIF89a")
 }
 
-pub(crate) fn read_picked_avatar_event(path: &Path) -> Result<DesktopUserEvent, String> {
+pub(crate) fn read_picked_avatar_event(
+    path: &Path,
+    expected_user_id: Option<Uuid>,
+) -> Result<DesktopUserEvent, String> {
     let pre_meta =
         std::fs::metadata(path).map_err(|err| format!("Не удалось прочитать аватар: {err}"))?;
     if !pre_meta.is_file() {
@@ -168,7 +177,11 @@ pub(crate) fn read_picked_avatar_event(path: &Path) -> Result<DesktopUserEvent, 
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("avatar.png")
         .to_string();
-    Ok(DesktopUserEvent::AvatarPicked { filename, bytes })
+    Ok(DesktopUserEvent::AvatarPicked {
+        expected_user_id,
+        filename,
+        bytes,
+    })
 }
 
 pub(crate) fn read_picked_file_event(
@@ -176,6 +189,7 @@ pub(crate) fn read_picked_file_event(
     path: &Path,
     max_attachment_bytes: u64,
     target_chat_id: Option<Uuid>,
+    expected_user_id: Option<Uuid>,
 ) -> Result<DesktopUserEvent, String> {
     let pre_meta =
         std::fs::metadata(path).map_err(|err| format!("Не удалось прочитать файл: {err}"))?;
@@ -217,6 +231,7 @@ pub(crate) fn read_picked_file_event(
         .to_string();
     let mime_type = guess_mime_type(path).to_string();
     Ok(DesktopUserEvent::FilePicked {
+        expected_user_id,
         target_chat_id,
         mode,
         filename,
@@ -231,6 +246,7 @@ pub(crate) fn encode_clipboard_image_event(
     rgba: &[u8],
     max_attachment_bytes: u64,
     target_chat_id: Option<Uuid>,
+    expected_user_id: Option<Uuid>,
 ) -> Result<DesktopUserEvent, String> {
     let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height)) else {
         return Err("Некорректный размер изображения из буфера".to_string());
@@ -259,6 +275,7 @@ pub(crate) fn encode_clipboard_image_event(
         ));
     }
     Ok(DesktopUserEvent::FilePicked {
+        expected_user_id,
         target_chat_id,
         mode: FilePickMode::Image,
         filename: "clipboard.png".to_string(),
@@ -272,6 +289,7 @@ pub(crate) enum ClipboardCommand {
     Paste {
         allow_attachments: bool,
         target_chat_id: Option<Uuid>,
+        expected_user_id: Option<Uuid>,
         max_attachment_bytes: u64,
     },
 }
@@ -352,12 +370,14 @@ impl LazyClipboardWorker {
                             ClipboardCommand::Paste {
                                 allow_attachments,
                                 target_chat_id,
+                                expected_user_id,
                                 max_attachment_bytes,
                             } => {
                                 handle_clipboard_paste(
                                     &mut clipboard,
                                     allow_attachments,
                                     target_chat_id,
+                                    expected_user_id,
                                     max_attachment_bytes,
                                     &proxy,
                                     &error_tx,
@@ -397,6 +417,7 @@ impl LazyClipboardWorker {
 pub(crate) struct DropFileTask {
     pub(crate) path: PathBuf,
     pub(crate) target_chat_id: Uuid,
+    pub(crate) expected_user_id: Option<Uuid>,
     pub(crate) max_attachment_bytes: u64,
 }
 
@@ -453,6 +474,7 @@ impl LazyDropWorker {
                             &task.path,
                             task.max_attachment_bytes,
                             Some(task.target_chat_id),
+                            task.expected_user_id,
                         ) {
                             Ok(event) => {
                                 proxy.send_event(event);
@@ -501,6 +523,7 @@ fn handle_clipboard_paste(
     clipboard: &mut Clipboard,
     allow_attachments: bool,
     target_chat_id: Option<Uuid>,
+    expected_user_id: Option<Uuid>,
     max_attachment_bytes: u64,
     proxy: &WorkerEventSink,
     error_tx: &mpsc::Sender<String>,
@@ -513,6 +536,7 @@ fn handle_clipboard_paste(
                 &image.rgba,
                 max_attachment_bytes,
                 target_chat_id,
+                expected_user_id,
             ) {
                 Ok(event) => {
                     proxy.send_event(event);
@@ -534,8 +558,13 @@ fn handle_clipboard_paste(
             if !regular_files.is_empty() {
                 for path in regular_files {
                     let mode = file_pick_mode_for_path(&path);
-                    match read_picked_file_event(mode, &path, max_attachment_bytes, target_chat_id)
-                    {
+                    match read_picked_file_event(
+                        mode,
+                        &path,
+                        max_attachment_bytes,
+                        target_chat_id,
+                        expected_user_id,
+                    ) {
                         Ok(event) => {
                             proxy.send_event(event);
                         }
@@ -572,13 +601,19 @@ mod tests {
             ("b.gif", b"GIF87a\x01\x00\x01\x00"),
         ];
 
+        let user_id = Uuid::new_v4();
         for (name, payload) in cases {
             let path = dir.join(name);
             std::fs::write(&path, payload).unwrap();
-            let ev = read_picked_avatar_event(&path)
+            let ev = read_picked_avatar_event(&path, Some(user_id))
                 .unwrap_or_else(|e| panic!("expected {name} to succeed, got: {e}"));
             match ev {
-                DesktopUserEvent::AvatarPicked { filename, bytes } => {
+                DesktopUserEvent::AvatarPicked {
+                    expected_user_id,
+                    filename,
+                    bytes,
+                } => {
+                    assert_eq!(expected_user_id, Some(user_id));
                     assert_eq!(filename, *name);
                     assert_eq!(bytes.as_slice(), *payload);
                 }
@@ -593,10 +628,12 @@ mod tests {
     fn read_picked_avatar_event_rejects_unsupported_empty_and_oversized() {
         let dir = std::env::temp_dir().join(format!("rudis-avatar-err-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
+        let user_id = Some(Uuid::new_v4());
 
         let empty_path = dir.join("empty.png");
         std::fs::write(&empty_path, b"").unwrap();
-        let empty_err = read_picked_avatar_event(&empty_path).expect_err("empty file must fail");
+        let empty_err =
+            read_picked_avatar_event(&empty_path, user_id).expect_err("empty file must fail");
         assert!(
             empty_err.contains("размер"),
             "unexpected empty file error: {empty_err}"
@@ -604,8 +641,8 @@ mod tests {
 
         let text_path = dir.join("fake.png");
         std::fs::write(&text_path, b"not an image at all").unwrap();
-        let text_err =
-            read_picked_avatar_event(&text_path).expect_err("unsupported format must fail");
+        let text_err = read_picked_avatar_event(&text_path, user_id)
+            .expect_err("unsupported format must fail");
         assert!(
             text_err.contains("Неподдерживаемый формат"),
             "unexpected format error: {text_err}"
@@ -613,7 +650,7 @@ mod tests {
 
         let riff_wav_path = dir.join("sound.webp");
         std::fs::write(&riff_wav_path, b"RIFF\x24\x00\x00\x00WAVEfmt ").unwrap();
-        let riff_err = read_picked_avatar_event(&riff_wav_path)
+        let riff_err = read_picked_avatar_event(&riff_wav_path, user_id)
             .expect_err("RIFF/WAVE must not be accepted as WebP");
         assert!(
             riff_err.contains("Неподдерживаемый формат"),
@@ -624,7 +661,8 @@ mod tests {
         let mut big_bytes = vec![0u8; (MAX_AVATAR_PICK_BYTES as usize) + 1];
         big_bytes[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
         std::fs::write(&big_path, &big_bytes).unwrap();
-        let big_err = read_picked_avatar_event(&big_path).expect_err(">8 MiB avatar must fail");
+        let big_err =
+            read_picked_avatar_event(&big_path, user_id).expect_err(">8 MiB avatar must fail");
         assert!(
             big_err.contains("слишком большой"),
             "unexpected oversized error: {big_err}"
@@ -644,6 +682,7 @@ mod tests {
         worker.enqueue(DropFileTask {
             path: PathBuf::from("report.pdf"),
             target_chat_id: Uuid::new_v4(),
+            expected_user_id: Some(Uuid::new_v4()),
             max_attachment_bytes: 1024,
         });
 
@@ -671,6 +710,7 @@ mod tests {
             .try_send(DropFileTask {
                 path: PathBuf::from("first.txt"),
                 target_chat_id: Uuid::new_v4(),
+                expected_user_id: Some(Uuid::new_v4()),
                 max_attachment_bytes: 1024,
             })
             .expect("first slot must fit");
@@ -681,6 +721,7 @@ mod tests {
         worker.enqueue(DropFileTask {
             path: PathBuf::from("overflow.txt"),
             target_chat_id: Uuid::new_v4(),
+            expected_user_id: Some(Uuid::new_v4()),
             max_attachment_bytes: 1024,
         });
 

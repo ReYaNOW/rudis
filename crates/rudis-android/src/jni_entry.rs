@@ -15,9 +15,12 @@ use jni::sys::{
     JNI_ERR, JNI_FALSE, JNI_TRUE, JNI_VERSION_1_6, jboolean, jbyteArray, jfloat, jint, jlong,
 };
 use jni::{JNIEnv, JavaVM};
-use rudis_core::{MediaDevice, MediaEngineError, SecretStoreError, VideoColorSpace, VideoSlot};
+use rudis_core::{
+    MediaDevice, MediaEngineError, RemoteVideoQuality, SecretStoreError, VideoColorSpace, VideoSlot,
+};
 use rudis_draw::TextureIds;
 use rudis_gl::GlExecutor;
+use rudis_proto::{EffectiveNetworkMode, NetworkTransportClass};
 use rudis_text::{SystemFallbackFonts, TextSystem};
 use rudis_ui::mobile::TouchAction;
 use serde::Serialize;
@@ -27,6 +30,7 @@ use crate::egl::{self, EglState};
 use crate::emoji::AndroidEmojiRaster;
 use crate::media::{
     CallMediaBridge, JoinRoomCommand, PlayoutVolumes, RoomConnectionState, VideoFrameMeta,
+    media_lowbw::MAX_DATA_PACKET_BYTES,
 };
 use crate::protocol::{MAX_AUDIO_BANDS, MAX_AUDIO_CHANNELS, MAX_AUDIO_FRAMES};
 use crate::storage::{KeystoreBridge, classify_keystore_exception};
@@ -481,6 +485,8 @@ struct JoinRoomCommandJson<'a> {
     mic_muted: bool,
     deafened: bool,
     desired_webrtc_ns: bool,
+    effective_mode: EffectiveNetworkMode,
+    probe_pending: bool,
     playout_volumes: PlayoutVolumesJson,
 }
 
@@ -527,6 +533,8 @@ impl CallMediaBridge for JniCallMediaBridge {
             mic_muted: cmd.mic_muted,
             deafened: cmd.deafened,
             desired_webrtc_ns: cmd.desired_webrtc_ns,
+            effective_mode: cmd.effective_mode,
+            probe_pending: cmd.probe_pending,
             playout_volumes: volumes_to_json(&cmd.playout_volumes),
         };
         let json = serde_json::to_string(&payload)
@@ -755,6 +763,143 @@ impl CallMediaBridge for JniCallMediaBridge {
             return Ok(Vec::new());
         };
         serde_json::from_str(&json).map_err(|e| MediaEngineError::OperationFailed(e.to_string()))
+    }
+
+    fn set_network_profile(
+        &self,
+        call_session_id: u64,
+        mode: EffectiveNetworkMode,
+        transport: NetworkTransportClass,
+        probe_pending: bool,
+    ) -> Result<(), MediaEngineError> {
+        let mode_str = match mode {
+            EffectiveNetworkMode::Normal => "normal",
+            EffectiveNetworkMode::Survival => "survival",
+        };
+        let transport_str = match transport {
+            NetworkTransportClass::Unknown => "unknown",
+            NetworkTransportClass::WifiOrEthernet => "wifi_or_ethernet",
+            NetworkTransportClass::Cellular => "cellular",
+            NetworkTransportClass::Offline => "offline",
+        };
+        with_attached_local_frame(8, |env, classes| {
+            let jmode = env
+                .new_string(mode_str)
+                .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?;
+            let jtransport = env
+                .new_string(transport_str)
+                .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?;
+            let cls = <&JClass>::from(classes.call_media.as_obj());
+            env.call_static_method(
+                cls,
+                "setNetworkProfile",
+                "(Landroid/content/Context;JLjava/lang/String;Ljava/lang/String;Z)V",
+                &[
+                    JValue::Object(classes.app.as_obj()),
+                    JValue::Long(call_session_id as jlong),
+                    JValue::Object(&jmode),
+                    JValue::Object(&jtransport),
+                    JValue::Bool(if probe_pending { JNI_TRUE } else { JNI_FALSE }),
+                ],
+            )
+            .map_err(|err| Self::map_err(env, err))?;
+            Ok(())
+        })
+        .map_err(MediaEngineError::OperationFailed)?
+    }
+
+    fn set_remote_track_subscription(
+        &self,
+        call_session_id: u64,
+        user_id: Uuid,
+        track_sid: &str,
+        subscribed: bool,
+        quality: Option<RemoteVideoQuality>,
+        disable_fec: bool,
+    ) -> Result<(), MediaEngineError> {
+        let user_str = user_id.to_string();
+        let quality_str = quality.map(|q| match q {
+            RemoteVideoQuality::Low => "low",
+            RemoteVideoQuality::Medium => "medium",
+            RemoteVideoQuality::High => "high",
+        });
+        with_attached_local_frame(12, |env, classes| {
+            let juser = env
+                .new_string(&user_str)
+                .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?;
+            let jsid = env
+                .new_string(track_sid)
+                .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?;
+            let jquality = match quality_str {
+                Some(q) => env
+                    .new_string(q)
+                    .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?
+                    .into(),
+                None => JObject::null(),
+            };
+            let cls = <&JClass>::from(classes.call_media.as_obj());
+            env.call_static_method(
+                cls,
+                "setRemoteTrackSubscription",
+                "(Landroid/content/Context;JLjava/lang/String;Ljava/lang/String;ZLjava/lang/String;Z)V",
+                &[
+                    JValue::Object(classes.app.as_obj()),
+                    JValue::Long(call_session_id as jlong),
+                    JValue::Object(&juser),
+                    JValue::Object(&jsid),
+                    JValue::Bool(if subscribed { JNI_TRUE } else { JNI_FALSE }),
+                    JValue::Object(&jquality),
+                    JValue::Bool(if disable_fec { JNI_TRUE } else { JNI_FALSE }),
+                ],
+            )
+            .map_err(|err| Self::map_err(env, err))?;
+            Ok(())
+        })
+        .map_err(MediaEngineError::OperationFailed)?
+    }
+
+    fn publish_data(
+        &self,
+        call_session_id: u64,
+        topic: &str,
+        payload: &[u8],
+        reliable: bool,
+        destination_identities: &[Uuid],
+    ) -> Result<(), MediaEngineError> {
+        let dest_strings: Vec<String> = destination_identities
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let dest_json = serde_json::to_string(&dest_strings)
+            .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?;
+        with_attached_local_frame(12, |env, classes| {
+            let jtopic = env
+                .new_string(topic)
+                .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?;
+            let jpayload = env
+                .byte_array_from_slice(payload)
+                .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?;
+            let jdest = env
+                .new_string(&dest_json)
+                .map_err(|e| MediaEngineError::OperationFailed(e.to_string()))?;
+            let cls = <&JClass>::from(classes.call_media.as_obj());
+            env.call_static_method(
+                cls,
+                "publishData",
+                "(Landroid/content/Context;JLjava/lang/String;[BZLjava/lang/String;)V",
+                &[
+                    JValue::Object(classes.app.as_obj()),
+                    JValue::Long(call_session_id as jlong),
+                    JValue::Object(&jtopic),
+                    JValue::Object(&jpayload),
+                    JValue::Bool(if reliable { JNI_TRUE } else { JNI_FALSE }),
+                    JValue::Object(&jdest),
+                ],
+            )
+            .map_err(|err| Self::map_err(env, err))?;
+            Ok(())
+        })
+        .map_err(MediaEngineError::OperationFailed)?
     }
 }
 
@@ -1480,6 +1625,50 @@ pub extern "system" fn Java_dev_rudis_app_NativeBridge_nativeDesiredWebRtcNs(
 ) -> jboolean {
     let ok = catch_unwind(AssertUnwindSafe(|| {
         RudisCoreHost::global().is_some_and(|host| host.media().desired_webrtc_ns())
+    }));
+    if matches!(ok, Ok(true)) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rudis_app_NativeBridge_nativeRoomDataReceived(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    session_id: jlong,
+    sender_uuid: JString<'_>,
+    topic: JString<'_>,
+    direct_buf: JByteBuffer<'_>,
+) -> jboolean {
+    let ok = catch_unwind(AssertUnwindSafe(|| {
+        if session_id <= 0 || sender_uuid.is_null() || topic.is_null() || direct_buf.is_null() {
+            return false;
+        }
+        let Some(host) = RudisCoreHost::global() else {
+            return false;
+        };
+        let Ok(ptr) = env.get_direct_buffer_address(&direct_buf) else {
+            return false;
+        };
+        let Ok(cap) = env.get_direct_buffer_capacity(&direct_buf) else {
+            return false;
+        };
+        if ptr.is_null() || cap == 0 || cap > MAX_DATA_PACKET_BYTES {
+            return false;
+        }
+        let Ok(sender_str) = read_jstring(&mut env, &sender_uuid) else {
+            return false;
+        };
+        let Ok(topic_str) = read_jstring(&mut env, &topic) else {
+            return false;
+        };
+        // SAFETY: `ptr` is non-null and `cap` is verified in `1..=MAX_DATA_PACKET_BYTES`
+        // from a valid JNI DirectByteBuffer for the duration of this call.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, cap) };
+        host.media()
+            .on_room_data_received(session_id as u64, &sender_str, &topic_str, bytes)
     }));
     if matches!(ok, Ok(true)) {
         JNI_TRUE

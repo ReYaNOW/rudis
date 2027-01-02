@@ -1268,6 +1268,183 @@ pub fn scene_create_group_modal() -> UiApp {
     app
 }
 
+/// Builds the Stage 4 Survival chat scene: unloaded GIF with thumbhash + size badge,
+/// image with resumable download progress, and file card with download progress.
+pub fn scene_stage4_survival_chat() -> UiApp {
+    use chrono::{TimeZone, Utc};
+    use rudis_core::AttachmentLoadState;
+    use rudis_proto::{AttachmentDto, AttachmentKind, EffectiveNetworkMode, NetworkModePreference};
+
+    let mut app = scene_chat_filled();
+    let mut snap = app.snapshot().clone();
+    snap.network_mode_pref = NetworkModePreference::LowBandwidth;
+    snap.effective_network_mode = EffectiveNetworkMode::Survival;
+
+    if let Some(chat_id) = snap.selected_chat_id {
+        let gif_id = Uuid::from_u128(0x5401);
+        let img_prog_id = Uuid::from_u128(0x5402);
+        let file_prog_id = Uuid::from_u128(0x5403);
+        let t = Utc
+            .with_ymd_and_hms(2027, 1, 2, 12, 15, 0)
+            .single()
+            .unwrap_or_else(Utc::now);
+
+        let rgba = vec![0x66u8; 4 * 4 * 4];
+        let thumb = rudis_media::encode_thumbhash(&rgba, 4, 4).ok();
+
+        snap.attachment_states.insert(
+            img_prog_id,
+            AttachmentLoadState::Loading {
+                progress_pct: Some(47),
+            },
+        );
+        snap.attachment_states.insert(
+            file_prog_id,
+            AttachmentLoadState::Loading {
+                progress_pct: Some(65),
+            },
+        );
+
+        let next_seq = snap
+            .messages
+            .iter()
+            .map(|m| m.seq)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let peer_id = Uuid::from_u128(0x02);
+        snap.messages.push(MessageDto {
+            id: Uuid::from_u128(0x5410),
+            chat_id,
+            seq: next_seq,
+            sender_id: peer_id,
+            body: "Режим 12–15 КБ/с: загрузка медиа по тапу и докачка файлов".to_string(),
+            client_msg_id: Uuid::from_u128(0x5411),
+            reply_to_id: None,
+            attachments: vec![
+                AttachmentDto {
+                    id: gif_id,
+                    chat_id,
+                    uploader_id: peer_id,
+                    kind: AttachmentKind::Image,
+                    mime_type: "image/gif".to_string(),
+                    original_filename: "demo.gif".to_string(),
+                    size_bytes: 1_468_006,
+                    width: Some(320),
+                    height: Some(200),
+                    thumbhash: thumb.clone(),
+                    sha256: None,
+                    source_gif_key: None,
+                    created_at: t,
+                },
+                AttachmentDto {
+                    id: img_prog_id,
+                    chat_id,
+                    uploader_id: peer_id,
+                    kind: AttachmentKind::Image,
+                    mime_type: "image/webp".to_string(),
+                    original_filename: "screenshot.webp".to_string(),
+                    size_bytes: 640_000,
+                    width: Some(320),
+                    height: Some(200),
+                    thumbhash: thumb,
+                    sha256: None,
+                    source_gif_key: None,
+                    created_at: t,
+                },
+                AttachmentDto {
+                    id: file_prog_id,
+                    chat_id,
+                    uploader_id: peer_id,
+                    kind: AttachmentKind::File,
+                    mime_type: "application/zip".to_string(),
+                    original_filename: "logs-2027-01-02.zip".to_string(),
+                    size_bytes: 3_250_000,
+                    width: None,
+                    height: None,
+                    thumbhash: None,
+                    sha256: None,
+                    source_gif_key: None,
+                    created_at: t,
+                },
+            ],
+            reactions: vec![],
+            created_at: t,
+            edited_at: None,
+            deleted_at: None,
+        });
+    }
+
+    app.apply_snapshot(snap);
+    app
+}
+
+/// Builds the Stage 4 Survival active call scene with `TileScreen` badge and `Звук демки` button.
+pub fn scene_stage4_survival_call() -> UiApp {
+    use rudis_core::SurvivalVideoStatus;
+    use rudis_proto::{EffectiveNetworkMode, NetworkModePreference};
+
+    let mut app = scene_call_active_grid();
+    let mut snap = app.snapshot().clone();
+    snap.network_mode_pref = NetworkModePreference::LowBandwidth;
+    snap.effective_network_mode = EffectiveNetworkMode::Survival;
+    snap.survival_video_status = SurvivalVideoStatus::TileScreen;
+    snap.screen_audio_override = false;
+    if let Some(call) = snap.active_call.as_mut() {
+        let me_id = snap.me.as_ref().map(|u| u.id);
+        if let Some(peer) = call
+            .participants
+            .iter_mut()
+            .find(|p| me_id != Some(p.user_id))
+        {
+            peer.screen_sharing = true;
+            peer.screen_audio_active = true;
+            peer.screen_width = 1280;
+            peer.screen_height = 720;
+            peer.screen_fps = 15;
+        }
+    }
+    app.apply_snapshot(snap);
+    app
+}
+
+/// Builds the Stage 4 Survival call scene with video paused for voice (`SuspendedForVoice`).
+pub fn scene_stage4_survival_video_paused() -> UiApp {
+    use rudis_core::SurvivalVideoStatus;
+    use rudis_proto::{EffectiveNetworkMode, NetworkModePreference};
+
+    let mut app = scene_call_active_grid();
+    let mut snap = app.snapshot().clone();
+    snap.network_mode_pref = NetworkModePreference::LowBandwidth;
+    snap.effective_network_mode = EffectiveNetworkMode::Survival;
+    snap.survival_video_status = SurvivalVideoStatus::SuspendedForVoice;
+    snap.screen_audio_override = false;
+    if let Some(call) = snap.active_call.as_mut() {
+        for p in &mut call.participants {
+            p.screen_sharing = false;
+            p.screen_audio_active = false;
+        }
+    }
+    app.apply_snapshot(snap);
+    app
+}
+
+/// Builds the Stage 4 Settings -> Network («Сеть») modal scene (admin user, all 7 tabs visible).
+pub fn scene_stage4_settings_network() -> UiApp {
+    use rudis_proto::{EffectiveNetworkMode, NetworkModePreference};
+
+    let mut app = scene_settings_admin();
+    let mut snap = app.snapshot().clone();
+    snap.network_mode_pref = NetworkModePreference::LowBandwidth;
+    snap.effective_network_mode = EffectiveNetworkMode::Survival;
+    snap.hw_h264_disabled = true;
+    app.apply_snapshot(snap.clone());
+    let _ = app
+        .settings_modal_mut()
+        .open_on_tab(SettingsTab::Network, &snap);
+    app
+}
+
 /// All named scenes accepted by [`build_named_scene`] and `rudis-headless --scene`.
 pub const NAMED_SCENES: &[&str] = &[
     "chat",
@@ -1310,6 +1487,10 @@ pub const NAMED_SCENES: &[&str] = &[
     "stage2-picker-update",
     "chat-status-banner",
     "chat-gif-picker-categories",
+    "stage4-survival-chat",
+    "stage4-survival-call",
+    "stage4-survival-video-paused",
+    "stage4-settings-network",
 ];
 
 /// Resolves a CLI scene name into a configured [`UiApp`] ready for offscreen rendering.
@@ -1355,6 +1536,10 @@ pub fn build_named_scene(name: &str) -> Result<UiApp, String> {
         "stage2-picker-update" => Ok(scene_stage2_picker_update()),
         "chat-status-banner" => Ok(scene_chat_status_banner()),
         "chat-gif-picker-categories" => Ok(scene_chat_gif_picker_categories()),
+        "stage4-survival-chat" => Ok(scene_stage4_survival_chat()),
+        "stage4-survival-call" => Ok(scene_stage4_survival_call()),
+        "stage4-survival-video-paused" => Ok(scene_stage4_survival_video_paused()),
+        "stage4-settings-network" => Ok(scene_stage4_settings_network()),
         other => Err(format!(
             "unknown scene '{other}'; expected one of: {}",
             NAMED_SCENES.join(", ")
@@ -2714,5 +2899,70 @@ mod tests {
             )),
             "expected SelectDevices with audio_out: None, got {actions:?}"
         );
+    }
+
+    #[test]
+    fn headless_stage4_scenes_render_valid_2560x1440_pngs_and_pass_layout_audit() {
+        let w = 2560u32;
+        let h = 1440u32;
+        let scale = 1.333f32;
+        let vp = Viewport::new(w, h, scale);
+        let out_dir = std::env::temp_dir().join("rudis-stage4-scenes");
+        std::fs::create_dir_all(&out_dir).expect("create stage4 scenes dir");
+
+        let scene_names = [
+            "stage4-survival-chat",
+            "stage4-survival-call",
+            "stage4-survival-video-paused",
+            "stage4-settings-network",
+        ];
+
+        for name in scene_names {
+            let mut app = build_named_scene(name).unwrap_or_else(|e| panic!("scene {name}: {e}"));
+            let path = out_dir.join(format!("{name}.png"));
+            let rgba = render_ui_scene_png(&path, w, h, scale, &mut app)
+                .unwrap_or_else(|e| panic!("render {name}: {e}"));
+            assert_eq!(rgba.len(), (w * h * 4) as usize, "{name} rgba len");
+
+            let meta = std::fs::metadata(&path).expect("PNG metadata");
+            assert!(meta.len() > 10_000, "{name} PNG too small: {}", meta.len());
+            let file = std::fs::File::open(&path).expect("open PNG");
+            let decoder = png::Decoder::new(std::io::BufReader::new(file));
+            let reader = decoder.read_info().expect("decode PNG header");
+            let info = reader.info();
+            assert_eq!(info.width, w, "{name} width");
+            assert_eq!(info.height, h, "{name} height");
+            assert_eq!(info.color_type, png::ColorType::Rgba);
+
+            // Run layout audit on the rendered DrawList.
+            let (mut ts, mut icons) = make_headless_text_and_icons();
+            let mut list = DrawList::new();
+            app.render(&mut list, &mut ts, &mut icons, vp);
+            let mut violations = Vec::new();
+            layout_audit::audit_draw_list(name, vp, &list, &mut violations);
+            assert!(
+                violations.is_empty(),
+                "{name} failed layout audit with {} violation(s): {violations:#?}",
+                violations.len()
+            );
+
+            if name == "stage4-settings-network" {
+                let layout = app.settings_modal().layout();
+                assert_eq!(
+                    layout.nav_tabs.len(),
+                    7,
+                    "admin settings must display all 7 tabs including Network"
+                );
+                for pair in layout.nav_tabs.windows(2) {
+                    assert!(
+                        pair[0].1.bottom() <= pair[1].1.y,
+                        "settings nav tabs overlap: {:?} vs {:?}",
+                        pair[0],
+                        pair[1]
+                    );
+                    assert!(pair[1].1.bottom() <= layout.card_rect.bottom());
+                }
+            }
+        }
     }
 }

@@ -7,6 +7,7 @@ WORKDIR /src
 # Build context is the repository root (see docker-compose.yml).
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY vendor ./vendor
 
 RUN cargo build --release --locked -p rudis-server
 

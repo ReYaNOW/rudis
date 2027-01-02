@@ -1381,6 +1381,7 @@ async fn call_peer_telemetry_updates_rtt_and_expires_after_6s_ttl() {
             screen_codec: None,
             screen_hw_encoder: None,
             screen_bitrate_kbps: None,
+            available_incoming_bitrate_kbps: None,
         },
         None,
         &media,
@@ -2284,4 +2285,211 @@ async fn unexpected_screen_share_started_without_local_state_stops_media_fail_cl
     )
     .await;
     assert_eq!(media.stop_calls(), 3);
+}
+
+#[tokio::test]
+async fn c1_enter_call_room_preserves_deferred_camera_and_sets_camera_off_during_probe() {
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let chat_id = Uuid::new_v4();
+    let call_id = Uuid::new_v4();
+
+    let mut fsm = CallFsm::new();
+    let mut state = make_state_with_me(me_id);
+    let media = MockMediaEngine::new();
+    let sounds = SoundRecorder::default();
+    let http = HttpClient::new("http://127.0.0.1:1").unwrap();
+
+    // During Probe with with_video=true, join_room must run audio-only, active_call.camera_on
+    // must be false, and deferred_camera_after_probe must remain true until consumed.
+    fsm.set_network_join_context(
+        rudis_proto::EffectiveNetworkMode::Survival,
+        rudis_proto::NetworkTransportClass::Cellular,
+        true,
+    );
+    let resp = make_start_resp(call_id, chat_id, me_id, peer_id);
+    fsm.enter_call_room(resp, true, &http, &media, &sounds, &mut state)
+        .await
+        .unwrap();
+
+    let active = state.active_call.as_ref().unwrap();
+    assert!(
+        !active.camera_on,
+        "camera_on must be false while camera startup is deferred during Probe"
+    );
+    assert!(
+        fsm.take_deferred_camera_after_probe(),
+        "deferred_camera_after_probe must survive enter_call_room so probe resolution can start camera"
+    );
+    assert!(!fsm.take_deferred_camera_after_probe());
+
+    // Failed join_room during Probe must clear deferred_camera_after_probe.
+    media.set_fail_join(Some("join failed".to_string()));
+    let resp2 = make_start_resp(Uuid::new_v4(), chat_id, me_id, peer_id);
+    let err = fsm
+        .enter_call_room(resp2, true, &http, &media, &sounds, &mut state)
+        .await;
+    assert!(err.is_err());
+    assert!(
+        !fsm.take_deferred_camera_after_probe(),
+        "failed join_room must not leave deferred_camera_after_probe armed"
+    );
+}
+
+#[tokio::test]
+async fn i2_published_remote_screen_and_audio_survive_unsubscribe_in_survival() {
+    let me_id = Uuid::new_v4();
+    let peer_id = Uuid::new_v4();
+    let chat_id = Uuid::new_v4();
+    let call_id = Uuid::new_v4();
+
+    let mut fsm = CallFsm::new();
+    let mut state = make_state_with_me(me_id);
+    let media = RecordingMediaEngine::new();
+    let sounds = SoundRecorder::default();
+    let http = HttpClient::new("http://127.0.0.1:1").unwrap();
+
+    let resp = make_start_resp(call_id, chat_id, me_id, peer_id);
+    fsm.enter_call_room(resp, false, &http, &media, &sounds, &mut state)
+        .await
+        .unwrap();
+
+    // Remote peer publishes both ScreenShare and ScreenShareAudio tracks.
+    fsm.on_media_event(
+        MediaEvent::RemoteTrackPublished {
+            user_id: peer_id,
+            source: crate::traits::RemoteTrackKind::ScreenShare,
+            track_sid: "scr-1".to_string(),
+            width: 1920,
+            height: 1080,
+            fps: 30,
+        },
+        None,
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+    fsm.on_media_event(
+        MediaEvent::RemoteTrackPublished {
+            user_id: peer_id,
+            source: crate::traits::RemoteTrackKind::ScreenShareAudio,
+            track_sid: "saud-1".to_string(),
+            width: 0,
+            height: 0,
+            fps: 0,
+        },
+        None,
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+
+    let peer_view = |s: &AppState| {
+        s.active_call
+            .as_ref()
+            .unwrap()
+            .participants
+            .iter()
+            .find(|p| p.user_id == peer_id)
+            .cloned()
+            .unwrap()
+    };
+    assert!(peer_view(&state).screen_sharing);
+    assert!(peer_view(&state).screen_audio_active);
+
+    // Survival unsubscribes raw ScreenShare and ScreenShareAudio -> active: false events arrive.
+    // Because tracks are still published, UI screen-sharing state must stay active for tile stream.
+    fsm.on_media_event(
+        MediaEvent::RemoteScreenShareChanged {
+            user_id: peer_id,
+            active: false,
+            width: 0,
+            height: 0,
+            fps: 0,
+        },
+        None,
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+    fsm.on_media_event(
+        MediaEvent::RemoteScreenAudioChanged {
+            user_id: peer_id,
+            active: false,
+        },
+        None,
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+    assert!(
+        peer_view(&state).screen_sharing,
+        "published ScreenShare must stay visible in UI when unsubscribed in Survival"
+    );
+    assert!(
+        peer_view(&state).screen_audio_active,
+        "published ScreenShareAudio must stay marked available when unsubscribed in Survival"
+    );
+
+    // Explicit RemoteTrackUnpublished clears screen audio and then screen share.
+    fsm.on_media_event(
+        MediaEvent::RemoteTrackUnpublished {
+            user_id: peer_id,
+            source: crate::traits::RemoteTrackKind::ScreenShareAudio,
+            track_sid: "saud-1".to_string(),
+        },
+        None,
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+    assert!(peer_view(&state).screen_sharing);
+    assert!(!peer_view(&state).screen_audio_active);
+
+    fsm.on_media_event(
+        MediaEvent::RemoteTrackUnpublished {
+            user_id: peer_id,
+            source: crate::traits::RemoteTrackKind::ScreenShare,
+            track_sid: "scr-1".to_string(),
+        },
+        None,
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+    assert!(!peer_view(&state).screen_sharing);
+    assert!(!peer_view(&state).screen_audio_active);
+
+    // ParticipantDisconnected also clears published screen/audio tracking.
+    fsm.on_media_event(
+        MediaEvent::RemoteTrackPublished {
+            user_id: peer_id,
+            source: crate::traits::RemoteTrackKind::ScreenShare,
+            track_sid: "scr-2".to_string(),
+            width: 1280,
+            height: 720,
+            fps: 15,
+        },
+        None,
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+    assert!(peer_view(&state).screen_sharing);
+    fsm.on_media_event(
+        MediaEvent::ParticipantDisconnected { user_id: peer_id },
+        None,
+        &media,
+        &sounds,
+        &mut state,
+    )
+    .await;
+    assert!(!peer_view(&state).screen_sharing);
 }

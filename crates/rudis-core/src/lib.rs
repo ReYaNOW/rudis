@@ -4,16 +4,21 @@ pub mod call_fsm;
 pub mod diagnostics;
 pub mod format;
 pub mod http_client;
+pub mod network_mode;
+pub mod outbox;
 pub mod picker_cache;
 pub mod runtime;
 pub mod store;
+pub mod survival_arbiter;
 pub mod telemetry;
 pub mod traits;
 pub mod ui_contract;
 pub mod updater;
+pub mod ws_codec;
 pub mod ws_sync;
 
 use rudis_proto::AppVersion;
+pub use rudis_proto::{EffectiveNetworkMode, NetworkModePreference, NetworkTransportClass};
 
 /// Default Rudis server URL used on the login screen and for startup update checks.
 pub const DEFAULT_SERVER_URL: &str = match option_env!("RUDIS_DEFAULT_SERVER_URL") {
@@ -51,8 +56,15 @@ pub use diagnostics::{
     set_os_version_override, telemetry_queue_storage_path,
 };
 pub use format::format_human_bytes;
-pub use http_client::{HttpClient, HttpError, SessionTokens, TokenRefreshHook};
-pub use runtime::{CoreRuntime, CoreRuntimeConfig};
+pub use http_client::{
+    AvatarFetchOutcome, HttpClient, HttpError, ProbeMeasurement, ResumableDownloadOutcome,
+    ResumableDownloadSpec, ResumableUploadSpec, SessionTokens, TokenRefreshHook,
+};
+pub use outbox::{
+    DiskOutbox, DiskOutboxEntry, DiskOutboxStatus, OUTBOX_ATTACHMENT_EXPIRED_MESSAGE,
+    OUTBOX_BACKOFF_SECS, OUTBOX_STORAGE_PATH, classify_outbox_error, outbox_backoff_delay,
+};
+pub use runtime::{CoreRuntime, CoreRuntimeConfig, IMAGE_PREVIEW_RETRY_DELAYS};
 pub use store::{
     AppState, AttachmentCache, AvatarImageCache, DEFAULT_ATTACHMENT_CACHE_BYTES, GifPreviewCache,
     MAX_AVATAR_IMAGE_BYTES, MAX_AVATAR_IMAGE_COUNT, MAX_DECODED_IMAGE_BYTES,
@@ -74,18 +86,20 @@ pub use traits::{
     CoreStagedArtifactKind, CoreUpdateError, CoreUpdateTargetAccess, CountingUiWaker, DeviceId,
     FrameSink, GlobalHotkeyAction, GlobalHotkeyBackendStatus, GlobalHotkeysConfig, HotkeyBinding,
     HotkeyKey, InMemorySecretStore, InMemoryStorage, JoinParams, LocalScreenShareState,
-    MediaDevice, MediaEngine, MediaEngineError, MediaEvent, MockMediaEngine, MockMediaSnapshot,
-    ModifierSet, NoopNotificationSink, NoopUpdateInstaller, NotificationSink, RemoteScreenState,
-    ScreenAudioMode, ScreenContentType, ScreenFrameRate, ScreenResolution, ScreenShareConfig,
-    ScreenShareDefaults, ScreenSourceInfo, ScreenSourceKind, SecretStore, SecretStoreError,
-    StateStorage, StorageError, StoredFileEntry, UiVideoFrame, UiWaker, UpdateInstaller,
-    VideoColorSpace, VideoSlot, VoiceMode, YuvI420Frame, parse_legacy_ptt_key,
+    MediaDevice, MediaEngine, MediaEngineError, MediaEvent, MemoryPartFileStorage, MockMediaEngine,
+    MockMediaSnapshot, MockNetworkProfileCall, MockRoomDataCall, MockTrackSubscriptionCall,
+    ModifierSet, NoopNotificationSink, NoopUpdateInstaller, NotificationSink, PartFileStorage,
+    RemoteScreenState, RemoteTrackKind, RemoteVideoQuality, ScreenAudioMode, ScreenContentType,
+    ScreenFrameRate, ScreenResolution, ScreenShareConfig, ScreenShareDefaults, ScreenSourceInfo,
+    ScreenSourceKind, SecretStore, SecretStoreError, StateStorage, StorageError, StoredFileEntry,
+    TileScreenSubscription, UiVideoFrame, UiWaker, UpdateInstaller, VideoColorSpace, VideoSlot,
+    VoiceMode, YuvI420Frame, parse_legacy_ptt_key,
 };
 pub use ui_contract::{
     ActiveCallState, AppStateSnapshot, AttachmentLoadState, AuthPhase, CallParticipantView,
     ChatSummaryView, ClientSettingsView, ConnectionQuality, CoreCommand, DiagnosticReportStatus,
     GifPreviewState, IncomingCallState, MemoryTrimLevel, OutboxItemView, OutboxStatus,
-    UpdateOfferView, UpdateUiState, WsConnectionState,
+    SurvivalVideoStatus, UpdateOfferView, UpdateUiState, WsConnectionState,
 };
 pub use ws_sync::{
     BackoffPolicy, HelloSyncPlan, WsSyncClient, WsSyncEvent, WsSyncHandle, compute_hello_sync_plan,
@@ -151,6 +165,8 @@ mod tests {
                 audio_out: Some("spk-1".to_string()),
                 camera: Some("cam-1".to_string()),
                 ai_noise_suppression: true,
+                effective_mode: rudis_proto::EffectiveNetworkMode::Normal,
+                probe_pending: false,
             })
             .await
             .unwrap();
@@ -252,7 +268,7 @@ mod tests {
         let snap = AppStateSnapshot::default();
         assert_eq!(snap.auth_phase, AuthPhase::LoggedOut);
         assert_eq!(snap.ws_state, WsConnectionState::Disconnected);
-        assert!(!snap.settings.minimize_to_tray);
+        assert!(snap.settings.minimize_to_tray);
         assert!(snap.settings.notifications_enabled);
         assert!(snap.settings.sounds_enabled);
         assert!(!snap.settings.autoscroll_on_typing);
@@ -499,6 +515,19 @@ mod tests {
             })
         );
         assert_eq!(hotkeys.toggle_deafen, None);
+
+        let omitted_tray_json = r#"{
+            "notifications_enabled": true,
+            "sounds_enabled": true,
+            "voice_mode": { "mode": "vad", "threshold_db": -42.0 },
+            "vad_threshold": -42.0,
+            "selected_audio_input": null,
+            "selected_audio_output": null,
+            "selected_camera": null
+        }"#;
+        let omitted_tray: ClientSettingsView = serde_json::from_str(omitted_tray_json)
+            .expect("settings without minimize_to_tray must deserialize");
+        assert!(omitted_tray.minimize_to_tray);
 
         let empty_nested_json = r#"{
             "minimize_to_tray": false,

@@ -1,8 +1,13 @@
 //! Pure-Rust media codecs: ThumbHash, progressive JXL, and PNG/JPEG/WebP.
 
+#[cfg(feature = "jxl")]
 mod jxl;
+#[cfg(feature = "raster")]
 mod raster;
+#[cfg(feature = "thumbhash")]
 mod thumbhash;
+#[cfg(feature = "tile-codec")]
+pub mod tile_codec;
 
 use std::fmt;
 
@@ -59,9 +64,11 @@ impl std::error::Error for MediaError {}
 
 #[cfg(feature = "toc")]
 pub use jxl::find_preview_prefix;
+#[cfg(feature = "jxl")]
 pub use jxl::{
     decode_jxl_premul, decode_jxl_straight, decode_jxl_straight_with_limits, is_jxl_magic,
 };
+#[cfg(feature = "raster")]
 pub use raster::{
     AVATAR_MAX_DIM, DecodedFirstFrame, ImageFormat, MAX_GIF_DECODED_BYTES, MAX_GIF_FRAMES,
     ProcessedAvatar, ProcessedImage, ValidatedGif, decode_image_first_frame_premul,
@@ -69,8 +76,10 @@ pub use raster::{
     decode_image_premul, decode_image_premul_scaled, detect_image_format, process_avatar_image,
     transcode_to_webp, validate_gif_and_thumbhash,
 };
+#[cfg(feature = "thumbhash")]
 pub use thumbhash::{decode_thumbhash_premul, encode_thumbhash};
 
+#[cfg(any(feature = "jxl", feature = "raster", feature = "thumbhash"))]
 pub(crate) fn straight_to_premul_in_place(rgba: &mut [u8]) {
     for p in rgba.as_chunks_mut::<4>().0 {
         let a = p[3] as u16;
@@ -80,6 +89,7 @@ pub(crate) fn straight_to_premul_in_place(rgba: &mut [u8]) {
     }
 }
 
+#[cfg(any(feature = "jxl", feature = "raster", feature = "thumbhash"))]
 pub(crate) fn downscale_rgba_box(src: &[u8], sw: u32, sh: u32, max_px: u32) -> (u32, u32, Vec<u8>) {
     if sw == 0 || sh == 0 {
         return (0, 0, Vec::new());
@@ -156,17 +166,21 @@ pub(crate) fn downscale_rgba_box(src: &[u8], sw: u32, sh: u32, max_px: u32) -> (
     (dw, dh, dst)
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "jxl", feature = "raster", feature = "thumbhash")))]
 mod tests {
     use super::*;
 
+    #[cfg(feature = "jxl")]
     const OPAQUE_JXL: &[u8] = include_bytes!("fixtures/opaque_16x16.jxl");
+    #[cfg(feature = "jxl")]
     const ALPHA_JXL: &[u8] = include_bytes!("fixtures/alpha_16x16.jxl");
+    #[cfg(feature = "jxl")]
     const EXIF_ORIENT6_JXL: &[u8] = include_bytes!("fixtures/exif_orient6_64x32.jxl");
     #[cfg(feature = "toc")]
     const PROGRESSIVE_JXL: &[u8] = include_bytes!("fixtures/progressive_preview.jxl");
 
     /// Build a minimal bare JXL codestream header with arbitrary width/height (<= 8192).
+    #[cfg(feature = "jxl")]
     fn craft_jxl_header_with_size(w: u32, h: u32) -> Vec<u8> {
         let mut bits: u64 = 0;
         let mut nbits: u32 = 0;
@@ -203,6 +217,7 @@ mod tests {
         out
     }
 
+    #[cfg(feature = "thumbhash")]
     #[test]
     fn thumbhash_roundtrip_premul() {
         let (w, h) = (64u32, 48u32);
@@ -246,6 +261,7 @@ mod tests {
         assert!(decode_thumbhash_premul(&[0u8; 25]).is_err());
     }
 
+    #[cfg(feature = "jxl")]
     #[test]
     fn is_jxl_magic_recognizes_codestream_and_container() {
         assert!(is_jxl_magic(&[0xFF, 0x0A]));
@@ -309,6 +325,7 @@ mod tests {
         assert!(!full.has_alpha);
     }
 
+    #[cfg(feature = "jxl")]
     #[test]
     fn jxl_orientation_transforms_dimensions() {
         let decoded = decode_jxl_premul(EXIF_ORIENT6_JXL, 1600).expect("decode oriented jxl");
@@ -322,6 +339,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "jxl")]
     #[test]
     fn jxl_rejects_bomb_over_4096() {
         let bomb_5000 = craft_jxl_header_with_size(5000, 5000);
@@ -345,6 +363,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "jxl")]
     #[test]
     fn jxl_straight_vs_premul_and_has_alpha() {
         let (w, h) = (16u32, 16u32);
@@ -386,6 +405,7 @@ mod tests {
         assert_ne!(straight.rgba, premul.rgba);
     }
 
+    #[cfg(feature = "jxl")]
     #[test]
     fn jxl_invalid_or_empty_returns_error() {
         for bad in [

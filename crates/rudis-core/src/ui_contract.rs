@@ -11,8 +11,9 @@ use rudis_media::DecodedRgba;
 use rudis_proto::{
     AdminOverviewDto, AdminTelemetrySummaryDto, AttachmentDto, AttachmentUploadMode, CallKind,
     CallParticipantState, CallStatus, CallSummaryDto, ChatKind, ChatMemberDto, ChatMemberRole,
-    CreateInviteRequest, FavoriteGifDto, GifCategoryDto, GifItemDto, InviteDto, LinkPreviewDto,
-    MessageDto, ServerInfoDto, StickerItemDto, UpdateAdminSettingsRequest, UserDto, UserSummaryDto,
+    CreateInviteRequest, EffectiveNetworkMode, FavoriteGifDto, GifCategoryDto, GifItemDto,
+    InviteDto, LinkPreviewDto, MessageDto, NetworkModePreference, NetworkTransportClass,
+    ServerInfoDto, StickerItemDto, UpdateAdminSettingsRequest, UserDto, UserSummaryDto,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -224,9 +225,21 @@ pub struct ConnectionQuality {
     pub screen_bitrate_kbps: Option<u32>,
 }
 
+/// Active video delivery status while `EffectiveNetworkMode::Survival` is engaged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurvivalVideoStatus {
+    #[default]
+    Inactive,
+    TileScreen,
+    SingleWebcam(Uuid),
+    SuspendedForVoice,
+}
+
 /// Local client preferences persisted in `StateStorage`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ClientSettingsView {
+    #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
     pub notifications_enabled: bool,
     pub sounds_enabled: bool,
@@ -265,12 +278,16 @@ pub struct ClientSettingsView {
     pub autoscroll_on_typing: bool,
     #[serde(default = "default_true")]
     pub ai_noise_suppression: bool,
+    #[serde(default)]
+    pub network_mode_pref: NetworkModePreference,
+    #[serde(default)]
+    pub hw_h264_disabled: bool,
 }
 
 impl Default for ClientSettingsView {
     fn default() -> Self {
         Self {
-            minimize_to_tray: false,
+            minimize_to_tray: true,
             notifications_enabled: true,
             sounds_enabled: true,
             voice_mode: VoiceMode::default(),
@@ -293,6 +310,8 @@ impl Default for ClientSettingsView {
             show_gif_metadata: false,
             autoscroll_on_typing: false,
             ai_noise_suppression: true,
+            network_mode_pref: NetworkModePreference::Auto,
+            hw_h264_disabled: false,
         }
     }
 }
@@ -380,6 +399,7 @@ pub struct AppStateSnapshot {
     pub me: Option<UserDto>,
     pub directory_users: Vec<UserSummaryDto>,
     pub chats: Vec<ChatSummaryView>,
+    pub chats_loaded: bool,
     pub selected_chat_id: Option<Uuid>,
     pub chat_members: HashMap<Uuid, Vec<ChatMemberDto>>,
     pub messages: Vec<MessageDto>,
@@ -390,6 +410,7 @@ pub struct AppStateSnapshot {
     pub search_results: Vec<MessageDto>,
     pub around_seq: Option<i64>,
     pub decoded_images: HashMap<Uuid, Arc<DecodedRgba>>,
+    pub decoded_image_is_preview: HashSet<Uuid>,
     pub attachment_states: HashMap<Uuid, AttachmentLoadState>,
     pub link_previews: HashMap<String, LinkPreviewDto>,
     pub active_calls_by_chat: HashMap<Uuid, CallSummaryDto>,
@@ -454,6 +475,11 @@ pub struct AppStateSnapshot {
     pub is_suspended: bool,
     pub active_audio_output: Option<DeviceId>,
     pub media_cache_bytes: u64,
+    pub network_mode_pref: NetworkModePreference,
+    pub effective_network_mode: EffectiveNetworkMode,
+    pub survival_video_status: SurvivalVideoStatus,
+    pub screen_audio_override: bool,
+    pub hw_h264_disabled: bool,
 }
 
 impl Default for AppStateSnapshot {
@@ -471,6 +497,7 @@ impl Default for AppStateSnapshot {
             me: None,
             directory_users: Vec::new(),
             chats: Vec::new(),
+            chats_loaded: false,
             selected_chat_id: None,
             chat_members: HashMap::new(),
             messages: Vec::new(),
@@ -481,6 +508,7 @@ impl Default for AppStateSnapshot {
             search_results: Vec::new(),
             around_seq: None,
             decoded_images: HashMap::new(),
+            decoded_image_is_preview: HashSet::new(),
             attachment_states: HashMap::new(),
             active_calls_by_chat: HashMap::new(),
             active_call: None,
@@ -545,6 +573,11 @@ impl Default for AppStateSnapshot {
             is_suspended: false,
             active_audio_output: None,
             media_cache_bytes: 0,
+            network_mode_pref: NetworkModePreference::Auto,
+            effective_network_mode: EffectiveNetworkMode::Normal,
+            survival_video_status: SurvivalVideoStatus::Inactive,
+            screen_audio_override: false,
+            hw_h264_disabled: false,
         }
     }
 }
@@ -683,11 +716,21 @@ pub enum CoreCommand {
         bytes: Vec<u8>,
         mode: AttachmentUploadMode,
     },
+    RemovePendingUpload {
+        attachment_id: Uuid,
+    },
     DownloadAttachment {
         attachment_id: Uuid,
         save_path: Option<String>,
     },
     RequestImagePreview {
+        attachment_id: Uuid,
+        user_initiated: bool,
+    },
+    RequestImageOriginal {
+        attachment_id: Uuid,
+    },
+    CancelImagePreview {
         attachment_id: Uuid,
     },
     RequestLinkPreviews {
@@ -860,7 +903,11 @@ pub enum CoreCommand {
     SetAppForeground(bool),
     NetworkChanged {
         force_reconnect: bool,
+        transport: NetworkTransportClass,
     },
+    SetNetworkModePreference(NetworkModePreference),
+    SetScreenShareAudioOverride(bool),
+    SetHwH264Disabled(bool),
     UploadAttachmentFromPath {
         chat_id: Uuid,
         path: PathBuf,

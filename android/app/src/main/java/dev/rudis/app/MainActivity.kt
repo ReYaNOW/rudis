@@ -55,6 +55,36 @@ internal class OrientationController(
     }
 }
 
+internal class SurfaceRecoveryController(
+    private val maxAttempts: Int = MAX_ATTEMPTS,
+    private val baseDelayMs: Long = BASE_DELAY_MS,
+    private val maxDelayMs: Long = MAX_DELAY_MS,
+) {
+    companion object {
+        const val MAX_ATTEMPTS = 5
+        const val BASE_DELAY_MS = 100L
+        const val MAX_DELAY_MS = 1600L
+    }
+
+    private var attempts: Int = 0
+
+    fun nextDelayMs(): Long? {
+        if (attempts >= maxAttempts) return null
+        val attempt = attempts++
+        return if (attempt == 0) {
+            0L
+        } else {
+            (baseDelayMs shl (attempt - 1).coerceAtMost(10)).coerceAtMost(maxDelayMs)
+        }
+    }
+
+    fun reset() {
+        attempts = 0
+    }
+
+    fun attemptsCount(): Int = attempts
+}
+
 internal data class CallJoinRequest(
     val chatId: String,
     val withVideo: Boolean,
@@ -77,6 +107,8 @@ internal sealed class CallJoinDecision {
     data class Blocked(
         val toastMessage: String,
     ) : CallJoinDecision()
+
+    data object Pending : CallJoinDecision()
 }
 
 internal sealed class CameraEnableDecision {
@@ -90,6 +122,8 @@ internal sealed class CameraEnableDecision {
     data class Denied(
         val toastMessage: String?,
     ) : CameraEnableDecision()
+
+    data object Pending : CameraEnableDecision()
 }
 
 private fun escapeJsonString(value: String): String {
@@ -138,6 +172,16 @@ internal fun dispatchExitAppEffect(effectType: String, onExitApp: () -> Unit): B
     return false
 }
 
+internal interface PermissionStateWriter {
+    fun putBoolean(key: String, value: Boolean)
+    fun putString(key: String, value: String)
+}
+
+internal interface PermissionStateReader {
+    fun getBoolean(key: String, defaultValue: Boolean): Boolean
+    fun getString(key: String): String?
+}
+
 /**
  * Pure JVM-testable pre-flight permission gate for calls and camera.
  *
@@ -160,6 +204,13 @@ internal class CallPermissionGate(
         const val MSG_CAMERA_DOWNGRADED = "Камера недоступна — подключаем звонок только со звуком"
         const val MSG_CAMERA_DENIED = "Чтобы включить видео, нужен доступ к камере"
         const val MSG_CAMERA_START_FAILED = "Не удалось включить камеру"
+
+        internal const val STATE_ASKED_BLUETOOTH = "rudis.perm.asked_bluetooth"
+        internal const val STATE_ASKED_NOTIFICATIONS = "rudis.perm.asked_notifications"
+        internal const val STATE_PENDING_CAMERA = "rudis.perm.pending_camera"
+        internal const val STATE_PENDING_CALL_CHAT_ID = "rudis.perm.pending_call_chat_id"
+        internal const val STATE_PENDING_CALL_WITH_VIDEO = "rudis.perm.pending_call_with_video"
+        internal const val STATE_PENDING_CALL_ACCEPT_ID = "rudis.perm.pending_call_accept_id"
     }
 
     private var askedBluetoothOnce: Boolean = false
@@ -167,7 +218,63 @@ internal class CallPermissionGate(
     private var pendingCallJoin: CallJoinRequest? = null
     private var pendingCameraEnable: Boolean = false
 
+    fun saveInstanceState(outState: Bundle) {
+        saveState(object : PermissionStateWriter {
+            override fun putBoolean(key: String, value: Boolean) = outState.putBoolean(key, value)
+            override fun putString(key: String, value: String) = outState.putString(key, value)
+        })
+    }
+
+    fun restoreInstanceState(savedInstanceState: Bundle?) {
+        if (savedInstanceState == null) return
+        restoreState(object : PermissionStateReader {
+            override fun getBoolean(key: String, defaultValue: Boolean): Boolean =
+                savedInstanceState.getBoolean(key, defaultValue)
+            override fun getString(key: String): String? =
+                savedInstanceState.getString(key)
+        })
+    }
+
+    internal fun saveState(writer: PermissionStateWriter) {
+        writer.putBoolean(STATE_ASKED_BLUETOOTH, askedBluetoothOnce)
+        writer.putBoolean(STATE_ASKED_NOTIFICATIONS, askedNotificationsOnce)
+        writer.putBoolean(STATE_PENDING_CAMERA, pendingCameraEnable)
+        val pending = pendingCallJoin
+        if (pending != null) {
+            writer.putString(STATE_PENDING_CALL_CHAT_ID, pending.chatId)
+            writer.putBoolean(STATE_PENDING_CALL_WITH_VIDEO, pending.withVideo)
+            if (pending.acceptCallId != null) {
+                writer.putString(STATE_PENDING_CALL_ACCEPT_ID, pending.acceptCallId)
+            }
+        }
+    }
+
+    internal fun restoreState(reader: PermissionStateReader?) {
+        if (reader == null) return
+        askedBluetoothOnce = reader.getBoolean(STATE_ASKED_BLUETOOTH, false)
+        askedNotificationsOnce = reader.getBoolean(STATE_ASKED_NOTIFICATIONS, false)
+        pendingCameraEnable = reader.getBoolean(STATE_PENDING_CAMERA, false)
+        val chatId = reader.getString(STATE_PENDING_CALL_CHAT_ID)
+        pendingCallJoin = if (!chatId.isNullOrBlank()) {
+            val withVideo = reader.getBoolean(STATE_PENDING_CALL_WITH_VIDEO, false)
+            val acceptCallId = reader.getString(STATE_PENDING_CALL_ACCEPT_ID)
+                ?.takeIf { it.isNotBlank() }
+            CallJoinRequest(
+                chatId = chatId,
+                withVideo = withVideo,
+                acceptCallId = acceptCallId,
+            )
+        } else {
+            null
+        }
+    }
+
+    fun hasPendingRequest(): Boolean = pendingCallJoin != null || pendingCameraEnable
+
     fun onCallJoinRequested(request: CallJoinRequest): CallJoinDecision {
+        if (pendingCallJoin != null) {
+            return CallJoinDecision.Pending
+        }
         val toAsk = ArrayList<String>()
         if (!hasPermission(PERM_RECORD_AUDIO)) {
             toAsk.add(PERM_RECORD_AUDIO)
@@ -197,6 +304,9 @@ internal class CallPermissionGate(
     fun onCallJoinPermissionResult(grantMap: Map<String, Boolean>): CallJoinDecision? {
         val request = pendingCallJoin ?: return null
         pendingCallJoin = null
+        if (grantMap.isEmpty()) {
+            return null
+        }
 
         val micGranted = grantMap[PERM_RECORD_AUDIO] ?: hasPermission(PERM_RECORD_AUDIO)
         if (!micGranted) {
@@ -224,11 +334,18 @@ internal class CallPermissionGate(
         if (!isActivityVisible) {
             return CameraEnableDecision.Denied(toastMessage = null)
         }
+        if (pendingCameraEnable) {
+            return CameraEnableDecision.Pending
+        }
         if (hasPermission(PERM_CAMERA)) {
             return CameraEnableDecision.ReadyToUpgradeFgs
         }
         pendingCameraEnable = true
         return CameraEnableDecision.RequestPermission(REQ_CAMERA_ENABLE, listOf(PERM_CAMERA))
+    }
+
+    fun onCameraPermissionCancelled() {
+        pendingCameraEnable = false
     }
 
     fun onCameraPermissionResult(granted: Boolean, isActivityVisible: Boolean): CameraEnableDecision? {
@@ -291,6 +408,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
     private var started: Boolean = false
     private var surfaceReady: Boolean = false
     private var framePosted: Boolean = false
+    private val surfaceRecovery = SurfaceRecoveryController()
 
     private var barsTop: Int = 0
     private var barsBottom: Int = 0
@@ -315,11 +433,20 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
         }
     }
 
+    private val surfaceRecoveryRunnable = Runnable {
+        attemptSurfaceRecovery()
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         currentInstance = this
+        CallForegroundService.cameraPromotionFailedCallback = {
+            mainHandler.post {
+                onCameraFgsPromotionFailed()
+            }
+        }
         RudisApp.pickersDelegate.restoreInstanceState(savedInstanceState)
         activityGen = NEXT_GENERATION.incrementAndGet()
         density = resources.displayMetrics.density
@@ -330,8 +457,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
         permissionGate = CallPermissionGate(Build.VERSION.SDK_INT) { perm ->
             checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED
         }
+        permissionGate.restoreInstanceState(savedInstanceState)
 
         NativeBridge.nativeAttachActivity(this, activityGen)
+        RudisApp.pickersDelegate.flushPendingPickedEvents(this)
 
         window.setDecorFitsSystemWindows(false)
         @Suppress("DEPRECATION")
@@ -412,6 +541,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         RudisApp.pickersDelegate.saveInstanceState(outState)
+        permissionGate.saveInstanceState(outState)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -452,19 +582,24 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
         if (backInterceptActive) {
             registerBackCallback()
         }
+        RudisApp.callServiceController.onAppForegroundChanged(true)
         sendAppForeground(true)
+        RudisApp.pickersDelegate.flushPendingPickedEvents(this)
         requestFrameOnMain()
     }
 
     override fun onStop() {
         started = false
         mainHandler.removeCallbacks(delayedFrameRunnable)
+        mainHandler.removeCallbacks(surfaceRecoveryRunnable)
         choreographer.removeFrameCallback(this)
         framePosted = false
 
         if (!isChangingConfigurations) {
             val controller = RudisApp.callServiceController
-            if (controller.isCameraActive()) {
+            val hadCamera = controller.isCameraActive() || CallForegroundService.isDesiredWithVideo()
+            controller.onAppForegroundChanged(false)
+            if (hadCamera) {
                 controller.stopCameraForBackground()
                 sendSetCameraEnabled(false)
                 controller.downgradeToMicrophone(this)
@@ -476,6 +611,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(delayedFrameRunnable)
+        mainHandler.removeCallbacks(surfaceRecoveryRunnable)
         choreographer.removeFrameCallback(this)
         framePosted = false
         fields.hideAll()
@@ -487,6 +623,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
         surfaceReady = false
         if (currentInstance === this) {
             currentInstance = null
+            CallForegroundService.cameraPromotionFailedCallback = null
         }
         if (gen > 0L) {
             NativeBridge.nativeDetachActivity(gen)
@@ -544,6 +681,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
                 handleCallJoinDecision(decision)
             }
             CallPermissionGate.REQ_CAMERA_ENABLE -> {
+                if (permissions.isEmpty() && grantResults.isEmpty()) {
+                    permissionGate.onCameraPermissionCancelled()
+                    return
+                }
                 val granted = grantResults.isNotEmpty() &&
                     grantResults[0] == PackageManager.PERMISSION_GRANTED
                 val decision = permissionGate.onCameraPermissionResult(granted, isActivityVisible())
@@ -577,6 +718,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
 
     override fun surfaceCreated(holder: SurfaceHolder) {
         if (activityGen <= 0L) return
+        mainHandler.removeCallbacks(surfaceRecoveryRunnable)
+        surfaceRecovery.reset()
         surfaceReady = NativeBridge.nativeSurfaceCreated(activityGen, holder.surface)
         if (surfaceReady) {
             requestFrameOnMain()
@@ -604,11 +747,50 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         surfaceReady = false
         mainHandler.removeCallbacks(delayedFrameRunnable)
+        mainHandler.removeCallbacks(surfaceRecoveryRunnable)
+        surfaceRecovery.reset()
         choreographer.removeFrameCallback(this)
         framePosted = false
         if (activityGen > 0L) {
             NativeBridge.nativeSurfaceDestroyed(activityGen)
         }
+    }
+
+    private fun scheduleSurfaceRecovery() {
+        if (!started || activityGen <= 0L || surfaceReady) return
+        val surface = surfaceView.holder.surface
+        if (surface == null || !surface.isValid) return
+        val delayMs = surfaceRecovery.nextDelayMs()
+        if (delayMs == null) {
+            Log.e(TAG, "EGL surface recovery exhausted after ${surfaceRecovery.attemptsCount()} attempts")
+            return
+        }
+        mainHandler.removeCallbacks(surfaceRecoveryRunnable)
+        if (delayMs == 0L) {
+            mainHandler.post(surfaceRecoveryRunnable)
+        } else {
+            mainHandler.postDelayed(surfaceRecoveryRunnable, delayMs)
+        }
+    }
+
+    private fun attemptSurfaceRecovery() {
+        if (!started || activityGen <= 0L || surfaceReady) return
+        val holder = surfaceView.holder
+        val surface = holder.surface
+        if (surface == null || !surface.isValid) return
+        if (!NativeBridge.nativeSurfaceCreated(activityGen, surface)) {
+            Log.e(TAG, "EGL recovery: nativeSurfaceCreated failed (attempt ${surfaceRecovery.attemptsCount()})")
+            scheduleSurfaceRecovery()
+            return
+        }
+        surfaceReady = true
+        val frame = holder.surfaceFrame
+        val width = if (surfaceView.width > 0) surfaceView.width else frame.width()
+        val height = if (surfaceView.height > 0) surfaceView.height else frame.height()
+        if (width > 0 && height > 0) {
+            NativeBridge.nativeSurfaceChanged(activityGen, width, height, density)
+        }
+        requestFrameOnMain()
     }
 
     // ---- Choreographer.FrameCallback ----
@@ -638,6 +820,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
             Log.w(TAG, "Failed to parse nativeFrame JSON: $e")
             return
         }
+
+        if (json.optBoolean("surface_lost", false)) {
+            surfaceReady = false
+            mainHandler.removeCallbacks(delayedFrameRunnable)
+            scheduleSurfaceRecovery()
+            return
+        }
+        surfaceRecovery.reset()
 
         // O2 orientation switch (deduplicated).
         val orientation = json.optString("orientation", "portrait")
@@ -765,6 +955,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
             is CallJoinDecision.Blocked -> {
                 showToast(decision.toastMessage)
             }
+            CallJoinDecision.Pending -> Unit
             is CallJoinDecision.Proceed -> {
                 if (decision.toastMessage != null) {
                     showToast(decision.toastMessage)
@@ -789,6 +980,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
                 }
                 sendSetCameraEnabled(false)
             }
+            CameraEnableDecision.Pending -> Unit
             CameraEnableDecision.ReadyToUpgradeFgs -> {
                 if (!isActivityVisible()) {
                     sendSetCameraEnabled(false)
@@ -816,6 +1008,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
                 }
             }
         }
+    }
+
+    private fun onCameraFgsPromotionFailed() {
+        if (activityGen <= 0L) return
+        if (isActivityVisible()) {
+            showToast(CallPermissionGate.MSG_CAMERA_START_FAILED)
+        }
+        requestFrameOnMain()
     }
 
     // ---- Insets ----
@@ -1062,7 +1262,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback2, Choreographer.FrameCal
     }
 
     private fun maybeRequestNotificationsPermissionOnce() {
-        if (notificationsPromptChecked || !isActivityVisible()) return
+        if (notificationsPromptChecked || !isActivityVisible() || permissionGate.hasPendingRequest()) {
+            return
+        }
         notificationsPromptChecked = true
         if (Build.VERSION.SDK_INT < 33) return
         if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) {
