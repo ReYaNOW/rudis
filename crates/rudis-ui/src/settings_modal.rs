@@ -50,6 +50,7 @@ pub enum SettingsTab {
     AudioVideo,
     Hotkeys,
     NotificationsTray,
+    Network,
     Admin,
     Metrics,
 }
@@ -121,6 +122,12 @@ pub struct SettingsModalLayout {
     pub toggle_gif_metadata_rect: Option<Rect>,
     pub toggle_gif_metadata_row_rect: Option<Rect>,
     pub send_diag_log_button: Option<Rect>,
+
+    pub network_mode_auto_rect: Option<Rect>,
+    pub network_mode_normal_rect: Option<Rect>,
+    pub network_mode_lowbw_rect: Option<Rect>,
+    pub toggle_hw_h264_disabled_rect: Option<Rect>,
+    pub toggle_hw_h264_disabled_row_rect: Option<Rect>,
 
     pub admin_copy_static_rect: Option<Rect>,
     pub admin_rotate_static_rect: Option<Rect>,
@@ -861,6 +868,9 @@ impl SettingsModalState {
                 SettingsTab::NotificationsTray => {
                     self.handle_notifications_click(*x_dp, *y_dp, snapshot, &mut actions)
                 }
+                SettingsTab::Network => {
+                    self.handle_network_click(*x_dp, *y_dp, snapshot, &mut actions)
+                }
                 SettingsTab::Admin if is_admin_user(snapshot) => {
                     if self.layout.admin_users_viewport_rect.is_some_and(|vp| {
                         self.admin_users_scroll
@@ -1132,6 +1142,7 @@ impl SettingsModalState {
                 SettingsTab::AudioVideo => ("Аудио и видео", None),
                 SettingsTab::Hotkeys => ("Горячие клавиши", None),
                 SettingsTab::NotificationsTray => ("Уведомления и трей", None),
+                SettingsTab::Network => ("Сеть", None),
                 SettingsTab::Admin => ("Админ", Some(Icon::Shield)),
                 SettingsTab::Metrics => ("Метрики", None),
             };
@@ -1174,6 +1185,7 @@ impl SettingsModalState {
             SettingsTab::AudioVideo => "Аудио и видео",
             SettingsTab::Hotkeys => "Горячие клавиши",
             SettingsTab::NotificationsTray => "Уведомления и трей",
+            SettingsTab::Network => "Сеть и трафик",
             SettingsTab::Admin => "Управление сервером",
             SettingsTab::Metrics => "Метрики",
         };
@@ -1227,6 +1239,7 @@ impl SettingsModalState {
             SettingsTab::NotificationsTray => {
                 self.render_notifications_tab(ctx, snapshot, body, s, &mut cursor)
             }
+            SettingsTab::Network => self.render_network_tab(ctx, snapshot, body, s, &mut cursor),
             SettingsTab::Admin if is_admin_user(snapshot) => {
                 self.render_admin_tab(ctx, snapshot, body, s, &mut cursor);
             }
@@ -1268,6 +1281,7 @@ impl SettingsModalState {
             SettingsTab::AudioVideo,
             SettingsTab::Hotkeys,
             SettingsTab::NotificationsTray,
+            SettingsTab::Network,
         ];
         if is_admin_user(snapshot) {
             tabs.push(SettingsTab::Admin);
@@ -1455,6 +1469,15 @@ impl SettingsModalState {
                     Rect::new(cx + 16.0, diag_card_y + 40.0, diag_btn_w, 32.0),
                     s,
                 ));
+            }
+            SettingsTab::Network => {
+                let body_h = (card.h - 76.0).max(160.0);
+                crate::settings_network_tab::compute_network_layout(
+                    &mut layout,
+                    Rect::new(cx, cy, cw, body_h),
+                    ts,
+                    s,
+                );
             }
             SettingsTab::Admin if is_admin_user(snapshot) => {
                 let inv_y = cy + 88.0;
