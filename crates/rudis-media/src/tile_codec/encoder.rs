@@ -24,6 +24,11 @@ const DEFAULT_VP8_QUALITY: u8 = 45;
 const MAX_SINGLE_TILE_PAYLOAD: usize =
     MAX_TILE_PACKET_SEND - BATCH_HEADER_LEN - BATCH_ENTRY_HEADER_LEN;
 const MAX_BUCKET_BURST_BYTES: f64 = (MAX_TILE_PACKET_SEND as f64) * 1.25;
+/// Maximum per-epoch tile version span from initial version `1` before triggering
+/// a clean `stream_epoch` rollover. Keeping all tile versions strictly inside
+/// `1..=MAX_EPOCH_VERSION_SPAN` (`< 0x8000`) prevents RFC-1982 wraparound / rollback
+/// between rapidly updating and static tiles within a supertile.
+const MAX_EPOCH_VERSION_SPAN: u16 = 0x4000;
 
 /// Clamped parameters from a viewer's `WantScreenTiles` request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -297,27 +302,14 @@ impl TileEncoder {
         let had_prev_frame = !self.prev_rgb.is_empty() && !geometry_changed;
 
         if geometry_changed {
-            self.stream_epoch = self.stream_epoch.saturating_add(1).max(1);
-            self.frame_w = target_w;
-            self.frame_h = target_h;
-            self.cols = target_cols;
-            self.rows = target_rows;
-            self.tile_versions.clear();
-            self.tile_versions.resize(tile_count, 1);
-            self.prev_rgb.clear();
-            self.encoded_cache.clear();
-            self.supertile_active = false;
-            for sub in self.subscribers.values_mut() {
-                sub.tiles.clear();
-                sub.tiles.resize(tile_count, SubscriberTileState::default());
-                sub.cursor_idx = 0;
-            }
+            self.advance_epoch(target_w, target_h, target_cols, target_rows, tile_count);
         }
 
         downscale_rgba_to_rgb(rgba, w, h, target_w, target_h, &mut self.current_rgb);
 
         if had_prev_frame {
             let mut dirty_count = 0usize;
+            let mut version_rollover = false;
             for ty in 0..self.rows {
                 for tx in 0..self.cols {
                     let idx = (ty * self.cols + tx) as usize;
@@ -331,13 +323,21 @@ impl TileEncoder {
                     ) {
                         dirty_count += 1;
                         if let Some(ver) = self.tile_versions.get_mut(idx) {
-                            *ver = ver.wrapping_add(1);
+                            let next_ver = ver.wrapping_add(1);
+                            if next_ver.wrapping_sub(1) >= MAX_EPOCH_VERSION_SPAN {
+                                version_rollover = true;
+                            }
+                            *ver = next_ver;
                         }
                     }
                 }
             }
-            self.supertile_active =
-                dirty_count.saturating_mul(100) > tile_count.saturating_mul(SUPERTILE_DIRTY_PCT);
+            if version_rollover {
+                self.advance_epoch(target_w, target_h, target_cols, target_rows, tile_count);
+            } else {
+                self.supertile_active = dirty_count.saturating_mul(100)
+                    > tile_count.saturating_mul(SUPERTILE_DIRTY_PCT);
+            }
         } else {
             self.supertile_active = false;
         }
@@ -447,8 +447,22 @@ impl TileEncoder {
                     continue;
                 };
 
-                // Synchronize covered child tile versions to max_ver so refinement
-                // at scale=1 uses the exact same tile_ver as the supertile ACK.
+                let Ok(encoded) = self.get_or_encode_tile(anchor_idx, max_ver, 2) else {
+                    continue;
+                };
+                let entry_size = BATCH_ENTRY_HEADER_LEN + encoded.payload.len();
+                if batch_bytes + entry_size > budget_limit {
+                    if entries.is_empty() {
+                        // Not enough tokens yet for this tile; wait for next refill.
+                        return None;
+                    }
+                    break;
+                }
+
+                // Synchronize covered child tile versions to max_ver only after the
+                // supertile is guaranteed to be emitted into this batch, so refinement
+                // at scale=1 uses the exact same tile_ver as the supertile ACK without
+                // mutating state on budget rejection.
                 for dy in 0..2 {
                     let cy = by + dy;
                     if cy >= self.rows {
@@ -464,18 +478,6 @@ impl TileEncoder {
                             *v = max_ver;
                         }
                     }
-                }
-
-                let Ok(encoded) = self.get_or_encode_tile(anchor_idx, max_ver, 2) else {
-                    continue;
-                };
-                let entry_size = BATCH_ENTRY_HEADER_LEN + encoded.payload.len();
-                if batch_bytes + entry_size > budget_limit {
-                    if entries.is_empty() {
-                        // Not enough tokens yet for this tile; wait for next refill.
-                        return None;
-                    }
-                    break;
                 }
 
                 batch_bytes += entry_size;
@@ -709,6 +711,31 @@ impl TileEncoder {
             .retain(|_, sub| now.saturating_duration_since(sub.last_ack_at) < SUBSCRIBER_TIMEOUT);
         if before > 0 && self.subscribers.is_empty() {
             self.release_buffers();
+        }
+    }
+
+    fn advance_epoch(
+        &mut self,
+        target_w: u32,
+        target_h: u32,
+        target_cols: u32,
+        target_rows: u32,
+        tile_count: usize,
+    ) {
+        self.stream_epoch = self.stream_epoch.saturating_add(1).max(1);
+        self.frame_w = target_w;
+        self.frame_h = target_h;
+        self.cols = target_cols;
+        self.rows = target_rows;
+        self.tile_versions.clear();
+        self.tile_versions.resize(tile_count, 1);
+        self.prev_rgb.clear();
+        self.encoded_cache.clear();
+        self.supertile_active = false;
+        for sub in self.subscribers.values_mut() {
+            sub.tiles.clear();
+            sub.tiles.resize(tile_count, SubscriberTileState::default());
+            sub.cursor_idx = 0;
         }
     }
 

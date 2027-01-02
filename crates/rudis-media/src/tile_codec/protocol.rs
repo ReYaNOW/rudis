@@ -380,16 +380,24 @@ pub const fn seq_lt(a: u16, b: u16) -> bool {
 
 /// Zip-bomb-safe zstd decompression for a single tile payload.
 ///
-/// Uses `Read::take(MAX_TILE_DECOMPRESSED_BYTES + 1)` so any payload decompressing
-/// beyond `32 * 32 * 4` bytes is rejected immediately without unbounded allocation.
+/// Caps the zstd decompression window at `2^12 = 4096` bytes (`MAX_TILE_DECOMPRESSED_BYTES`)
+/// via `window_log_max(12)` before reading, and uses `Read::take(MAX_TILE_DECOMPRESSED_BYTES + 1)`
+/// so any payload decompressing beyond `32 * 32 * 4` bytes is rejected immediately without
+/// unbounded allocation.
 pub fn decompress_zstd_tile(payload: &[u8]) -> Result<Vec<u8>, TileCodecError> {
-    let decoder =
-        zstd::stream::read::Decoder::new(payload).map_err(|_| TileCodecError::InvalidPayload)?;
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(payload)
+        .map_err(|_| TileCodecError::InvalidPayload)?;
+    decoder
+        .window_log_max(12)
+        .map_err(|_| TileCodecError::InvalidPayload)?;
     let mut limited = decoder.take((MAX_TILE_DECOMPRESSED_BYTES + 1) as u64);
     let mut out = Vec::with_capacity(TILE_RGB_BYTES);
-    limited
-        .read_to_end(&mut out)
-        .map_err(|_| TileCodecError::InvalidPayload)?;
+    if let Err(err) = limited.read_to_end(&mut out) {
+        if err.to_string().contains("too much memory") {
+            return Err(TileCodecError::ZipBomb);
+        }
+        return Err(TileCodecError::InvalidPayload);
+    }
     if out.len() > MAX_TILE_DECOMPRESSED_BYTES {
         return Err(TileCodecError::ZipBomb);
     }

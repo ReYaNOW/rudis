@@ -339,6 +339,12 @@ pub(crate) fn decode_vp8_tile_raw(payload: &[u8]) -> Result<Vec<u8>, TileCodecEr
     if header_w != TILE_SIZE as u16 || header_h != TILE_SIZE as u16 {
         return Err(TileCodecError::InvalidGeometry);
     }
+    let frame_tag =
+        u32::from(payload[0]) | (u32::from(payload[1]) << 8) | (u32::from(payload[2]) << 16);
+    let first_part_size = (frame_tag >> 5) as usize;
+    if first_part_size == 0 || 10usize.saturating_add(first_part_size) > payload.len() {
+        return Err(TileCodecError::InvalidPayload);
+    }
 
     let frame = Vp8Decoder::decode_frame(Cursor::new(payload))
         .map_err(|_| TileCodecError::InvalidPayload)?;

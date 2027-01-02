@@ -843,3 +843,278 @@ fn tile_codec_vp8_strips_riff_header_rejects_forged_vp8_dims_and_reset() {
     dec.reset();
     assert!(dec.rgba_frame().is_none());
 }
+
+#[test]
+fn tile_codec_zstd_rejects_window_log_above_12() {
+    use std::io::Write;
+    // Build a tiny valid zstd frame (3072 B uncompressed = 32x32 RGB8) whose
+    // header declares window_log = 15 (32 KiB > 2^12 = 4096 B).
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).expect("zstd encoder");
+    encoder.window_log(15).expect("set window_log=15");
+    encoder
+        .write_all(&vec![0x5Au8; 32 * 32 * 3])
+        .expect("write payload");
+    let frame = encoder.finish().expect("finish zstd frame");
+
+    assert_eq!(
+        rudis_media::tile_codec::protocol::decompress_zstd_tile(&frame),
+        Err(TileCodecError::ZipBomb),
+        "zstd frame with window_log > 12 must be rejected before window allocation"
+    );
+
+    // Also verify TileDecoder::on_packet rejects the frame cleanly.
+    let pkt = TileBatch {
+        stream_epoch: 1,
+        frame_w: 64,
+        frame_h: 64,
+        tile_size: 32,
+        flags: 0,
+        entries: vec![TileEntry {
+            tile_idx: 0,
+            tile_ver: 1,
+            codec: TileCodecKind::ZstdRgb,
+            scale: 1,
+            payload: frame,
+        }],
+    }
+    .encode()
+    .expect("encode batch");
+    let mut dec = TileDecoder::new();
+    assert_eq!(
+        dec.on_packet(&pkt, Instant::now()),
+        Err(TileCodecError::ZipBomb)
+    );
+}
+
+#[test]
+fn tile_codec_vp8_rejects_forged_first_partition_size() {
+    let mut dec = TileDecoder::new();
+    let t0 = Instant::now();
+
+    // Forged 10-byte VP8 keyframe header with valid 32x32 dimensions but
+    // first_partition_size = 0x7_ffff (~512 KiB) exceeding payload.len().
+    let mut oversized_part = [0u8; 10];
+    let frame_tag: u32 = 0x7_ffff << 5; // keyframe (bit 0 = 0), max 19-bit first_part_size
+    oversized_part[0] = (frame_tag & 0xff) as u8;
+    oversized_part[1] = ((frame_tag >> 8) & 0xff) as u8;
+    oversized_part[2] = ((frame_tag >> 16) & 0xff) as u8;
+    oversized_part[3] = 0x9d;
+    oversized_part[4] = 0x01;
+    oversized_part[5] = 0x2a;
+    oversized_part[6..8].copy_from_slice(&32u16.to_le_bytes());
+    oversized_part[8..10].copy_from_slice(&32u16.to_le_bytes());
+
+    let pkt_oversized = TileBatch {
+        stream_epoch: 1,
+        frame_w: 64,
+        frame_h: 64,
+        tile_size: 32,
+        flags: 0,
+        entries: vec![TileEntry {
+            tile_idx: 0,
+            tile_ver: 1,
+            codec: TileCodecKind::Vp8Tile,
+            scale: 1,
+            payload: oversized_part.to_vec(),
+        }],
+    }
+    .encode()
+    .expect("encode forged oversized first_part_size");
+    assert_eq!(
+        dec.on_packet(&pkt_oversized, t0),
+        Err(TileCodecError::InvalidPayload)
+    );
+
+    // Forged 10-byte VP8 keyframe header with first_partition_size == 0.
+    let mut zero_part = oversized_part;
+    zero_part[0] = 0;
+    zero_part[1] = 0;
+    zero_part[2] = 0;
+    let pkt_zero = TileBatch {
+        stream_epoch: 1,
+        frame_w: 64,
+        frame_h: 64,
+        tile_size: 32,
+        flags: 0,
+        entries: vec![TileEntry {
+            tile_idx: 0,
+            tile_ver: 1,
+            codec: TileCodecKind::Vp8Tile,
+            scale: 1,
+            payload: zero_part.to_vec(),
+        }],
+    }
+    .encode()
+    .expect("encode forged zero first_part_size");
+    assert_eq!(
+        dec.on_packet(&pkt_zero, t0),
+        Err(TileCodecError::InvalidPayload)
+    );
+}
+
+#[test]
+fn tile_codec_supertile_budget_miss_does_not_mutate_tile_versions() {
+    let mut enc = TileEncoder::new();
+    let mut dec = TileDecoder::new();
+    let sub_id = Uuid::new_v4();
+    let t0 = Instant::now();
+
+    // 64x64 = 2x2 tiles (single 64x64 supertile).
+    // Minimum budget: 20 kbps = 2500 B/s.
+    enc.on_want_tiles(
+        sub_id,
+        TileSubscriberParams {
+            max_w: 160,
+            max_h: 90,
+            budget_kbps: 20,
+        },
+        t0,
+    );
+
+    // Frame 0: solid black, deliver and ACK all 4 tiles at tile_ver = 1.
+    // 50 ms at 2500 B/s = 125 B: enough for one ~100 B batch of 4 solid-black zstd tiles,
+    // leaving ~15-30 B in the token bucket.
+    let frame0 = make_solid_rgba(64, 64, 0, 0, 0, 255);
+    enc.push_frame_rgba(&frame0, 64, 64, t0);
+    let mut t = t0 + Duration::from_millis(50);
+    let init_pkts = enc.poll_outgoing_packets(false, t);
+    assert!(!init_pkts.is_empty(), "initial solid frame should be sent");
+    for (_, pkt) in &init_pkts {
+        dec.on_packet(pkt, t).expect("decode initial");
+    }
+    let ack = dec.take_pending_ack(t).expect("initial ack");
+    enc.on_tile_ack(sub_id, &ack, t);
+
+    // Push frame 1 where 3 of 4 tiles (0, 1, 2) become high-entropy noise
+    // (dirty_count = 3 -> 75% > 35% -> supertile_active = true), while tile 3
+    // (bottom-right) remains untouched solid black (version stays 1).
+    let mut frame1 = frame0.clone();
+    let mut state = 0xCAFE_BABEu32;
+    for y in 0..64u32 {
+        for x in 0..64u32 {
+            if x >= 32 && y >= 32 {
+                continue; // keep tile 3 identical to frame0
+            }
+            let off = ((y * 64 + x) * 4) as usize;
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            frame1[off] = (state >> 24) as u8;
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            frame1[off + 1] = (state >> 24) as u8;
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            frame1[off + 2] = (state >> 24) as u8;
+            frame1[off + 3] = 255;
+        }
+    }
+    enc.push_frame_rgba(&frame1, 64, 64, t);
+
+    // Poll with just 15 ms refill (+37.5 B -> ~50-65 B total): enough to enter
+    // build_batch_for_subscriber (>= 29 B threshold), but smaller than the encoded
+    // noisy supertile entry.
+    t += Duration::from_millis(15);
+    let pkts = enc.poll_outgoing_packets(false, t);
+    assert!(
+        pkts.is_empty(),
+        "supertile must not fit in ~60 B budget window"
+    );
+
+    // Push frame 2 identical to frame 1 -> dirty_count == 0 -> supertile_active = false.
+    enc.push_frame_rgba(&frame1, 64, 64, t);
+
+    // Now give generous budget and inspect all scale=1 tiles emitted.
+    t += Duration::from_secs(1);
+    let mut sent_tile_indices = Vec::new();
+    for _ in 0..4 {
+        for (_, pkt) in enc.poll_outgoing_packets(false, t) {
+            let batch = TileBatch::decode(&pkt).expect("decode batch");
+            for entry in batch.entries {
+                assert_eq!(entry.scale, 1);
+                sent_tile_indices.push(entry.tile_idx);
+            }
+        }
+        t += Duration::from_millis(500);
+    }
+
+    assert!(
+        !sent_tile_indices.contains(&3),
+        "unchanged tile 3 must not have its version mutated by a budget-rejected supertile; sent: {sent_tile_indices:?}"
+    );
+}
+
+#[test]
+fn tile_codec_large_version_divergence_rolls_epoch_without_rollback() {
+    let mut enc = TileEncoder::new();
+    let mut dec = TileDecoder::new();
+    let sub_id = Uuid::new_v4();
+    let t0 = Instant::now();
+
+    enc.on_want_tiles(
+        sub_id,
+        TileSubscriberParams {
+            max_w: 160,
+            max_h: 90,
+            budget_kbps: 120,
+        },
+        t0,
+    );
+
+    // Frame 0: solid black 64x64 (2x2 tiles), deliver and ACK all tiles.
+    let mut frame = make_solid_rgba(64, 64, 0, 0, 0, 255);
+    enc.push_frame_rgba(&frame, 64, 64, t0);
+    let mut t = t0 + Duration::from_millis(500);
+    for (_, pkt) in enc.poll_outgoing_packets(false, t) {
+        dec.on_packet(&pkt, t).expect("decode frame 0");
+    }
+    if let Some(ack) = dec.take_pending_ack(t) {
+        enc.on_tile_ack(sub_id, &ack, t);
+    }
+    let initial_epoch = enc.stream_epoch();
+    assert_eq!(initial_epoch, 1);
+
+    // Toggle only tile (0, 0) for 0x8004 frames while tile (1, 0), (0, 1), (1, 1) stay static.
+    // Periodically send keepalive ACKs so the subscriber does not expire.
+    for step in 0..0x8004u32 {
+        frame[0] = (step & 0xFF) as u8;
+        frame[1] = ((step >> 8) & 0xFF) as u8;
+        enc.push_frame_rgba(&frame, 64, 64, t);
+        if step % 0x2000 == 0x1FFF {
+            t += Duration::from_millis(100);
+            for (_, pkt) in enc.poll_outgoing_packets(false, t) {
+                dec.on_packet(&pkt, t).expect("decode mid-stream");
+            }
+            if let Some(ack) = dec.take_pending_ack(t) {
+                enc.on_tile_ack(sub_id, &ack, t);
+            }
+        }
+    }
+
+    assert!(
+        enc.stream_epoch() > initial_epoch,
+        "encoder must advance stream_epoch before tile_versions diverge by >= 0x4000"
+    );
+
+    // Now trigger a supertile update (change 3 of 4 tiles) and verify decoder converges cleanly.
+    for y in 0..64u32 {
+        for x in 0..64u32 {
+            if x >= 32 && y >= 32 {
+                continue;
+            }
+            let off = ((y * 64 + x) * 4) as usize;
+            frame[off] = 200;
+            frame[off + 1] = 100;
+            frame[off + 2] = 50;
+            frame[off + 3] = 255;
+        }
+    }
+    enc.push_frame_rgba(&frame, 64, 64, t);
+    t += Duration::from_millis(500);
+    let mut updated = false;
+    for (_, pkt) in enc.poll_outgoing_packets(false, t) {
+        if dec.on_packet(&pkt, t).expect("decode after divergence") {
+            updated = true;
+        }
+    }
+    assert!(
+        updated,
+        "decoder must accept tiles after large version divergence without RFC-1982 rollback"
+    );
+}
